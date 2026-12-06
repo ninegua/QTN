@@ -1,8 +1,16 @@
-//! End-to-End QuantumTrust Network PKI Blockchain State Machine:
-//! Connects Decentralized ACME (`dACME`) BFT Quorum Validation + 256-Bit Sparse Merkle CT Tree
-//! + Threshold `ML-DSA-65` (`11-of-16` Root CA & `9-of-13` Intermediate CA) with `ctx = b""` per RFC 9881.
+//! QuantumTrust Network PKI Blockchain State Machine (v0.3.0 Hardened).
+//!
+//! v0.3.0 security & compliance fixes:
+//! - Validates **EVERY DNS SAN** (not just `dns_sans.first()`) against `>= threshold` distinct
+//!   validator attestations.
+//! - Supports cryptographic `ML-DSA-65` signatures on `DAcmeReplicaAttestation` (`validator_auth_pks`).
+//! - Enforces 90-day leaf validity (`<= 100 days` Chrome March 2027 cap) and pure `serverAuth` EKU.
+//! - Uses 126-bit CSPRNG random serials (`generate_random_serial_16`) per CA/B BR §7.1.
+//! - Commits `expires_at_height` inside every `CtCertRecord` leaf.
+//! - Preserves each revoked certificate's original RFC 5280 `revocationDate` on CRL regeneration.
 
 use crate::dkg::{run_distributed_keygen, PqKeyTranscript, ReplicaState};
+use crate::mtc_cqrp::DEFAULT_LEAF_VALIDITY_BLOCKS;
 use crate::ring::{PK_BYTES, SIG_BYTES};
 use crate::shamir::NodeId;
 use crate::signer::{aggregate_bundle_and_finalize, replica_create_sig_share_bundle};
@@ -13,14 +21,18 @@ use crate::smt_ct::{
 use crate::stash::{NonceSamplingMode, PqPreSignatureStash};
 use crate::x509::{
     assemble_x509_certificate_der, assemble_x509_crl_der, build_tbs_certificate_der,
-    build_tbs_crl_der, compute_ski_20, encode_spki_ml_dsa_65, CertProfile, DistinguishedName,
-    RevokedEntry, TbsCertParams,
+    build_tbs_crl_der, compute_ski_20, encode_spki_ml_dsa_65, generate_random_serial_16,
+    CertProfile, DistinguishedName, RevokedEntry, TbsCertParams,
 };
-use rand::Rng;
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
+use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// Multi-replica `dACME` domain validation attestation (modeled on `dfinity/ic` HTTPS Outcalls consensus).
+const DACME_ATT_CTX: &[u8] = b"qtn-dacme-chain-attest-v3";
+
+/// Multi-vantage `dACME` domain validation attestation signed by validator `validator_id`.
 #[derive(Clone, Debug)]
 pub struct DAcmeReplicaAttestation {
     pub validator_id: NodeId,
@@ -28,6 +40,55 @@ pub struct DAcmeReplicaAttestation {
     pub caa_authorized: bool,
     pub challenge_verified: bool,
     pub spki_sha256: Hash256,
+    pub signature: Vec<u8>,
+}
+
+impl DAcmeReplicaAttestation {
+    pub fn canonical_message(&self) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(96);
+        buf.extend_from_slice(b"QTN-DACME-CHAIN-V3|");
+        buf.extend_from_slice(&self.validator_id.to_be_bytes());
+        buf.extend_from_slice(&(self.domain.len() as u32).to_be_bytes());
+        buf.extend_from_slice(self.domain.as_bytes());
+        buf.push(u8::from(self.caa_authorized));
+        buf.push(u8::from(self.challenge_verified));
+        buf.extend_from_slice(&self.spki_sha256);
+        buf
+    }
+
+    pub fn sign_new(
+        validator_id: NodeId,
+        domain: String,
+        caa_authorized: bool,
+        challenge_verified: bool,
+        spki_sha256: Hash256,
+        validator_sk: &ml_dsa_65::PrivateKey,
+    ) -> Self {
+        let mut att = Self {
+            validator_id,
+            domain: domain.to_lowercase(),
+            caa_authorized,
+            challenge_verified,
+            spki_sha256,
+            signature: Vec::new(),
+        };
+        let msg = att.canonical_message();
+        att.signature = validator_sk
+            .try_sign(&msg, DACME_ATT_CTX)
+            .expect("ML-DSA-65 dACME sign")
+            .to_vec();
+        att
+    }
+
+    pub fn verify(&self, validator_pk_bytes: &[u8; PK_BYTES]) -> bool {
+        let Ok(sig_arr): Result<[u8; SIG_BYTES], _> = self.signature.as_slice().try_into() else {
+            return false;
+        };
+        let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(*validator_pk_bytes) else {
+            return false;
+        };
+        pk.verify(&self.canonical_message(), &sig_arr, DACME_ATT_CTX)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -45,6 +106,8 @@ pub struct IssuedPkiCertificate {
     pub cert_der: Vec<u8>,
     pub smt_key: Hash256,
     pub smt_proof: CompressedSmtProof,
+    pub logged_at_height: u64,
+    pub expires_at_height: u64,
     pub winning_bundle_slot: usize,
 }
 
@@ -52,6 +115,8 @@ pub struct ThresholdCaCommittee {
     pub name: String,
     pub transcript: PqKeyTranscript,
     pub replicas: BTreeMap<NodeId, ReplicaState>,
+    pub validator_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
+    pub validator_auth_sks: BTreeMap<NodeId, [u8; ml_dsa_65::SK_LEN]>,
     pub stash: PqPreSignatureStash,
     pub dn: DistinguishedName,
     pub ski: [u8; 20],
@@ -68,32 +133,64 @@ impl ThresholdCaCommittee {
         let (transcript, replicas) = run_distributed_keygen(name, threshold, num_parties, rng);
         let ski = compute_ski_20(&transcript.pk_bytes);
         let stash = PqPreSignatureStash::new(num_parties);
+
+        let mut validator_auth_pks = BTreeMap::new();
+        let mut validator_auth_sks = BTreeMap::new();
+        for id in 1..=(num_parties as u32) {
+            let mut seed = [0u8; 32];
+            rng.fill(&mut seed);
+            let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+            validator_auth_pks.insert(id, pk.into_bytes());
+            validator_auth_sks.insert(id, sk.into_bytes());
+        }
+
         Self {
             name: name.to_string(),
             transcript,
             replicas,
+            validator_auth_pks,
+            validator_auth_sks,
             stash,
             dn,
             ski,
         }
     }
 
-    /// Executes a threshold `ML-DSA-65` signature over `tbs_der` with RFC 9881 mandatory `ctx = b""`!
+    /// Helper for local tests/simulations: signs a verified dACME attestation as validator `id`.
+    pub fn sign_dacme_attestation(
+        &self,
+        validator_id: NodeId,
+        domain: &str,
+        spki_sha256: Hash256,
+    ) -> DAcmeReplicaAttestation {
+        let sk_bytes = self.validator_auth_sks[&validator_id];
+        let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_bytes).expect("valid validator sk");
+        DAcmeReplicaAttestation::sign_new(
+            validator_id,
+            domain.to_string(),
+            true,
+            true,
+            spki_sha256,
+            &sk,
+        )
+    }
+
+    /// Executes a threshold `ML-DSA-65` signature over `tbs_der` with RFC 9881 mandatory `ctx = b""`.
     pub fn threshold_sign_x509_tbs<R: Rng>(
         &mut self,
         signer_set: &[NodeId],
         tbs_der: &[u8],
         rng: &mut R,
     ) -> ([u8; SIG_BYTES], usize) {
-        let b_f = (self.transcript.num_parties - self.transcript.threshold) + 1;
+        let min_dealers = (self.transcript.num_parties - self.transcript.threshold) + 1;
         loop {
             if self.stash.is_empty() {
                 self.stash.replenish_bundle(
                     &self.transcript,
                     &self.replicas,
                     18,
-                    NonceSamplingMode::BoundedDealerSum {
-                        num_dealers: b_f.max(4),
+                    NonceSamplingMode::MpcUniformDealerSum {
+                        num_dealers: min_dealers,
                     },
                     rng,
                 );
@@ -109,7 +206,7 @@ impl ThresholdCaCommittee {
                         &nonces_b[&id],
                         signer_set,
                         tbs_der,
-                        b"", // RFC 9881 Section 3: X.509 ML-DSA context MUST be empty octet string!
+                        b"", // RFC 9881 §3: X.509 ML-DSA context MUST be empty
                     )
                 })
                 .collect();
@@ -119,8 +216,8 @@ impl ThresholdCaCommittee {
                 &pub_b,
                 signer_set,
                 &shares,
+                None,
                 Some(&self.replicas),
-                Some(&nonces_b),
                 tbs_der,
                 b"",
             ) {
@@ -128,6 +225,15 @@ impl ThresholdCaCommittee {
             }
         }
     }
+}
+
+/// Dual-root governance track distinguishing public WebPKI compliance from sovereign native PKI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RootTrack {
+    /// Track A: Public Chrome CQRP / CCADB compliance root (HSM-backed cosigning + IETF PLANTS MTC).
+    PublicCqrpCompliant,
+    /// Track B: Native sovereign root (immediate revenue: AI Agents, mTLS, `dMsg`, Web3).
+    SovereignNative,
 }
 
 pub struct QuantumTrustPkiBlockchain {
@@ -142,8 +248,8 @@ pub struct QuantumTrustPkiBlockchain {
 
 impl QuantumTrustPkiBlockchain {
     /// Genesis ceremony:
-    /// - Block #1: `11-of-16` Threshold Root CA self-signs Root X.509v3 Certificate & logs in Sparse Merkle CT.
-    /// - Block #2: `11-of-16` Threshold Root CA signs `9-of-13` APAC Intermediate CA X.509v3 Certificate & logs in CT.
+    /// - Block #1: `11-of-16` Threshold Root CA self-signs Root X.509v3 Certificate & logs in CT tree.
+    /// - Block #2: `11-of-16` Threshold Root CA signs `9-of-13` Issuing CA Certificate & logs in CT tree.
     pub fn genesis<R: Rng>(rng: &mut R) -> Self {
         let mut smt_ct = SparseMerklePkiTree::new();
         let mut blocks = Vec::new();
@@ -162,9 +268,10 @@ impl QuantumTrustPkiBlockchain {
         let mut root_ca = ThresholdCaCommittee::bootstrap("root-ca-g1", 11, 16, root_dn, rng);
         let ica_apac = ThresholdCaCommittee::bootstrap("ica-apac-g1", 9, 13, ica_dn, rng);
 
-        // --- Block #1: Root CA Genesis Certificate ---
-        let root_serial = vec![0x01, 0x00, 0x00, 0x01];
-        let root_spki_hash: Hash256 = Sha256::digest(encode_spki_ml_dsa_65(&root_ca.transcript.pk_bytes)).into();
+        // --- Block #1: Root CA Genesis Certificate (10-year root) ---
+        let root_serial = generate_random_serial_16(rng);
+        let root_spki_hash: Hash256 =
+            Sha256::digest(encode_spki_ml_dsa_65(&root_ca.transcript.pk_bytes)).into();
         let root_smt_key = cert_smt_key(&root_ca.ski, &root_serial);
         let root_rec = CtCertRecord {
             serial_bytes: root_serial.clone(),
@@ -172,6 +279,7 @@ impl QuantumTrustPkiBlockchain {
             spki_sha256: root_spki_hash,
             logged_at_height: 1,
             updated_at_height: 1,
+            expires_at_height: 1 + 10 * 365 * 43_200,
             status: CertLifecycleStatus::Active,
         };
         let root_state_1 = smt_ct.upsert_record(root_smt_key, root_rec, 1);
@@ -200,9 +308,10 @@ impl QuantumTrustPkiBlockchain {
         let (root_sig, _) = root_ca.threshold_sign_x509_tbs(&root_quorum, &root_tbs, rng);
         let root_cert_der = assemble_x509_certificate_der(&root_tbs, &root_sig);
 
-        // --- Block #2: Root CA Threshold-Signs Intermediate CA Certificate ---
-        let ica_serial = vec![0x01, 0x00, 0x01, 0x01];
-        let ica_spki_hash: Hash256 = Sha256::digest(encode_spki_ml_dsa_65(&ica_apac.transcript.pk_bytes)).into();
+        // --- Block #2: Root CA Signs Intermediate CA Certificate (5-year ICA) ---
+        let ica_serial = generate_random_serial_16(rng);
+        let ica_spki_hash: Hash256 =
+            Sha256::digest(encode_spki_ml_dsa_65(&ica_apac.transcript.pk_bytes)).into();
         let ica_smt_key = cert_smt_key(&root_ca.ski, &ica_serial);
         let ica_rec = CtCertRecord {
             serial_bytes: ica_serial.clone(),
@@ -210,6 +319,7 @@ impl QuantumTrustPkiBlockchain {
             spki_sha256: ica_spki_hash,
             logged_at_height: 2,
             updated_at_height: 2,
+            expires_at_height: 2 + 5 * 365 * 43_200,
             status: CertLifecycleStatus::Active,
         };
         let root_state_2 = smt_ct.upsert_record(ica_smt_key, ica_rec, 2);
@@ -248,51 +358,90 @@ impl QuantumTrustPkiBlockchain {
         }
     }
 
-    /// Issues an End-Entity X.509v3 `ML-DSA-65` Certificate ONLY if a `>= 9-of-13` BFT quorum of
-    /// `dACME` domain/CAA attestations matches the applicant's SPKI digest!
+    /// Issues an End-Entity TLS Server X.509v3 `ML-DSA-65` Certificate (pure `serverAuth` EKU,
+    /// 90-day lifetime `<= 100-day` Chrome 2027 cap) ONLY if **EVERY** requested DNS SAN has
+    /// `>= 9-of-13` cryptographically verified `dACME` validator attestations!
     #[allow(clippy::too_many_arguments)]
     pub fn issue_end_entity_cert<R: Rng>(
         &mut self,
-        serial_be: Vec<u8>,
+        serial_be_opt: Option<Vec<u8>>,
         subject_dn: DistinguishedName,
         subject_pk: [u8; PK_BYTES],
         dns_sans: Vec<String>,
-        email_sans: Vec<String>,
         dacme_attestations: &[DAcmeReplicaAttestation],
         rng: &mut R,
     ) -> Result<IssuedPkiCertificate, &'static str> {
+        if dns_sans.is_empty() {
+            return Err("at least 1 DNS SAN required");
+        }
         let spki_der = encode_spki_ml_dsa_65(&subject_pk);
         let spki_sha256: Hash256 = Sha256::digest(&spki_der).into();
 
-        // 1. Verify BFT `dACME` quorum (`>= 9` distinct validators verified CAA + HTTP-01/DNS-01 for primary domain)
-        let primary_domain = dns_sans.first().ok_or("at least 1 DNS SAN required")?;
-        let valid_validators: std::collections::BTreeSet<NodeId> = dacme_attestations
-            .iter()
-            .filter(|att| {
-                att.domain == *primary_domain
-                    && att.caa_authorized
-                    && att.challenge_verified
-                    && att.spki_sha256 == spki_sha256
-            })
-            .map(|att| att.validator_id)
-            .collect();
+        // 1. Verify EVERY DNS SAN has `>= threshold` distinct, cryptographically signed attestations!
+        let mut normalized_sans = Vec::with_capacity(dns_sans.len());
+        let mut common_validators: Option<BTreeSet<NodeId>> = None;
+        for raw_dom in &dns_sans {
+            let dom = raw_dom.to_lowercase();
+            let valid_for_dom: BTreeSet<NodeId> = dacme_attestations
+                .iter()
+                .filter(|att| {
+                    att.domain.to_lowercase() == dom
+                        && att.caa_authorized
+                        && att.challenge_verified
+                        && att.spki_sha256 == spki_sha256
+                        && self
+                            .ica_apac
+                            .validator_auth_pks
+                            .get(&att.validator_id)
+                            .is_some_and(|pk| att.verify(pk))
+                })
+                .map(|att| att.validator_id)
+                .collect();
 
-        if valid_validators.len() < self.ica_apac.transcript.threshold {
-            return Err("insufficient dACME BFT validator attestations to unlock threshold signing");
+            if valid_for_dom.len() < self.ica_apac.transcript.threshold {
+                return Err(
+                    "insufficient cryptographically signed dACME attestations for one or more SANs",
+                );
+            }
+            common_validators = Some(match common_validators {
+                None => valid_for_dom,
+                Some(prev) => prev.intersection(&valid_for_dom).copied().collect(),
+            });
+            normalized_sans.push(dom);
         }
 
-        // 2. Commit Precertificate Record to Sparse Merkle CT State Tree at height `h + 1`
+        let signer_candidates = common_validators.unwrap_or_default();
+        if signer_candidates.len() < self.ica_apac.transcript.threshold {
+            return Err("insufficient overlapping dACME validator quorum across all DNS SANs");
+        }
+
+        // Enforce CN ∈ dns_sans (if non-empty)
+        if !subject_dn.common_name.is_empty()
+            && !normalized_sans.contains(&subject_dn.common_name.to_lowercase())
+        {
+            return Err("subject CN must match one of the dACME-validated DNS SANs");
+        }
+
+        let serial_be = serial_be_opt.unwrap_or_else(|| generate_random_serial_16(rng));
+        if serial_be.len() < 8 {
+            return Err("CA/B BR §7.1 requires serial numbers with >= 64 bits (>= 8 bytes)");
+        }
+
+        // 2. Commit Precertificate Record to Sparse Merkle CT State Tree with committed expiry
         self.height += 1;
+        let logged_at = self.height;
+        let expires_at = logged_at + DEFAULT_LEAF_VALIDITY_BLOCKS;
         let smt_key = cert_smt_key(&self.ica_apac.ski, &serial_be);
         let rec = CtCertRecord {
             serial_bytes: serial_be.clone(),
             subject_dn: subject_dn.display_dn(),
             spki_sha256,
-            logged_at_height: self.height,
-            updated_at_height: self.height,
+            logged_at_height: logged_at,
+            updated_at_height: logged_at,
+            expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
         };
-        let state_root = self.smt_ct.upsert_record(smt_key, rec, self.height);
+        let state_root = self.smt_ct.upsert_record(smt_key, rec, logged_at);
         let smt_proof = self.smt_ct.generate_proof(&smt_key);
 
         let active = self
@@ -303,29 +452,29 @@ impl QuantumTrustPkiBlockchain {
             .count();
         let revoked = self.smt_ct.records.len() - active;
         self.blocks.push(PkiBlockHeader {
-            height: self.height,
+            height: logged_at,
             smt_ct_state_root: state_root,
             active_certs: active,
             revoked_certs: revoked,
         });
 
-        // 3. Build Final X.509v3 TBSCertificate embedding the Sparse Merkle CT Inclusion Proof
+        // 3. Build RFC 9881 X.509v3 TBSCertificate (90-day lifetime <= 100-day Chrome 2027 cap, pure serverAuth)
         let tbs_der = build_tbs_certificate_der(&TbsCertParams {
             serial_be: serial_be.clone(),
             issuer: self.ica_apac.dn.clone(),
             subject: subject_dn.clone(),
             not_before_utc: "261205000000Z".to_string(),
-            not_after_utc: "271205000000Z".to_string(),
+            not_after_utc: "270305000000Z".to_string(),
             subject_pk,
             issuer_ski: self.ica_apac.ski,
-            profile: CertProfile::EndEntityTlsAndEmail,
-            dns_sans,
-            email_sans,
+            profile: CertProfile::EndEntityTlsServer,
+            dns_sans: normalized_sans,
+            email_sans: vec![],
             smt_ct_proof_bytes: Some(smt_proof.to_bytes()),
         });
 
-        // 4. Execute Single-Round `9-of-13` Threshold `ML-DSA-65` Signature (`ctx = b""`)
-        let signer_set: Vec<NodeId> = valid_validators
+        // 4. Execute `9-of-13` Threshold `ML-DSA-65` Signature (`ctx = b""`)
+        let signer_set: Vec<NodeId> = signer_candidates
             .into_iter()
             .take(self.ica_apac.transcript.threshold)
             .collect();
@@ -340,12 +489,14 @@ impl QuantumTrustPkiBlockchain {
             cert_der,
             smt_key,
             smt_proof,
+            logged_at_height: logged_at,
+            expires_at_height: expires_at,
             winning_bundle_slot: winning_slot,
         })
     }
 
-    /// Revokes a certificate on-chain in the Sparse Merkle State Tree AND threshold-signs an
-    /// RFC 5280 + RFC 9881 X.509v2 `ML-DSA-65` CRL for legacy verifiers!
+    /// Revokes a certificate in the Sparse Merkle State Tree and signs an RFC 5280 X.509v2 CRL,
+    /// preserving every previously revoked certificate's original `revocationDate`.
     pub fn revoke_and_issue_crl<R: Rng>(
         &mut self,
         serial_be: &[u8],
@@ -355,9 +506,12 @@ impl QuantumTrustPkiBlockchain {
     ) -> Result<(CompressedSmtProof, Vec<u8>), &'static str> {
         self.height += 1;
         let smt_key = cert_smt_key(&self.ica_apac.ski, serial_be);
-        let state_root = self
-            .smt_ct
-            .revoke_certificate(&smt_key, reason_code, self.height)?;
+        let state_root = self.smt_ct.revoke_certificate_at(
+            &smt_key,
+            reason_code,
+            revocation_utc,
+            self.height,
+        )?;
         let rev_proof = self.smt_ct.generate_proof(&smt_key);
 
         let active = self
@@ -375,11 +529,17 @@ impl QuantumTrustPkiBlockchain {
         });
 
         let mut revoked_entries = Vec::new();
-        for rec in self.smt_ct.records.values() {
+        for (key, rec) in &self.smt_ct.records {
             if let CertLifecycleStatus::Revoked { reason_code: rc } = rec.status {
+                let orig_date = self
+                    .smt_ct
+                    .revocation_dates
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| revocation_utc.to_string());
                 revoked_entries.push(RevokedEntry {
                     serial_be: rec.serial_bytes.clone(),
-                    revocation_utc: revocation_utc.to_string(),
+                    revocation_utc: orig_date,
                     reason_code: rc,
                 });
             }

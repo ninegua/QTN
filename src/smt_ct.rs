@@ -1,6 +1,19 @@
-//! 256-Level Sparse Merkle Certificate Transparency & Real-Time Revocation State Tree.
+//! 256-Level Sparse Merkle Certificate Transparency & Real-Time Revocation State Tree (v0.3.0).
+//!
 //! Uses RFC 6962 / RFC 9162 domain separation (`0x00` leaf, `0x01` internal node) over SHA3-256
-//! and bitmask-compressed audit paths (~100-200 bytes) for embedding directly inside X.509v3 extensions.
+//! and bitmask-compressed audit paths.
+//!
+//! ## Security & Scaling Notes (v0.3.0)
+//! - **`expires_at_height` is now committed inside `CtCertRecord::canonical_bytes()`**, preventing
+//!   relying TLS servers from forging arbitrary lifetimes during MTC handshake verification.
+//! - **Per-certificate `revocation_dates`** are stored so rebuilding X.509v2 CRLs preserves each
+//!   certificate's original RFC 5280 `revocationDate`.
+//! - **Honest proof-size scaling**: `CompressedSmtProof` carries a `110 B` fixed header plus
+//!   `32 B` per non-empty sibling (`~142–174 B` with 2–3 certs in tests; **`~748 B` at 1M certs**,
+//!   **`~854 B` at 10M certs**, **`~960 B` at 100M certs**).
+//! - **Prototype storage note**: Uncompacted in-memory `BTreeMap` stores 256 entries per leaf.
+//!   Production CQRP deployments must migrate to persistent storage with radix path compression
+//!   and an **append-only dense IETF PLANTS Merkle tree** for public browser MTC windows.
 
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeMap;
@@ -20,21 +33,32 @@ pub struct CtCertRecord {
     pub spki_sha256: Hash256,
     pub logged_at_height: u64,
     pub updated_at_height: u64,
+    /// Protocol-committed expiry block height (included in `leaf_hash()`!).
+    pub expires_at_height: u64,
     pub status: CertLifecycleStatus,
 }
 
 impl CtCertRecord {
     pub fn canonical_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(128);
-        out.extend_from_slice(b"QTN-CT-LEAF-V1|");
+        assert!(
+            self.serial_bytes.len() <= u8::MAX as usize,
+            "certificate serial length exceeds 255 bytes"
+        );
+        let subj = self.subject_dn.as_bytes();
+        assert!(
+            subj.len() <= u16::MAX as usize,
+            "subject_dn length exceeds 65535 bytes"
+        );
+        let mut out = Vec::with_capacity(144);
+        out.extend_from_slice(b"QTN-CT-LEAF-V3|");
         out.push(self.serial_bytes.len() as u8);
         out.extend_from_slice(&self.serial_bytes);
-        let subj = self.subject_dn.as_bytes();
         out.extend_from_slice(&(subj.len() as u16).to_be_bytes());
         out.extend_from_slice(subj);
         out.extend_from_slice(&self.spki_sha256);
         out.extend_from_slice(&self.logged_at_height.to_be_bytes());
         out.extend_from_slice(&self.updated_at_height.to_be_bytes());
+        out.extend_from_slice(&self.expires_at_height.to_be_bytes());
         match self.status {
             CertLifecycleStatus::Active => {
                 out.push(0x01);
@@ -75,28 +99,28 @@ pub fn cert_smt_key(issuer_ski: &[u8; 20], serial_bytes: &[u8]) -> Hash256 {
 
 #[inline]
 fn get_bit_msb(key: &Hash256, depth: usize) -> bool {
-    // depth 0 = root split (MSB of byte 0), depth 255 = leaf parent split (LSB of byte 31)
     let byte = key[depth / 8];
     let shift = 7 - (depth % 8);
     ((byte >> shift) & 1) == 1
 }
 
 /// Compact bitmask-compressed Sparse Merkle Inclusion / Status Proof.
-/// Only non-default sibling hashes along the 256-level path are transmitted!
+/// Fixed header is `110` bytes + `32 * non_empty_siblings.len()` bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CompressedSmtProof {
     pub block_height: u64,
     pub state_root: Hash256,
     pub key: Hash256,
-    /// 32-byte bitmask: bit `d` is 1 iff level `d` (`0..256`, from leaf `255` up to `0`) has a non-empty sibling.
+    /// 32-byte bitmask: bit `d` is 1 iff level `d` (`0..256`) has a non-empty sibling.
     pub non_empty_bitmap: [u8; 32],
     pub non_empty_siblings: Vec<Hash256>,
 }
 
 impl CompressedSmtProof {
-    /// Deterministic compact binary serialization for embedding inside X.509v3 extension `1.3.6.1.4.1.56555.1.1`.
+    /// Deterministic binary serialization for embedding inside X.509v3 extension `1.3.6.1.4.1.56555.1.1`.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(8 + 32 + 32 + 32 + 2 + self.non_empty_siblings.len() * 32);
+        let mut out =
+            Vec::with_capacity(4 + 8 + 32 + 32 + 32 + 2 + self.non_empty_siblings.len() * 32);
         out.extend_from_slice(b"QTCT"); // 4-byte magic
         out.extend_from_slice(&self.block_height.to_be_bytes());
         out.extend_from_slice(&self.state_root);
@@ -118,8 +142,8 @@ impl CompressedSmtProof {
         let key: Hash256 = bytes[44..76].try_into().unwrap();
         let non_empty_bitmap: [u8; 32] = bytes[76..108].try_into().unwrap();
         let count = u16::from_be_bytes(bytes[108..110].try_into().unwrap()) as usize;
-        if bytes.len() != 110 + count * 32 {
-            return Err("truncated QTCT sibling list");
+        if count > 256 || bytes.len() != 110 + count * 32 {
+            return Err("invalid or truncated QTCT sibling list");
         }
         let mut non_empty_siblings = Vec::with_capacity(count);
         for i in 0..count {
@@ -162,12 +186,13 @@ impl CompressedSmtProof {
     }
 }
 
+#[derive(Clone)]
 pub struct SparseMerklePkiTree {
-    /// Precomputed default hashes: `empty_hashes[256] = [0u8; 32]`, `empty_hashes[d] = H(0x01 || empty[d+1] || empty[d+1])`.
     pub empty_hashes: [Hash256; 257],
-    /// Stores non-empty node hashes keyed by `(depth 0..=256, prefix_bits_packed)`.
     nodes: BTreeMap<(u16, Hash256), Hash256>,
     pub records: BTreeMap<Hash256, CtCertRecord>,
+    /// Preserves original RFC 5280 `revocationDate` per certificate key.
+    pub revocation_dates: BTreeMap<Hash256, String>,
     pub block_height: u64,
 }
 
@@ -208,6 +233,7 @@ impl SparseMerklePkiTree {
             empty_hashes,
             nodes: BTreeMap::new(),
             records: BTreeMap::new(),
+            revocation_dates: BTreeMap::new(),
             block_height: 0,
         }
     }
@@ -244,10 +270,11 @@ impl SparseMerklePkiTree {
         cur_hash
     }
 
-    pub fn revoke_certificate(
+    pub fn revoke_certificate_at(
         &mut self,
         key: &Hash256,
         reason_code: u8,
+        revocation_utc: &str,
         new_height: u64,
     ) -> Result<Hash256, &'static str> {
         let mut rec = self
@@ -255,8 +282,14 @@ impl SparseMerklePkiTree {
             .get(key)
             .cloned()
             .ok_or("certificate not found in Sparse Merkle CT tree")?;
+        if matches!(rec.status, CertLifecycleStatus::Revoked { .. }) {
+            return Err("certificate is already revoked");
+        }
         rec.status = CertLifecycleStatus::Revoked { reason_code };
         rec.updated_at_height = new_height;
+        self.revocation_dates
+            .entry(*key)
+            .or_insert_with(|| revocation_utc.to_string());
         Ok(self.upsert_record(*key, rec, new_height))
     }
 

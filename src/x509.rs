@@ -1,8 +1,17 @@
-//! Pure-Rust Deterministic ASN.1 DER / PEM X.509v3 Certificate & X.509v2 CRL Encoder
+//! Pure-Rust Deterministic ASN.1 DER / PEM X.509v3 Certificate & X.509v2 CRL Encoder (v0.3.0).
 //! Strictly compliant with IETF RFC 5280 and IETF RFC 9881 (`id-ml-dsa-65` OID `2.16.840.1.101.3.4.3.18`,
 //! `AlgorithmIdentifier.parameters` MUST BE ABSENT, raw 1,952-byte SPKI BIT STRING, `ctx = b""`).
+//!
+//! v0.3.0 compliance fixes:
+//! - Separated `CertProfile::EndEntityTlsServer` (pure `id-kp-serverAuth` EKU per Chrome Root Program
+//!   policy) from `CertProfile::EndEntitySmime` (pure `id-kp-emailProtection` EKU).
+//! - Added `generate_random_serial_16()` generating 126 bits of positive random serial entropy
+//!   (exceeding CA/B Forum Baseline Requirements §7.1's 64-bit minimum).
+//! - Added `encode_x509_time()` choosing `UTCTime` (< 2050) vs `GeneralizedTime` (>= 2050).
+//! - Fixed `der_encode_len()` to support lengths up to `u32::MAX` (`0x84`) without silent truncation.
 
 use crate::ring::{PK_BYTES, SIG_BYTES};
+use rand::{Rng, RngExt};
 use sha2::{Digest, Sha256};
 
 /// NIST CSOR OID for pure `id-ml-dsa-65`: `2.16.840.1.101.3.4.3.18` (RFC 9881)
@@ -27,10 +36,19 @@ pub const OID_KP_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03
 pub const OID_KP_CLIENT_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
 pub const OID_KP_EMAIL_PROTECTION: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x04];
 
-/// Private Enterprise OID `1.3.6.1.4.1.56555.1.1` carrying the QuantumTrust Network Blockchain
-/// Compressed Sparse Merkle CT Inclusion Proof inside issued X.509v3 certificates.
+/// Experimental prototype OID `1.3.6.1.4.1.56555.1.1` carrying the QuantumTrust Network
+/// Compressed Sparse Merkle CT Inclusion Proof (replace with registered IANA PEN before mainnet).
 pub const OID_EXT_QTN_SMT_PROOF: &[u8] =
     &[0x2B, 0x06, 0x01, 0x04, 0x01, 0x83, 0xB9, 0x6B, 0x01, 0x01];
+
+/// Generates a CA/B Forum BR §7.1 compliant 16-byte positive random serial number (126 bits entropy).
+pub fn generate_random_serial_16<R: Rng>(rng: &mut R) -> Vec<u8> {
+    let mut serial = [0u8; 16];
+    rng.fill(&mut serial);
+    // Keep MSB 0 (positive two's-complement) and bit 6 set (always exact 16-byte minimal DER)
+    serial[0] = (serial[0] & 0x3F) | 0x40;
+    serial.to_vec()
+}
 
 pub fn der_encode_len(len: usize, out: &mut Vec<u8>) {
     if len < 128 {
@@ -41,15 +59,19 @@ pub fn der_encode_len(len: usize, out: &mut Vec<u8>) {
     } else if len <= 0xFFFF {
         out.push(0x82);
         out.extend_from_slice(&(len as u16).to_be_bytes());
-    } else {
+    } else if len <= 0xFF_FFFF {
         out.push(0x83);
         let b = (len as u32).to_be_bytes();
         out.extend_from_slice(&b[1..4]);
+    } else {
+        assert!(len <= u32::MAX as usize, "DER length exceeds u32::MAX");
+        out.push(0x84);
+        out.extend_from_slice(&(len as u32).to_be_bytes());
     }
 }
 
 pub fn der_tlv(tag: u8, content: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + 4 + content.len());
+    let mut out = Vec::with_capacity(1 + 5 + content.len());
     out.push(tag);
     der_encode_len(content.len(), &mut out);
     out.extend_from_slice(content);
@@ -100,6 +122,16 @@ pub fn der_utc_time(yy_mm_dd_hh_mm_ss_z: &str) -> Vec<u8> {
 
 pub fn der_generalized_time(yyyy_mm_dd_hh_mm_ss_z: &str) -> Vec<u8> {
     der_tlv(0x18, yyyy_mm_dd_hh_mm_ss_z.as_bytes())
+}
+
+/// RFC 5280 §4.1.2.5: encodes 13-char `YYMMDDHHMMSSZ` as `UTCTime` (<2050) and 15-char
+/// `YYYYMMDDHHMMSSZ` as `GeneralizedTime` (>=2050).
+pub fn encode_x509_time(ts: &str) -> Vec<u8> {
+    if ts.len() == 15 {
+        der_generalized_time(ts)
+    } else {
+        der_utc_time(ts)
+    }
 }
 
 /// Encodes a non-negative integer in minimal big-endian signed two's-complement DER form.
@@ -158,19 +190,26 @@ pub struct DistinguishedName {
 
 impl DistinguishedName {
     pub fn to_der(&self) -> Vec<u8> {
-        let c_rdn = der_set(&[der_seq(&[
-            der_oid(OID_COUNTRY_NAME),
-            der_printable_string(&self.country),
-        ])]);
-        let o_rdn = der_set(&[der_seq(&[
-            der_oid(OID_ORG_NAME),
-            der_utf8_string(&self.organization),
-        ])]);
-        let cn_rdn = der_set(&[der_seq(&[
-            der_oid(OID_COMMON_NAME),
-            der_utf8_string(&self.common_name),
-        ])]);
-        der_seq(&[c_rdn, o_rdn, cn_rdn])
+        let mut rdns = Vec::with_capacity(3);
+        if !self.country.is_empty() {
+            rdns.push(der_set(&[der_seq(&[
+                der_oid(OID_COUNTRY_NAME),
+                der_printable_string(&self.country),
+            ])]));
+        }
+        if !self.organization.is_empty() {
+            rdns.push(der_set(&[der_seq(&[
+                der_oid(OID_ORG_NAME),
+                der_utf8_string(&self.organization),
+            ])]));
+        }
+        if !self.common_name.is_empty() {
+            rdns.push(der_set(&[der_seq(&[
+                der_oid(OID_COMMON_NAME),
+                der_utf8_string(&self.common_name),
+            ])]));
+        }
+        der_seq(&rdns)
     }
 
     pub fn display_dn(&self) -> String {
@@ -181,11 +220,15 @@ impl DistinguishedName {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Strict single-purpose X.509 certificate profiles aligned with Chrome Root Program EKU isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CertProfile {
     RootCa { path_len: u8 },
     IntermediateCa { path_len: u8 },
-    EndEntityTlsAndEmail,
+    /// Dedicated public TLS server authentication profile (pure `id-kp-serverAuth` EKU).
+    EndEntityTlsServer,
+    /// Dedicated S/MIME email protection profile (pure `id-kp-emailProtection` EKU).
+    EndEntitySmime,
 }
 
 #[derive(Clone, Debug)]
@@ -193,7 +236,7 @@ pub struct TbsCertParams {
     pub serial_be: Vec<u8>,
     pub issuer: DistinguishedName,
     pub subject: DistinguishedName,
-    /// UTCTime `"261206000000Z"` for years < 2050 per RFC 5280 Section 4.1.2.5.1!
+    /// `YYMMDDHHMMSSZ` (`UTCTime`, < 2050) or `YYYYMMDDHHMMSSZ` (`GeneralizedTime`, >= 2050).
     pub not_before_utc: String,
     pub not_after_utc: String,
     pub subject_pk: [u8; PK_BYTES],
@@ -216,28 +259,25 @@ fn encode_x509_ext(oid: &[u8], critical: bool, extn_value_der: &[u8]) -> Vec<u8>
     }
 }
 
-/// Encodes KeyUsage BIT STRING per RFC 5280 Section 4.2.1.3:
-/// bit 0 (0x80) = digitalSignature, bit 5 (0x04) = keyCertSign, bit 6 (0x02) = cRLSign.
 fn encode_key_usage_ca() -> Vec<u8> {
-    // Bits 5 & 6 set => byte `0x06`, trailing unused bits = 1
+    // Bits 5 (keyCertSign) & 6 (cRLSign) => 0x06, unused bits = 1
     der_bit_string(&[0x06], 1)
 }
 
 fn encode_key_usage_leaf() -> Vec<u8> {
-    // Bit 0 (digitalSignature) set => byte `0x80`, trailing unused bits = 7
+    // Bit 0 (digitalSignature) => 0x80, unused bits = 7
     der_bit_string(&[0x80], 7)
 }
 
-/// Builds deterministic ASN.1 DER `TBSCertificate` ready for threshold `ML-DSA-65` signing (`ctx = b""`).
+/// Builds deterministic ASN.1 DER `TBSCertificate` ready for `ML-DSA-65` signing (`ctx = b""`).
 pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
-    // version [0] EXPLICIT INTEGER v3(2)
     let version = der_tlv(0xA0, &der_uint_u64(2));
     let serial = der_uint_bytes(&params.serial_be);
     let sig_alg = alg_id_ml_dsa_65();
     let issuer = params.issuer.to_der();
     let validity = der_seq(&[
-        der_utc_time(&params.not_before_utc),
-        der_utc_time(&params.not_after_utc),
+        encode_x509_time(&params.not_before_utc),
+        encode_x509_time(&params.not_after_utc),
     ]);
     let subject = params.subject.to_der();
     let spki = encode_spki_ml_dsa_65(&params.subject_pk);
@@ -250,14 +290,14 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         CertProfile::RootCa { path_len } | CertProfile::IntermediateCa { path_len } => {
             der_seq(&[der_bool(true), der_uint_u64(path_len as u64)])
         }
-        CertProfile::EndEntityTlsAndEmail => der_seq(&[]), // cA defaults to FALSE in DER!
+        CertProfile::EndEntityTlsServer | CertProfile::EndEntitySmime => der_seq(&[]),
     };
     exts.push(encode_x509_ext(OID_EXT_BASIC_CONSTRAINTS, true, &bc_val));
 
     // 2. KeyUsage (critical)
     let ku_val = match params.profile {
         CertProfile::RootCa { .. } | CertProfile::IntermediateCa { .. } => encode_key_usage_ca(),
-        CertProfile::EndEntityTlsAndEmail => encode_key_usage_leaf(),
+        CertProfile::EndEntityTlsServer | CertProfile::EndEntitySmime => encode_key_usage_leaf(),
     };
     exts.push(encode_x509_ext(OID_EXT_KEY_USAGE, true, &ku_val));
 
@@ -268,7 +308,7 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         &der_octet_string(&subject_ski),
     ));
 
-    // 4. AuthorityKeyIdentifier (non-critical: SEQUENCE { [0] IMPLICIT KeyIdentifier })
+    // 4. AuthorityKeyIdentifier (non-critical)
     let aki_key_id = der_tlv(0x80, &params.issuer_ski);
     exts.push(encode_x509_ext(
         OID_EXT_AKI,
@@ -276,34 +316,46 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         &der_seq(&[aki_key_id]),
     ));
 
-    // 5. Leaf-specific EKU & SubjectAltName
-    if matches!(params.profile, CertProfile::EndEntityTlsAndEmail) {
-        let eku_val = der_seq(&[
-            der_oid(OID_KP_SERVER_AUTH),
-            der_oid(OID_KP_CLIENT_AUTH),
-            der_oid(OID_KP_EMAIL_PROTECTION),
-        ]);
-        exts.push(encode_x509_ext(OID_EXT_EKU, false, &eku_val));
+    // 5. Leaf-specific strictly isolated EKU & SubjectAltName
+    match params.profile {
+        CertProfile::EndEntityTlsServer => {
+            let eku_val = der_seq(&[der_oid(OID_KP_SERVER_AUTH)]);
+            exts.push(encode_x509_ext(OID_EXT_EKU, false, &eku_val));
 
-        let mut general_names = Vec::new();
-        for dns in &params.dns_sans {
-            // dNSName [2] IMPLICIT IA5String
-            general_names.push(der_tlv(0x82, dns.as_bytes()));
+            let general_names: Vec<Vec<u8>> = params
+                .dns_sans
+                .iter()
+                .map(|dns| der_tlv(0x82, dns.as_bytes()))
+                .collect();
+            if !general_names.is_empty() {
+                exts.push(encode_x509_ext(
+                    OID_EXT_SAN,
+                    false,
+                    &der_seq(&general_names),
+                ));
+            }
         }
-        for email in &params.email_sans {
-            // rfc822Name [1] IMPLICIT IA5String
-            general_names.push(der_tlv(0x81, email.as_bytes()));
+        CertProfile::EndEntitySmime => {
+            let eku_val = der_seq(&[der_oid(OID_KP_EMAIL_PROTECTION)]);
+            exts.push(encode_x509_ext(OID_EXT_EKU, false, &eku_val));
+
+            let general_names: Vec<Vec<u8>> = params
+                .email_sans
+                .iter()
+                .map(|email| der_tlv(0x81, email.as_bytes()))
+                .collect();
+            if !general_names.is_empty() {
+                exts.push(encode_x509_ext(
+                    OID_EXT_SAN,
+                    false,
+                    &der_seq(&general_names),
+                ));
+            }
         }
-        if !general_names.is_empty() {
-            exts.push(encode_x509_ext(
-                OID_EXT_SAN,
-                false,
-                &der_seq(&general_names),
-            ));
-        }
+        CertProfile::RootCa { .. } | CertProfile::IntermediateCa { .. } => {}
     }
 
-    // 6. Embedded QuantumTrust Network Blockchain Sparse Merkle CT Inclusion Proof (`1.3.6.1.4.1.56555.1.1`)
+    // 6. Embedded Sparse Merkle CT Inclusion Proof (experimental prototype OID)
     if let Some(ref proof_bytes) = params.smt_ct_proof_bytes {
         exts.push(encode_x509_ext(
             OID_EXT_QTN_SMT_PROOF,
@@ -312,7 +364,6 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         ));
     }
 
-    // extensions [3] EXPLICIT Extensions
     let exts_wrapper = der_tlv(0xA3, &der_seq(&exts));
 
     der_seq(&[
@@ -327,7 +378,7 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
     ])
 }
 
-/// Wraps `TBSCertificate` DER + 3,309-byte threshold `ML-DSA-65` signature into final X.509v3 `Certificate` DER.
+/// Wraps `TBSCertificate` DER + 3,309-byte `ML-DSA-65` signature into final X.509v3 `Certificate` DER.
 pub fn assemble_x509_certificate_der(tbs_der: &[u8], signature: &[u8; SIG_BYTES]) -> Vec<u8> {
     der_seq(&[
         tbs_der.to_vec(),
@@ -343,7 +394,7 @@ pub struct RevokedEntry {
     pub reason_code: u8,
 }
 
-/// Builds RFC 5280 X.509v2 `TBSCertList` DER for threshold `ML-DSA-65` CRL signing.
+/// Builds RFC 5280 X.509v2 `TBSCertList` DER for `ML-DSA-65` CRL signing.
 pub fn build_tbs_crl_der(
     issuer: &DistinguishedName,
     issuer_ski: &[u8; 20],
@@ -355,22 +406,20 @@ pub fn build_tbs_crl_der(
     let version = der_uint_u64(1); // v2(1)
     let sig_alg = alg_id_ml_dsa_65();
     let issuer_der = issuer.to_der();
-    let this_upd = der_utc_time(this_update_utc);
-    let next_upd = der_utc_time(next_update_utc);
+    let this_upd = encode_x509_time(this_update_utc);
+    let next_upd = encode_x509_time(next_update_utc);
 
     let mut revoked_seqs = Vec::with_capacity(revoked.len());
     for entry in revoked {
-        // CRLReason ENUMERATED (tag 0x0A)
         let reason_enum = der_tlv(0x0A, &[entry.reason_code]);
         let entry_exts = der_seq(&[encode_x509_ext(OID_EXT_CRL_REASON, false, &reason_enum)]);
         revoked_seqs.push(der_seq(&[
             der_uint_bytes(&entry.serial_be),
-            der_utc_time(&entry.revocation_utc),
+            encode_x509_time(&entry.revocation_utc),
             entry_exts,
         ]));
     }
 
-    // CRL Extensions [0] EXPLICIT: AuthorityKeyIdentifier + CRLNumber (2.5.29.20)
     let aki_ext = encode_x509_ext(
         OID_EXT_AKI,
         false,
@@ -395,10 +444,10 @@ pub fn assemble_x509_crl_der(tbs_crl_der: &[u8], signature: &[u8; SIG_BYTES]) ->
     ])
 }
 
-/// RFC 7468 PEM encoder (64-char base64 lines, zero external crate needed).
+/// RFC 7468 PEM encoder (64-char base64 lines).
 pub fn to_pem(label: &str, der: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut b64 = String::with_capacity((der.len() + 2) / 3 * 4);
+    let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
     for chunk in der.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };

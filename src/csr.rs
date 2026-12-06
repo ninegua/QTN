@@ -1,5 +1,11 @@
-//! Pure-Rust ASN.1 DER Reader, RFC 2986 + RFC 9881 `ML-DSA-65` PKCS#10 CSR Parser & PoP Verifier,
-//! and X.509v3 Certificate Serial / SPKI Extractor for ACME `finalize` & `revokeCert`.
+//! Pure-Rust Strict ASN.1 DER Reader, RFC 2986 + RFC 9881 `ML-DSA-65` PKCS#10 CSR Parser & PoP Verifier,
+//! and Issuer-Verified X.509v3 Certificate Serial / SPKI Extractor (v0.3.0 Hardened).
+//!
+//! v0.3.0 fixes:
+//! - Enforces strict DER minimal length encoding (rejects non-canonical BER lengths & leading zeros).
+//! - Rejects trailing bytes in `CertificationRequest` and `Certificate`.
+//! - Adds `verify_and_extract_x509_cert_serial_and_pk()` verifying the issuer CA's `ML-DSA-65`
+//!   signature over `TBSCertificate` so attackers cannot submit forged certs to `/acme/revoke-cert`.
 
 use crate::ring::{PK_BYTES, SIG_BYTES};
 use crate::x509::{
@@ -25,7 +31,8 @@ impl<'a> DerReader<'a> {
         self.pos >= self.buf.len()
     }
 
-    /// Reads one DER TLV element, returning `(tag, value_slice, full_tlv_slice)`.
+    /// Reads one canonical DER TLV element, returning `(tag, value_slice, full_tlv_slice)`.
+    /// Rejects non-minimal BER length encodings (ITU-T X.690 §10.1).
     pub fn next_tlv(&mut self) -> Result<(u8, &'a [u8], &'a [u8]), String> {
         let start = self.pos;
         if self.pos + 2 > self.buf.len() {
@@ -42,19 +49,31 @@ impl<'a> DerReader<'a> {
             if n_octets == 0 || n_octets > 4 || self.pos + n_octets > self.buf.len() {
                 return Err("invalid DER length octets".to_string());
             }
+            // Strict DER: no leading 0x00 octet in long-form length
+            if self.buf[self.pos] == 0x00 {
+                return Err("non-canonical DER length: leading zero octet".to_string());
+            }
             let mut acc = 0usize;
             for _ in 0..n_octets {
                 acc = (acc << 8) | (self.buf[self.pos] as usize);
                 self.pos += 1;
             }
+            // Strict DER: lengths < 128 MUST use short form
+            if acc < 128 {
+                return Err("non-canonical DER length: must use short form for < 128".to_string());
+            }
             acc
         };
 
-        if self.pos + len > self.buf.len() {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| "DER element length overflow".to_string())?;
+        if end > self.buf.len() {
             return Err("DER element length exceeds buffer".to_string());
         }
-        let val = &self.buf[self.pos..self.pos + len];
-        self.pos += len;
+        let val = &self.buf[self.pos..end];
+        self.pos = end;
         let full = &self.buf[start..self.pos];
         Ok((tag, val, full))
     }
@@ -86,15 +105,17 @@ fn verify_mldsa65_alg_id(seq_content: &[u8]) -> Result<(), String> {
         return Err("unsupported AlgorithmIdentifier OID (expected RFC 9881 id-ml-dsa-65)".into());
     }
     if !r.is_empty() {
-        return Err("RFC 9881 violation: ML-DSA-65 AlgorithmIdentifier parameters MUST be absent".into());
+        return Err(
+            "RFC 9881 violation: ML-DSA-65 AlgorithmIdentifier parameters MUST be absent".into(),
+        );
     }
     Ok(())
 }
 
 fn parse_x500_name(name_seq: &[u8]) -> Result<DistinguishedName, String> {
     let mut r = DerReader::new(name_seq);
-    let mut country = "SG".to_string();
-    let mut organization = "ACME Verified Subscriber".to_string();
+    let mut country = String::new();
+    let mut organization = String::new();
     let mut common_name = String::new();
 
     while !r.is_empty() {
@@ -105,6 +126,9 @@ fn parse_x500_name(name_seq: &[u8]) -> Result<DistinguishedName, String> {
             let mut atv_r = DerReader::new(atv_val);
             let (oid, _) = atv_r.expect_tag(0x06)?;
             let (_, str_bytes, _) = atv_r.next_tlv()?;
+            if !atv_r.is_empty() {
+                return Err("trailing bytes in AttributeTypeAndValue".into());
+            }
             let text = std::str::from_utf8(str_bytes)
                 .map_err(|_| "invalid UTF-8 in X.500 Name attribute")?
                 .to_string();
@@ -146,7 +170,6 @@ fn parse_csr_attributes(attr_content: &[u8]) -> Result<(Vec<String>, Vec<String>
             let (ext_oid, _) = x.expect_tag(0x06)?;
             let (next_tag, next_val, _) = x.next_tlv()?;
             let extn_octets = if next_tag == 0x01 {
-                // skip optional critical BOOLEAN
                 x.expect_tag(0x04)?.0
             } else if next_tag == 0x04 {
                 next_val
@@ -190,13 +213,13 @@ pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr,
     }
 
     let mut r = DerReader::new(outer_seq);
-    // 1. CertificationRequestInfo (keep `cri_full_der` verbatim for ML-DSA-65 PoP verification!)
     let (cri_body, cri_full_der) = r.expect_tag(0x30)?;
-    // 2. signatureAlgorithm
     let (sig_alg_body, _) = r.expect_tag(0x30)?;
     verify_mldsa65_alg_id(sig_alg_body)?;
-    // 3. signature BIT STRING
     let (sig_bitstr, _) = r.expect_tag(0x03)?;
+    if !r.is_empty() {
+        return Err("trailing elements inside PKCS#10 CertificationRequest".into());
+    }
     if sig_bitstr.len() != 1 + SIG_BYTES || sig_bitstr[0] != 0x00 {
         return Err(format!(
             "invalid ML-DSA-65 CSR signature BIT STRING length: {}",
@@ -205,20 +228,22 @@ pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr,
     }
     let sig_bytes: [u8; SIG_BYTES] = sig_bitstr[1..].try_into().unwrap();
 
-    // Parse CertificationRequestInfo fields
     let mut cr = DerReader::new(cri_body);
     let (ver_bytes, _) = cr.expect_tag(0x02)?;
     if ver_bytes != [0x00] {
         return Err("unsupported PKCS#10 CSR version".into());
     }
     let (subj_seq, _) = cr.expect_tag(0x30)?;
-    let mut subject = parse_x500_name(subj_seq)?;
+    let subject = parse_x500_name(subj_seq)?;
 
     let (spki_seq, _) = cr.expect_tag(0x30)?;
     let mut spki_r = DerReader::new(spki_seq);
     let (pk_alg_seq, _) = spki_r.expect_tag(0x30)?;
     verify_mldsa65_alg_id(pk_alg_seq)?;
     let (pk_bitstr, _) = spki_r.expect_tag(0x03)?;
+    if !spki_r.is_empty() {
+        return Err("trailing bytes in CSR SubjectPublicKeyInfo".into());
+    }
     if pk_bitstr.len() != 1 + PK_BYTES || pk_bitstr[0] != 0x00 {
         return Err("invalid ML-DSA-65 SPKI BIT STRING length in CSR".into());
     }
@@ -232,19 +257,20 @@ pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr,
             let (d, e) = parse_csr_attributes(attr_val)?;
             dns_sans = d;
             email_sans = e;
+        } else {
+            return Err(format!("unexpected CSR attribute tag 0x{:02X}", attr_tag));
         }
     }
-    if subject.common_name.is_empty() {
-        if let Some(first_dns) = dns_sans.first() {
-            subject.common_name = first_dns.clone();
-        }
+    if !cr.is_empty() {
+        return Err("trailing bytes in CertificationRequestInfo".into());
     }
 
-    // Cryptographic Proof-of-Possession check via official NIST `fips204` verifier!
     let fips_pk = ml_dsa_65::PublicKey::try_from_bytes(subject_pk)
         .map_err(|_| "malformed ML-DSA-65 public key in CSR")?;
     if !fips_pk.verify(cri_full_der, &sig_bytes, b"") {
-        return Err("PKCS#10 CSR ML-DSA-65 Proof-of-Possession signature verification FAILED".into());
+        return Err(
+            "PKCS#10 CSR ML-DSA-65 Proof-of-Possession signature verification FAILED".into(),
+        );
     }
 
     Ok(VerifiedPkcs10Csr {
@@ -255,23 +281,45 @@ pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr,
     })
 }
 
-/// Extracts `(serial_be_bytes, subject_pk_bytes)` from a DER-encoded X.509v3 `ML-DSA-65` Certificate
-/// for RFC 8555 Section 7.6 `POST /acme/revoke-cert`.
-pub fn parse_x509_cert_serial_and_pk(cert_der: &[u8]) -> Result<(Vec<u8>, [u8; PK_BYTES]), String> {
+/// Cryptographically verifies that `cert_der` was signed by `issuer_pk_bytes` (`ML-DSA-65`, `ctx = b""`)
+/// before extracting `(serial_be_bytes, subject_pk_bytes)` for RFC 8555 §7.6 `POST /acme/revoke-cert`.
+pub fn verify_and_extract_x509_cert_serial_and_pk(
+    cert_der: &[u8],
+    issuer_pk_bytes: &[u8; PK_BYTES],
+) -> Result<(Vec<u8>, [u8; PK_BYTES]), String> {
     let mut top = DerReader::new(cert_der);
     let (cert_seq, _) = top.expect_tag(0x30)?;
+    if !top.is_empty() {
+        return Err("trailing bytes after X.509 Certificate".into());
+    }
     let mut r = DerReader::new(cert_seq);
-    let (tbs_seq, _) = r.expect_tag(0x30)?;
+    let (tbs_seq, tbs_full_der) = r.expect_tag(0x30)?;
+    let (sig_alg_body, _) = r.expect_tag(0x30)?;
+    verify_mldsa65_alg_id(sig_alg_body)?;
+    let (sig_bitstr, _) = r.expect_tag(0x03)?;
+    if !r.is_empty() {
+        return Err("trailing elements inside X.509 Certificate".into());
+    }
+    if sig_bitstr.len() != 1 + SIG_BYTES || sig_bitstr[0] != 0x00 {
+        return Err("invalid ML-DSA-65 signature BIT STRING in certificate".into());
+    }
+    let sig_bytes: [u8; SIG_BYTES] = sig_bitstr[1..].try_into().unwrap();
+    let issuer_pk = ml_dsa_65::PublicKey::try_from_bytes(*issuer_pk_bytes)
+        .map_err(|_| "invalid issuer ML-DSA-65 public key")?;
+    if !issuer_pk.verify(tbs_full_der, &sig_bytes, b"") {
+        return Err("certificate was NOT issued by this CA (signature verification failed)".into());
+    }
 
     let mut tr = DerReader::new(tbs_seq);
     let (first_tag, _, _) = tr.next_tlv()?;
     let serial_raw = if first_tag == 0xA0 {
         tr.expect_tag(0x02)?.0
-    } else if first_tag == 0x02 {
-        return Err("expected X.509v3 explicit version tag".into());
     } else {
-        return Err("unexpected tag at start of TBSCertificate".into());
+        return Err("expected X.509v3 explicit version tag".into());
     };
+    if serial_raw.is_empty() || (serial_raw[0] & 0x80 != 0) {
+        return Err("invalid or negative X.509 serial number".into());
+    }
     let serial_trimmed = if serial_raw.len() > 1 && serial_raw[0] == 0x00 {
         serial_raw[1..].to_vec()
     } else {
@@ -284,6 +332,46 @@ pub fn parse_x509_cert_serial_and_pk(cert_der: &[u8]) -> Result<(Vec<u8>, [u8; P
     let _subject = tr.expect_tag(0x30)?;
     let (spki_seq, _) = tr.expect_tag(0x30)?;
 
+    let mut sr = DerReader::new(spki_seq);
+    let (pk_alg, _) = sr.expect_tag(0x30)?;
+    verify_mldsa65_alg_id(pk_alg)?;
+    let (pk_bitstr, _) = sr.expect_tag(0x03)?;
+    if !sr.is_empty() {
+        return Err("trailing bytes in certificate SPKI".into());
+    }
+    if pk_bitstr.len() != 1 + PK_BYTES || pk_bitstr[0] != 0x00 {
+        return Err("invalid ML-DSA-65 SPKI in certificate".into());
+    }
+    let pk: [u8; PK_BYTES] = pk_bitstr[1..].try_into().unwrap();
+    Ok((serial_trimmed, pk))
+}
+
+/// Unverified extraction helper (use `verify_and_extract_x509_cert_serial_and_pk` on trust boundaries!).
+pub fn parse_x509_cert_serial_and_pk(cert_der: &[u8]) -> Result<(Vec<u8>, [u8; PK_BYTES]), String> {
+    let mut top = DerReader::new(cert_der);
+    let (cert_seq, _) = top.expect_tag(0x30)?;
+    if !top.is_empty() {
+        return Err("trailing bytes after X.509 Certificate".into());
+    }
+    let mut r = DerReader::new(cert_seq);
+    let (tbs_seq, _) = r.expect_tag(0x30)?;
+    let mut tr = DerReader::new(tbs_seq);
+    let (first_tag, _, _) = tr.next_tlv()?;
+    let serial_raw = if first_tag == 0xA0 {
+        tr.expect_tag(0x02)?.0
+    } else {
+        return Err("expected X.509v3 explicit version tag".into());
+    };
+    let serial_trimmed = if serial_raw.len() > 1 && serial_raw[0] == 0x00 {
+        serial_raw[1..].to_vec()
+    } else {
+        serial_raw.to_vec()
+    };
+    let _sig_alg = tr.expect_tag(0x30)?;
+    let _issuer = tr.expect_tag(0x30)?;
+    let _validity = tr.expect_tag(0x30)?;
+    let _subject = tr.expect_tag(0x30)?;
+    let (spki_seq, _) = tr.expect_tag(0x30)?;
     let mut sr = DerReader::new(spki_seq);
     let (pk_alg, _) = sr.expect_tag(0x30)?;
     verify_mldsa65_alg_id(pk_alg)?;

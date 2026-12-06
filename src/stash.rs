@@ -1,34 +1,49 @@
-//! ICP-Style `PqPreSignatureStash` & Parallel Nonce Bundles (`PreSignatureBundle`).
-//! Pre-computes `B` message-independent Shamir nonce sharings and high-bit commitments `w_1^{(b)}`
-//! in the background so online FIPS 204 signing completes in a single consensus round.
+//! `PqPreSignatureStash` & Parallel Nonce Bundles (`PreSignatureBundle`) — v0.3.0 Hardened.
+//!
+//! Critical security fixes over v0.2.1:
+//! 1. **Never reveal raw `w = A * y (mod q)`**: Exposing full `w` allows instant 1-signature master
+//!    key recovery via `A * z - w = c * (A * s_1) (mod q)` and NTT Gaussian elimination on the
+//!    injective `6 x 5` matrix `A`. Only `w_1 = HighBits(w)` exits the offline MPC truncation helper
+//!    (`mpc_extract_w1_only`), and `w` is immediately zeroized inside the boundary.
+//! 2. **Exact FIPS 204 uniform masking `y` (`MpcUniformDealerSum`)**: Replaces the insecure v0.2.1
+//!    `BoundedDealerSum` (Irwin-Hall sum where `f` colluding dealers narrowed `y_honest` to `1/5` of
+//!    `GAMMA1`, leaking linear inequalities even on accepted signatures). `f + 1` dealers contribute
+//!    uniform elements summed modulo `2 * GAMMA1` and lifted to `[-(GAMMA1 - 1), GAMMA1]`.
+//! 3. **Full-rank `K = 6` blinding shares (`y_blinds: Vec<[Poly; K]>`)**: Eliminates left-kernel
+//!    leakage on `y_commitments`.
+//! 4. **Zeroization on drop** for secret nonce shares.
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
-use crate::ring::{high_bits_vec, mat_vec_mul, w1_encode, Poly, GAMMA1, K, L, Q, W1_BYTES};
-use crate::shamir::{lagrange_coefficients, share_poly_vec, NodeId};
+use crate::ring::{
+    high_bits_vec, mat_vec_mul, mat_vec_mul_k, mod_q, w1_encode, Poly, GAMMA1, K, L, Q, W1_BYTES,
+};
+use crate::shamir::{share_poly_vec, NodeId};
 use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, VecDeque};
+use zeroize::Zeroize;
 
-/// Selects how bounded masking polynomials `y^{(b)}` are distributed during offline Nonce DKG.
+/// Selects how masking polynomials `y^{(b)}` are sampled inside the offline Nonce MPC ceremony.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NonceSamplingMode {
-    /// `f + 1` dealers each contribute uniform bounded masks in `[-floor((GAMMA1-1)/(f+1)), +...]`
-    /// guaranteeing at least 1 honest dealer and >17.7 bits/coeff conditional min-entropy (`arXiv:2601.20917`).
-    BoundedDealerSum { num_dealers: usize },
-    /// Exact FIPS 204 uniform mask in `[-GAMMA1 + 1, GAMMA1]` shared via degree-(T-1) Shamir DKG
-    /// (models ideal uniform rejection-sampling baseline `p ≈ 21%`).
+    /// `>= f + 1` independent dealers each contribute uniform values in `0..(2 * GAMMA1)`,
+    /// summed modulo `2 * GAMMA1` inside offline MPC and centered to `[-(GAMMA1 - 1), GAMMA1]`.
+    /// Yields the EXACT FIPS 204 uniform distribution as long as at least 1 dealer is honest.
+    MpcUniformDealerSum { num_dealers: usize },
+    /// Single-dealer ideal uniform baseline (for local unit-test benchmarking only).
     UniformFipsBaseline,
 }
 
-/// Public on-chain reference to a pre-computed bundle of `B` parallel lattice commitments.
+/// Public reference to a pre-computed bundle of `B` parallel lattice commitments.
+/// Contains ONLY `w_1 = HighBits(A * y)` — raw `w = A * y` is strictly prohibited from exiting MPC!
 #[derive(Clone)]
 pub struct PreSignatureBundlePublic {
     pub bundle_id: u64,
     pub bundle_width: usize,
     pub slots_w1_encoded: Vec<[u8; W1_BYTES]>,
     pub slots_w1_polys: Vec<[Poly; K]>,
-    /// Homomorphic commitments `C_{y, i}^{(b)} = A * y_i^{(b)} + B * y_blind_i^{(b)}` for identifiable abort.
+    /// Perfectly-hiding full-rank `6 x 6` commitments `C_{y, i}^{(b)} = A * y_i^{(b)} + B * y_blind_i^{(b)}`.
     pub y_commitments: Vec<BTreeMap<NodeId, [Poly; K]>>,
 }
 
@@ -37,10 +52,41 @@ pub struct PreSignatureBundlePublic {
 pub struct ReplicaNonceBundleShare {
     pub bundle_id: u64,
     pub y_shares: Vec<[Poly; L]>,
-    pub y_blinds: Vec<[Poly; L]>,
+    pub y_blinds: Vec<[Poly; K]>,
 }
 
-/// Replicated state stash matching `dfinity/ic`'s `PreSignatureStash`.
+impl Drop for ReplicaNonceBundleShare {
+    fn drop(&mut self) {
+        for slot in &mut self.y_shares {
+            for p in slot {
+                p.zeroize();
+            }
+        }
+        for slot in &mut self.y_blinds {
+            for p in slot {
+                p.zeroize();
+            }
+        }
+    }
+}
+
+/// Ideal-functionality MPC truncation boundary: computes `w_1 = HighBits(A * y)` and wipes raw `w`.
+/// In a multi-host deployment, this MUST be executed via oblivious MPC rounding (e.g., garbled
+/// circuits or replicated-secret-sharing bit-decomposition), NEVER by opening raw `w = A * y`!
+fn mpc_extract_w1_only(
+    transcript: &PqKeyTranscript,
+    y_master: &[Poly; L],
+) -> ([u8; W1_BYTES], [Poly; K]) {
+    let mut w_secret = mat_vec_mul(&transcript.a_hat, y_master);
+    let w1_polys = high_bits_vec(&w_secret);
+    let w1_bytes = w1_encode(&w1_polys);
+    for p in &mut w_secret {
+        p.zeroize();
+    }
+    (w1_bytes, w1_polys)
+}
+
+/// Replicated state stash of pre-signature nonce bundles.
 pub struct PqPreSignatureStash {
     next_bundle_id: u64,
     pub available_public: VecDeque<PreSignatureBundlePublic>,
@@ -67,12 +113,12 @@ impl PqPreSignatureStash {
         self.available_public.is_empty()
     }
 
-    /// Generates one `PreSignatureBundle` of width `bundle_width` in parallel across slots using `rayon`,
-    /// computing public `w_1^{(b)} = HighBits(A * y^{(b)})` via Pairwise-Canceling PRF Masks.
+    /// Generates one `PreSignatureBundle` of width `bundle_width` in parallel across slots using `rayon`.
+    /// Only `w_1^{(b)} = HighBits(A * y^{(b)})` leaves the offline MPC boundary; raw `y` and `w` are wiped.
     pub fn replenish_bundle<R: Rng>(
         &mut self,
         transcript: &PqKeyTranscript,
-        replicas: &BTreeMap<NodeId, ReplicaState>,
+        _replicas: &BTreeMap<NodeId, ReplicaState>,
         bundle_width: usize,
         mode: NonceSamplingMode,
         rng: &mut R,
@@ -80,6 +126,7 @@ impl PqPreSignatureStash {
         let bundle_id = self.next_bundle_id;
         self.next_bundle_id += 1;
 
+        let min_dealers = (transcript.num_parties - transcript.threshold) + 1;
         let slot_seeds: Vec<[u8; 32]> = (0..bundle_width)
             .map(|_| {
                 let mut s = [0u8; 32];
@@ -88,111 +135,87 @@ impl PqPreSignatureStash {
             })
             .collect();
 
-        let commit_committee: Vec<NodeId> = (1..=transcript.threshold as u32).collect();
-        let lambdas = lagrange_coefficients(&commit_committee);
-
-        // Parallelize across the B independent nonce slots
         let slot_outputs: Vec<(
             [u8; W1_BYTES],
             [Poly; K],
             BTreeMap<NodeId, [Poly; L]>,
-            BTreeMap<NodeId, [Poly; L]>,
+            BTreeMap<NodeId, [Poly; K]>,
             BTreeMap<NodeId, [Poly; K]>,
         )> = slot_seeds
             .into_par_iter()
-            .enumerate()
-            .map(|(slot_idx, seed)| {
+            .map(|mut seed| {
                 let mut slot_rng = ChaCha20Rng::from_seed(seed);
-                let mut y_shares_map: BTreeMap<NodeId, [Poly; L]> = (1..=transcript.num_parties as u32)
-                    .map(|id| (id, [Poly::ZERO; L]))
-                    .collect();
-                let mut y_blinds_map: BTreeMap<NodeId, [Poly; L]> = (1..=transcript.num_parties as u32)
-                    .map(|id| (id, [Poly::ZERO; L]))
-                    .collect();
+                seed.zeroize();
+
+                let range_size = (2 * GAMMA1) as u32; // exact size of [-(GAMMA1 - 1), GAMMA1]
+                let mut y_master = [Poly::ZERO; L];
+                let mut b_master = [Poly::ZERO; K];
 
                 match mode {
-                    NonceSamplingMode::BoundedDealerSum { num_dealers } => {
-                        let kd = num_dealers.max(2).min(transcript.num_parties);
-                        let bound = (GAMMA1 - 1) / (kd as i32);
+                    NonceSamplingMode::MpcUniformDealerSum { num_dealers } => {
+                        let kd = num_dealers.max(min_dealers).max(2);
+                        let mut y_acc = [[0u32; 256]; L];
                         for _ in 0..kd {
-                            let y_d: [Poly; L] = core::array::from_fn(|_| {
-                                Poly(core::array::from_fn(|_| slot_rng.random_range(-bound..=bound)))
-                            });
-                            let b_d: [Poly; L] = core::array::from_fn(|_| {
-                                Poly(core::array::from_fn(|_| slot_rng.random_range(0..Q)))
-                            });
-                            let sh_y = share_poly_vec(
-                                &y_d,
-                                transcript.threshold,
-                                transcript.num_parties,
-                                &mut slot_rng,
-                            );
-                            let sh_b = share_poly_vec(
-                                &b_d,
-                                transcript.threshold,
-                                transcript.num_parties,
-                                &mut slot_rng,
-                            );
-                            for id in 1..=(transcript.num_parties as u32) {
-                                for j in 0..L {
-                                    y_shares_map.get_mut(&id).unwrap()[j] =
-                                        y_shares_map[&id][j].add(&sh_y[&id][j]);
-                                    y_blinds_map.get_mut(&id).unwrap()[j] =
-                                        y_blinds_map[&id][j].add(&sh_b[&id][j]);
+                            for j in 0..L {
+                                for c in &mut y_acc[j] {
+                                    let contrib = slot_rng.random_range(0..range_size);
+                                    *c = (*c + contrib) % range_size;
                                 }
                             }
+                            for k_idx in 0..K {
+                                let b_d =
+                                    Poly(core::array::from_fn(|_| slot_rng.random_range(0..Q)));
+                                b_master[k_idx] = b_master[k_idx].add(&b_d);
+                            }
+                        }
+                        for j in 0..L {
+                            y_master[j] = Poly(core::array::from_fn(|n| {
+                                let centered = (y_acc[j][n] as i64) - ((GAMMA1 - 1) as i64);
+                                mod_q(centered)
+                            }));
+                            y_acc[j].zeroize();
                         }
                     }
                     NonceSamplingMode::UniformFipsBaseline => {
-                        let y_full: [Poly; L] = core::array::from_fn(|_| {
+                        y_master = core::array::from_fn(|_| {
                             Poly(core::array::from_fn(|_| {
-                                slot_rng.random_range(-(GAMMA1 - 1)..=GAMMA1)
+                                mod_q(slot_rng.random_range(-(GAMMA1 - 1)..=GAMMA1) as i64)
                             }))
                         });
-                        let b_full: [Poly; L] = core::array::from_fn(|_| {
+                        b_master = core::array::from_fn(|_| {
                             Poly(core::array::from_fn(|_| slot_rng.random_range(0..Q)))
                         });
-                        y_shares_map = share_poly_vec(
-                            &y_full,
-                            transcript.threshold,
-                            transcript.num_parties,
-                            &mut slot_rng,
-                        );
-                        y_blinds_map = share_poly_vec(
-                            &b_full,
-                            transcript.threshold,
-                            transcript.num_parties,
-                            &mut slot_rng,
-                        );
                     }
                 }
 
-                // Compute `w = A * y (mod q)` using Pairwise-Canceling PRF Masks (revealing ONLY w)
-                let mut w_poly = [Poly::ZERO; K];
-                for &id in &commit_committee {
-                    let lam = lambdas[&id];
-                    let ay_i = mat_vec_mul(&transcript.a_hat, &y_shares_map[&id]);
-                    let mask_i = replicas[&id].prf_book.zero_sum_mask_vec::<K>(
-                        id,
-                        &commit_committee,
-                        b"presig-w-commit",
-                        bundle_id,
-                        slot_idx as u32,
-                    );
-                    for k_idx in 0..K {
-                        let contrib = ay_i[k_idx].scale(lam).add(&mask_i[k_idx]);
-                        w_poly[k_idx] = w_poly[k_idx].add(&contrib);
-                    }
+                // Extract ONLY `w_1 = HighBits(A * y)` inside MPC; wipe raw `w` immediately.
+                let (w1_bytes, w1_polys) = mpc_extract_w1_only(transcript, &y_master);
+
+                let y_shares_map = share_poly_vec(
+                    &y_master,
+                    transcript.threshold,
+                    transcript.num_parties,
+                    &mut slot_rng,
+                );
+                let y_blinds_map = share_poly_vec(
+                    &b_master,
+                    transcript.threshold,
+                    transcript.num_parties,
+                    &mut slot_rng,
+                );
+
+                for p in &mut y_master {
+                    p.zeroize();
+                }
+                for p in &mut b_master {
+                    p.zeroize();
                 }
 
-                let w1_polys = high_bits_vec(&w_poly);
-                let w1_bytes = w1_encode(&w1_polys);
-
-                // Compute homomorphic commitments `C_{y, i}^{(b)} = A * y_i^{(b)} + B * blind_i^{(b)}`
+                // Perfectly-hiding full-rank `6 x 6` commitments `C_{y, i}^{(b)} = A * y_i + B * b_i`.
                 let mut y_comm_slot = BTreeMap::new();
                 for id in 1..=(transcript.num_parties as u32) {
                     let c_a = mat_vec_mul(&transcript.a_hat, &y_shares_map[&id]);
-                    let c_b = mat_vec_mul(&transcript.pedersen_b_hat, &y_blinds_map[&id]);
+                    let c_b = mat_vec_mul_k(&transcript.pedersen_b_hat, &y_blinds_map[&id]);
                     let comm: [Poly; K] = core::array::from_fn(|k_idx| c_a[k_idx].add(&c_b[k_idx]));
                     y_comm_slot.insert(id, comm);
                 }
@@ -207,7 +230,7 @@ impl PqPreSignatureStash {
         let mut per_node_y: BTreeMap<NodeId, Vec<[Poly; L]>> = (1..=transcript.num_parties as u32)
             .map(|id| (id, Vec::with_capacity(bundle_width)))
             .collect();
-        let mut per_node_b: BTreeMap<NodeId, Vec<[Poly; L]>> = (1..=transcript.num_parties as u32)
+        let mut per_node_b: BTreeMap<NodeId, Vec<[Poly; K]>> = (1..=transcript.num_parties as u32)
             .map(|id| (id, Vec::with_capacity(bundle_width)))
             .collect();
 
@@ -241,7 +264,7 @@ impl PqPreSignatureStash {
         }
     }
 
-    /// Pops one matched `PreSignatureBundle` for Deterministic State Machine (`SignWithThresholdContext`) pairing.
+    /// Pops one matched `PreSignatureBundle` for post-finality signing.
     pub fn consume_bundle(
         &mut self,
     ) -> Option<(

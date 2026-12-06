@@ -1,7 +1,11 @@
 //! Exact FIPS 204 `ML-DSA-65` polynomial ring R_q = Z_q[X]/(X^256 + 1), NTT,
-//! bit-packing, and high/low bit decomposition primitives.
+//! bit-packing, high/low bit decomposition, full-rank matrix expansion, and
+//! constant-time / zeroize utility helpers.
 
+use rand::{RngExt, SeedableRng};
+use rand_chacha::ChaCha20Rng;
 use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
+use zeroize::Zeroize;
 
 pub const Q: i32 = 8_380_417;
 pub const ZETA: i32 = 1753;
@@ -20,11 +24,45 @@ pub const SIG_BYTES: usize = 3309;
 pub const W1_BYTES: usize = 768; // 6 * 128 bytes (4 bits per coeff)
 pub const CTILDE_BYTES: usize = 48;
 
+/// Seeds a fresh `ChaCha20Rng` from the operating system CSPRNG (`getrandom`).
+pub fn os_seeded_rng() -> ChaCha20Rng {
+    let mut seed = [0u8; 32];
+    rand::rng().fill(&mut seed);
+    let rng = ChaCha20Rng::from_seed(seed);
+    seed.zeroize();
+    rng
+}
+
+/// Constant-time byte-slice equality comparison.
+#[inline]
+pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Poly(pub [i32; 256]);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NttPoly(pub [i32; 256]);
+
+impl Zeroize for Poly {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
+
+impl Zeroize for NttPoly {
+    fn zeroize(&mut self) {
+        self.0.zeroize();
+    }
+}
 
 impl Default for Poly {
     fn default() -> Self {
@@ -38,24 +76,23 @@ impl Default for NttPoly {
     }
 }
 
+/// Branchless reduction into `[0, Q - 1]`.
+/// Note: still uses hardware `%` instruction; production HSM/TEE targets should
+/// replace with constant-time Barrett reduction.
 #[inline]
 pub const fn mod_q(a: i64) -> i32 {
     let r = a % (Q as i64);
-    if r < 0 {
-        (r + Q as i64) as i32
-    } else {
-        r as i32
-    }
+    let mask = r >> 63; // -1 if r < 0 else 0
+    (r + (mask & (Q as i64))) as i32
 }
 
+/// Branchless centered reduction into `[-(Q - 1)/2, (Q - 1)/2]`.
 #[inline]
 pub const fn center_mod(a: i32) -> i32 {
     let r = mod_q(a as i64);
-    if r > Q / 2 {
-        r - Q
-    } else {
-        r
-    }
+    let diff = (Q / 2) - r; // < 0 iff r > Q / 2
+    let mask = diff >> 31; // -1 iff r > Q / 2 else 0
+    r - (mask & Q)
 }
 
 #[inline]
@@ -117,11 +154,15 @@ impl Poly {
 
     #[inline]
     pub fn inf_norm(&self) -> i32 {
-        self.0
-            .iter()
-            .map(|&c| center_mod(c).abs())
-            .max()
-            .unwrap_or(0)
+        let mut max_v = 0i32;
+        for &c in &self.0 {
+            let cc = center_mod(c);
+            let sign = cc >> 31;
+            let abs_c = (cc ^ sign) - sign;
+            let gt = (max_v - abs_c) >> 31; // -1 if abs_c > max_v
+            max_v = (abs_c & gt) | (max_v & !gt);
+        }
+        max_v
     }
 
     pub fn to_centered(&self) -> Self {
@@ -227,6 +268,19 @@ pub fn mat_vec_mul(a_hat: &[[NttPoly; L]; K], v: &[Poly; L]) -> [Poly; K] {
     core::array::from_fn(|i| w_hat[i].inv_ntt())
 }
 
+/// Square `K x K` (`6 x 6`) matrix-vector multiplication over `R_q` via NTT.
+pub fn mat_vec_mul_k(b_hat: &[[NttPoly; K]; K], v: &[Poly; K]) -> [Poly; K] {
+    let v_hat: [NttPoly; K] = core::array::from_fn(|j| v[j].ntt());
+    core::array::from_fn(|i| {
+        let mut acc = NttPoly::ZERO;
+        for j in 0..K {
+            let prod = b_hat[i][j].pointwise_mul(&v_hat[j]);
+            acc = acc.add(&prod);
+        }
+        acc.inv_ntt()
+    })
+}
+
 pub fn poly_mul(c: &Poly, v: &Poly) -> Poly {
     c.ntt().pointwise_mul(&v.ntt()).inv_ntt()
 }
@@ -259,6 +313,87 @@ pub fn expand_a(rho: &[u8; 32]) -> [[NttPoly; L]; K] {
         }
     }
     mat
+}
+
+fn pow_mod_q_internal(mut base: i64, mut exp: u32) -> i64 {
+    base = mod_q(base) as i64;
+    let mut acc = 1i64;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            acc = (acc * base) % (Q as i64);
+        }
+        base = (base * base) % (Q as i64);
+        exp >>= 1;
+    }
+    acc
+}
+
+/// Checks whether a `K x K` matrix in NTT domain has full rank `K` (invertible, `ker(B^T) = {0}`)
+/// across ALL 256 NTT evaluation slots.
+pub fn is_full_rank_k_ntt(mat: &[[NttPoly; K]; K]) -> bool {
+    for slot in 0..256 {
+        let mut m = [[0i64; K]; K];
+        for r in 0..K {
+            for c in 0..K {
+                m[r][c] = mod_q(mat[r][c].0[slot] as i64) as i64;
+            }
+        }
+        for col in 0..K {
+            let Some(pivot) = (col..K).find(|&r| m[r][col] != 0) else {
+                return false;
+            };
+            if pivot != col {
+                m.swap(pivot, col);
+            }
+            let inv_p = pow_mod_q_internal(m[col][col], (Q - 2) as u32);
+            for r in (col + 1)..K {
+                if m[r][col] == 0 {
+                    continue;
+                }
+                let factor = (m[r][col] * inv_p) % (Q as i64);
+                for c in col..K {
+                    m[r][c] = mod_q(m[r][c] - factor * m[col][c]) as i64;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Expands a provably invertible `K x K` (`6 x 6`) blinding matrix `B` over `R_q` in NTT domain.
+/// Guarantees `ker(B^T) = {0}` across all 256 NTT slots so `C_i = A * s_i + B * blind_i`
+/// has ZERO left-kernel leakage (unlike a tall `6 x 5` matrix).
+pub fn expand_invertible_k_ntt(rho: &[u8; 32], domain: &[u8]) -> [[NttPoly; K]; K] {
+    let mut counter = 0u32;
+    loop {
+        let mut mat = [[NttPoly::ZERO; K]; K];
+        for r in 0..K {
+            for s in 0..K {
+                let mut hasher = Shake128::default();
+                hasher.update(domain);
+                hasher.update(rho);
+                hasher.update(&counter.to_le_bytes());
+                hasher.update(&[s as u8, r as u8]);
+                let mut xof = hasher.finalize_xof();
+                let mut idx = 0usize;
+                let mut coeffs = [0i32; 256];
+                while idx < 256 {
+                    let mut b = [0u8; 3];
+                    xof.read(&mut b);
+                    let z = ((b[2] as i32 & 0x7F) << 16) | ((b[1] as i32) << 8) | (b[0] as i32);
+                    if z < Q {
+                        coeffs[idx] = z;
+                        idx += 1;
+                    }
+                }
+                mat[r][s] = NttPoly(coeffs);
+            }
+        }
+        if is_full_rank_k_ntt(&mat) {
+            return mat;
+        }
+        counter = counter.wrapping_add(1);
+    }
 }
 
 /// FIPS 204 Algorithm 29: SampleInBall(c_tilde) with weight TAU = 49.
@@ -312,11 +447,10 @@ pub fn decompose(r: i32) -> (i32, i32) {
     let mut r1 = (rp + 127) >> 7;
     r1 = (r1 * 1025 + (1 << 21)) >> 22;
     r1 &= 15;
-    let mut r0 = rp - r1 * 2 * GAMMA2;
-    if r0 > (Q - 1) / 2 {
-        r0 -= Q;
-    }
-    (r1, r0)
+    let r0 = rp - r1 * 2 * GAMMA2;
+    let gt = ((Q - 1) / 2 - r0) >> 31;
+    let r0_adj = r0 - (gt & Q);
+    (r1, r0_adj)
 }
 
 pub fn high_bits_vec(w: &[Poly; K]) -> [Poly; K] {

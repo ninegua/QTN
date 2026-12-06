@@ -1,14 +1,17 @@
 [package]
 name = "qtn-core"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 homepage = "https://quantumtrust.network"
 repository = "https://github.com/quantumtrust-network/qtn-core"
 license = "Apache-2.0"
-description = "QuantumTrust Network (qtn-core): Public WebPKI CQRP Merkle Tree Certificates (MTC) + Threshold ML-DSA-65 CA + Amber/BCHK+ PQ-vetKD + Quota/QTN Tokenomics"
+description = "QuantumTrust Network (qtn-core) Research Prototype: Self-Sustaining PoS-BFT Post-Quantum PKI Public Blockchain, Dual-Root CQRP MTC, Threshold ML-DSA-65 CA, ZK-Bound PQ-vetKD, and Proportional Quota/QTN Tokenomics"
 
 [dependencies]
 fips204 = "0.5"
+p256 = { version = "0.13", features = ["ecdsa"] }
+cbor2 = "1.2"
+cose2 = "0.7"
 sha2 = "0.11"
 sha3 = "0.12"
 shake = "0.1"
@@ -19,3 +22,4 @@ hex = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.23"
+zeroize = "1"
