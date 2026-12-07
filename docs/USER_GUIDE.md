@@ -33,7 +33,7 @@
 git clone https://github.com/quantumtrust-network/qtn-core.git
 cd qtn-core
 
-# 1. Run all 18 cryptography, tokenomics, DNS-01, and persistence unit tests
+# 1. Run all 27 cryptography, tokenomics, DNS-01, and persistence unit tests
 cargo test --release
 
 # 2. Build both binaries: `qtn-core` (node) and `qtn-cli` (user CLI)
@@ -72,7 +72,10 @@ Terminal 2 — generate post-quantum keys, fund from devnet faucet, bond stake, 
 ./target/release/qtn-cli faucet --key ./alice.json --liquid 50 --bond 20 --pq-lock
 ./target/release/qtn-cli faucet --key ./bob.json   --liquid 1  --bond 10 --pq-lock
 
-# Bond 10 more QTN (+20 daily Quota energy points)
+# Permanently burn QTN to mint 200 1-hop minted_gas (works even at 0 Gas balance!)
+./target/release/qtn-cli tx burn-gas --key ./alice.json --gas 200 --cbor
+
+# Bond 10 more QTN (secures PoS consensus & R_base rewards; does not mint free Gas)
 ./target/release/qtn-cli tx bond --key ./alice.json --amount 10 --cbor
 
 # Send 5 QTN encoded in RFC 8949 canonical CBOR with RFC 9052 COSE_Sign1 (-49)
@@ -96,37 +99,41 @@ Press `Ctrl+C` and restart `qtn-core --serve` with the same `--data-dir ./my-qtn
 | **Track A (Public WebPKI Root)** | Public browsers (Chrome 2027 CQRP, Mozilla, Safari) | `tls-server` (90d, pure `serverAuth`), `shortlived` (7d, pure `serverAuth`) | Yes (CCADB review) |
 | **Track B (Sovereign Native Root)** | **Ready immediately**: AI Agents (`PQ-ICCSA`), zero-trust mTLS (SPIFFE), `dMsg`, IoT, Web3 RPCs | `tls-client` (pure `clientAuth`), `mtls` (dual EKU + `uri` SAN), `PQ-ICCSA` | No (offline MTC / SDK verification) |
 
-### 2.2 Service-Staked PoS-BFT & Proportional `Quota` Energy
+### 2.2 E-RoT PoS-BFT & Dual-Layer Pure-BME `Gas`
 
-QuantumTrust removes PoW electricity bleed in favor of **Service-Staked PoS-BFT**:
-- **Block emission**: Genesis `8.0 QTN/block`, halving every `31,536,000` blocks (~2 years) down to a perpetual **`1.0 QTN/block`** tail floor.
-- **Distributable revenue split** (`base_emission + 50% burst_fees`):
-  - `40%` → L1 PoS validators & multi-vantage dACME attestors
-  - `45%` → L2 `9-of-13` threshold / HSM signer pool
+QuantumTrust removes PoW electricity bleed in favor of the **E-RoT (Equilibrium Root-of-Trust) Service-Staked PoS-BFT + Pure-BME `Gas`** model (mainnet reference genesis supply `100M QTN`; full schedule in [Blueprint §2](QUANTUMTRUST_BLUEPRINT.md)):
+- **Smooth exponential emission & 30d EMA burn recycling (no hard cap)**: Replaces cliff halvings with deterministic 30-day integer exponential decay from `1.50 QTN/block` ($T_{1/2} \approx 2.5$ yr) down to a perpetual **`0.25 QTN/block`** (`3.942M QTN/yr`) tail floor, plus **`α = 25%` × 30-day EMA daily `Gas`-mint burn recycling** (**75% permanently net-burned** — strictly anti-self-dealing). Long-run supply is dynamically bounded by "burn vs low tail".
+- **Five-pool Proof-of-Service split** (distributing `R_base(h) + burn_recycled(h)`, zero direct fee splits):
+  - `35%` → L1 PoS validators & multi-vantage dACME attestors
+  - `40%` → L2 `9-of-13` threshold / HSM signer & `PQ-vetKD` pool
   - `15%` → MTC-CT archive & independent mirror cosigner pool
-- **Slashing**: `50%` permanently burned + `50%` routed to the on-chain PKI Misissuance Insurance Pool.
+  - `7%` → Compliance & Audit Treasury (`TREASURY_POOL`, `10%` hard cap, for Track A WebTrust/ETSI audits & HSMs)
+  - `3%` → PKI Misissuance Insurance Pool (`INSURANCE_POOL`, capped at **`5%` of total supply**; **excess is auto-burned** and excluded from EMA recycling)
+- **Risk-symmetric tiered staking & slashing (no veToken bribery)**: Bonded/delegated stake secures consensus & five-pool rewards — it does **not** mint free `Gas`. Unbonding takes **14 days (`604,800` blocks)** for L1 validators/delegators and **28 days (`1,209,600` blocks)** for L2 threshold-HSM signers (`is_l2_signer = true`). Slashing permanently burns `50%` and routes `50%` to `INSURANCE_POOL`.
 
-Every 24-hour epoch (`43,200` 2s blocks), bonded stake accrues **Sybil-invariant linear energy**:
+Every operation consumes **prepaid, non-redeemable, one-hop `Gas`** anchored to **signing capacity** (zero external fiat oracle, zero privileged `Sponsor` role):
+- **Protocol-level fiat decoupling & one-hop transfer (`minted_gas` + `received_gas`)**: Users may buy `QTN` with USDC on exchanges and self-mint, or pay any off-chain Web2 Sponsor in fiat. `tx burn-gas` (`BurnQtnForGas`) **100% permanently burns `QTN`** into `recipient.minted_gas` (no reverse `Gas → QTN` redemption). `tx transfer-gas` (`TransferGas`) transfers `minted_gas` **once** into `to.received_gas` (consume-only, non-retransferable — blocking DEX/CEX pools while supporting voluntary refunds back to a Sponsor and account migration). All operations spend **`received_gas` before `minted_gas`**. Calling `burn-gas` at `0 Gas` automatically mints and consumes the `1 Gas` tx fee inline so accounts never soft-lock.
+- **Dual-layer dynamic rate controller**:
+  - **Lower floor `r_reserve`**: Active validators (`effective_stake > 0`) submit Passkey-signed `SetReserveGasRateVote` (`tx set-reserve-rate`) on-chain votes. The **BFT stake-weighted 50% median** updates once per 24h epoch (`43,200` blocks) clamped **`±12.5%`** (genesis `0.01 QTN/Gas`), preventing cold-start floor collapse. **Mobile operator app ready**: operators inspect `/chain/status` and `/chain/reserve-votes` and tune `r_reserve` with FaceID/TouchID — zero SSH, zero daemon restart.
+  - **Upper Stock-Flow dual-pressure**: Every `1,800` blocks (~1h), `mint_rate_uqtn` (bounds `[0.0001, 10.0] QTN/Gas`, floored at `r_reserve`) adjusts by up to **`±12.5%`** against `target_gas_per_window` (`10,000 Gas/h`, **`2×` mint cap = `20,000 Gas`**) using $D_{\text{eff}} = \max(G_{\text{mint}}, G_{\text{used}}) + P_{\text{stock}}$ (`> 24×` unspent `Gas` freezes downward decay and adds positive stock pressure to defeat silent hoarding).
 
-$$E_{\max} = \left\lfloor \frac{\text{bonded QTN}}{1\text{ QTN}} \right\rfloor \times 2 \quad \text{points / 24h}$$
+| Operation | `Gas` Cost | Genesis Rate Ref (`0.01 QTN/Gas`) |
+| :--- | :---: | :---: |
+| Light state (transfer, `burn-gas`, `transfer-gas`, `set-reserve-rate`, bond, delegate, key rotate/revoke, register account, guardian) | **`1`** | `0.01 QTN` |
+| MTC 7-day short-lived registration (`shortlived: true`) | **`2`** | `0.02 QTN` |
+| MTC 90-day / `PQ-ICCSA` register or rotate | **`5`** | `0.05 QTN` |
+| **Certificate / ACME / `PQ-ICCSA` revocation *(prepaid at issuance — never blocked)*** | **`0`** | `0.00 QTN` |
+| `PQ-vetKD` threshold key derivation | **`50`** | `0.50 QTN` |
+| `9-of-13` threshold X.509 7-day short-lived (`shortlived` profile) | **`80`** | `0.80 QTN` |
+| `9-of-13` threshold X.509 90-day (`tls-server` / `tls-client` / `mtls`) | **`120`** | `1.20 QTN` |
 
-Splitting `100 QTN` across 10 accounts yields the exact same `200` points as one account (`1×` Sybil invariant). Unbonding/undelegating stops energy accrual immediately and enforces a **14-day (`604,800`-block)** cooldown.
-
-| Operation | Energy (`pt`) | Burst Fee (50% burned) | Mandatory Floor Burn (100% burned) |
-| :--- | :---: | :---: | :---: |
-| Light state (transfer, bond, delegate, key rotate/revoke, register account, guardian) | `1` | `0.05 QTN` | `0.00 QTN` |
-| MTC / `PQ-ICCSA` register or rotate | `5` | `0.10 QTN` | `0.00 QTN` |
-| Revocation *(emergency revocation is never blocked by zero balance)* | `10` | `0.20 QTN` | `0.00 QTN` |
-| `PQ-vetKD` threshold key derivation | `50` | `0.50 QTN` | **`0.05 QTN`** |
-| `9-of-13` threshold X.509 certificate issuance | `100` | `1.00 QTN` | **`0.10 QTN`** |
-
-- **Zero-Token Web2 UX (EAB Sponsor)**: Attach RFC 8555 `externalAccountBinding` (`HS256`) on `/acme/new-account` so a Sponsor account automatically pays and burns `100%` of fees on the user's behalf.
+- **Zero-Token Web2 UX (EAB Sponsor)**: Attach RFC 8555 `externalAccountBinding` (`HS256`) on `/acme/new-account` so a Sponsor account pays `Gas` (or burns `QTN` on demand, `100%` permanently destroyed) on the user's behalf.
 
 ### 2.3 Irreversible Quantum Ratchet (`pq_lock`) & Lockout Guards
 
 - Accounts may onboard with legacy **`ES256` (NIST P-256, `COSE -7`)**.
 - Once an **`ML-DSA-65` (`COSE -49`, RFC 9964)** key is added and `pq_lock = true` is set, `ES256` is **permanently blocked from all state-mutating operations**.
-- **Lockout guards (`v0.4.0`)**: `RevokePasskey` forbids removing the account's last credential or its last `ML-DSA-65` credential while `pq_lock` is active. Add a backup post-quantum key and set a recovery guardian (`tx set-guardian`) before enabling `pq_lock`.
+- **Lockout guards (`v0.5.0`)**: `RevokePasskey` forbids removing the account's last credential or its last `ML-DSA-65` credential while `pq_lock` is active. Add a backup post-quantum key and set a recovery guardian (`tx set-guardian`) before enabling `pq_lock`.
 
 ---
 
@@ -233,15 +240,17 @@ Every ciphertext carries a Fiat-Shamir short-MLWE ZK proof verified independentl
 
 Global option: `--url <URL>` (default `http://127.0.0.1:18880`). Generated key files receive Unix mode `0600` and embed canonical RFC 9052 / RFC 9964 `COSE_Key` CBOR.
 
-- **Keys & Inspection**: `keygen`, `status`, `faucet`, `account`, `blocks`, `audit-smt`
+- **Keys & Inspection**: `keygen`, `vanity`, `status`, `reserve-votes`, `faucet`, `account`, `blocks`, `audit-smt`
 - **Signed `COSE_Sign1` Transactions** (`qtn-cli tx <subcmd> --key <file> [--cbor]`):
-  - `transfer --to <hex> --amount <QTN>`
-  - `bond --amount <QTN>` / `unbond --amount <QTN>` / `claim`
+  - `burn-gas --gas <UNITS> [--to <22-b64url>] [--max-qtn <QTN>] [--slippage-bps 1250]`
+  - `transfer-gas --to <22-b64url> --gas <UNITS>`
+  - `set-reserve-rate --rate <QTN>` *(validator Passkey vote on next 24h epoch `r_reserve` floor; mobile-app friendly, zero SSH/restart)*
+  - `transfer --to <22-b64url> --amount <QTN>`
+  - `bond --amount <QTN>` / `unbond --amount <QTN>` *(14d L1 / 28d L2 signer)* / `claim`
   - `delegate --validator <hex> --amount <QTN>` / `undelegate --validator <hex> --amount <QTN>`
   - `add-key --new-key <file> [--enable-pq-lock]` / `revoke-key --cred-id <id>`
   - `set-guardian --guardian <hex|none>`
   - `register-account --new-key <file> [--bond <QTN>] [--liquid <QTN>] [--pq-lock]`
-  - `sponsor-burn --ref <label> --amount <QTN>`
 - **PKI & Confidential Primitives**: `iccsa`, `mtc`, `vetkd`, `verify`
 
 Run `./target/release/qtn-cli --help` for full option details.
@@ -263,7 +272,7 @@ On restart, SMT-CT integrity is verified by deterministically rebuilding the 256
 
 ### 7.2 Prometheus Metrics (`GET /metrics`)
 
-Exports `qtn_block_height`, `qtn_mtc_window_id`, `qtn_active_certificates`, `qtn_revoked_certificates`, `qtn_presig_bundles_available`, `qtn_presig_refills_total`, `qtn_total_supply_uqtn`, `qtn_cumulative_burned_uqtn`, `qtn_sponsor_burned_uqtn`, `qtn_active_stake_uqtn`, `qtn_accounts_total`, `qtn_http_requests_total`, `qtn_certs_issued_total`, `qtn_certs_revoked_total`, and `qtn_vetkd_derived_total`.
+Exports `qtn_block_height`, `qtn_mtc_window_id`, `qtn_active_certificates`, `qtn_revoked_certificates`, `qtn_presig_bundles_available`, `qtn_presig_refills_total`, `qtn_total_supply_uqtn`, `qtn_cumulative_burned_uqtn`, `qtn_gas_mint_rate_uqtn`, `qtn_gas_reserve_rate_uqtn`, `qtn_base_block_reward_uqtn`, `qtn_burn_recycled_per_block_uqtn`, `qtn_ema_daily_burned_uqtn`, `qtn_gas_supply_total`, `qtn_gas_minted_total`, `qtn_gas_consumed_total`, `qtn_active_stake_uqtn`, `qtn_accounts_total`, `qtn_http_requests_total`, `qtn_certs_issued_total`, `qtn_certs_revoked_total`, and `qtn_vetkd_derived_total`.
 
 ### 7.3 Prototype Boundaries & Mainnet Roadmap
 

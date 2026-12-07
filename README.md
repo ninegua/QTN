@@ -1,15 +1,15 @@
-# QuantumTrust Network (`qtn-core` v0.4.0)
+# QuantumTrust Network (`qtn-core` v0.5.0)
 
 **[English](README.md) | [简体中文](README.zh-CN.md)** · [User Guide](docs/USER_GUIDE.md) · [API Reference](docs/API_REFERENCE.md) · [Blueprint Spec](docs/QUANTUMTRUST_BLUEPRINT.md)
 
-> **Devnet Prototype Notice (`v0.4.0`)**: `qtn-core` provides a complete, persistent **single-host Devnet prototype** implementing unified ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + `DNS-01` wildcards, `EAB` sponsor billing), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, `COSE_Sign1` Passkey transactions, CBOR/WAL persistence, and `qtn-cli`. **Do NOT use in production or custody real assets.** Multi-host BFT networking (e.g., Malachite / CometBFT), interactive distributed MPC DKG/truncation, encrypted P2P transport (mTLS / `X25519MLKEM768`), multi-ASN `CAA` checks, and FIPS 140-3 Level 3 HSM integration are tracked on the mainnet roadmap (see [Blueprint §5](docs/QUANTUMTRUST_BLUEPRINT.md)).
+> **Devnet Prototype Notice (`v0.5.0`)**: `qtn-core` provides a complete, persistent **single-host Devnet prototype** implementing unified ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + `DNS-01` wildcards, `EAB` sponsor billing), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, `COSE_Sign1` Passkey transactions, CBOR/WAL persistence, and `qtn-cli`. **Do NOT use in production or custody real assets.** Multi-host BFT networking (e.g., Malachite / CometBFT), interactive distributed MPC DKG/truncation, encrypted P2P transport (mTLS / `X25519MLKEM768`), multi-ASN `CAA` checks, and FIPS 140-3 Level 3 HSM integration are tracked on the mainnet roadmap (see [Blueprint §5](docs/QUANTUMTRUST_BLUEPRINT.md)).
 
 **Self-Sustaining Sovereign Post-Quantum PKI & Confidential Key-Derivation Public Blockchain**
 
 - **Official Website & DNS `CAA` Identity**: `https://quantumtrust.network` (`0 issue "quantumtrust.network"`)
 - **Official Repository**: `https://github.com/quantumtrust-network/qtn-core`
 - **Authority Distinguished Names**: `O=QuantumTrust Authority, CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`
-- **Consensus & Settlement Model**: Service-Staked **PoS-BFT** (zero PoW electricity bleed) + **`QTN`** + **Sybil-Invariant Proportional Weighted `Quota` Energy**
+- **Consensus & Settlement Model**: Service-Staked **PoS-BFT** (zero PoW electricity bleed) + **`QTN`** + **Pure-BME Capacity-Anchored `Gas`**
 - **Wire & Auth Standards**: **NIST FIPS 204** (`ML-DSA-65`), **RFC 9881** (X.509 ML-DSA), **RFC 9964** (`COSE -49` / `AKP`), **RFC 9052 / 9053** (`COSE_Sign1` / `COSE_Key` via `cose2`), **RFC 8949** (canonical CBOR via `cbor2`), **RFC 8555** (ACME v2 + `ES256` + `EAB` + `keyChange` + `dns-01`), **RFC 9773** (dynamic ARI)
 - **License**: Apache-2.0
 
@@ -25,10 +25,10 @@
    - **Fast BFT Finality Plane (`src/fast_plane.rs`)**: `43-of-64` two-round flooding signature over a 52-bit NTT-friendly prime (`Q_C = 2^52 - 4095`, `K_C = L_C = 10`, `N = 2,560`, `FLOOD_BOUND = 2^40`, `f + 1 = 22` dealers) targeting **~146.6-bit classical / ~133.0-bit quantum MLWE** and **~144.0-bit classical / ~130.6-bit quantum MSIS**, with FROST-style Round-1 commitment binding and `(height, view_round, signer_set)` mask separation.
    - **Replica-Verified ZK-Bound `PQ-vetKD` (`src/pq_vetkd.rs`)**: `9-of-13` threshold MLWE-KEM over the same 52-bit NTT ring (`N = 2,560`, `SMUDGE_BOUND = 2^45`, `ID_TAG_WEIGHT = 60` → `257-bit` identity space / `128.5-bit` birthday resistance). Every replica verifies a Fiat-Shamir short-MLWE well-formedness proof **before** releasing any partial share, blocking chosen-`u` extraction and cross-contract linear combination attacks.
    - **Standard CBOR / COSE Framing (`cbor2` + `cose2`)**: Binary RFC 8949 CBOR TCP framing and `COSE_Sign1` (`alg = -49`) P2P RPC authentication (`src/p2p_node.rs`), canonical CBOR MTC tree heads (`src/mtc_cqrp.rs`), plus real `COSE_Sign1` / `COSE_Key` Passkey authentication for both **NIST P-256 ECDSA (`COSE -7`)** and **`ML-DSA-65` (`COSE -49`, RFC 9964)** (`src/chain_kernel.rs`).
-3. **Self-Sustaining PoS-BFT Economics (`src/chain_kernel.rs`)**:
-   - **Zero PoW Bleed**: Removed v0.2.1 PoW mining (which leaked 40% of rewards to electricity). Block rewards + 50% of burst fees split **40% L1 PoS Validators & Multi-Vantage dACME Attestors / 45% L2 Threshold-HSM Signers / 15% MTC-CT Archive & Mirror Cosigners**, plus validator **slashing** (50% burn / 50% PKI Misissuance Insurance Pool).
-   - **Sybil-Invariant Proportional Weighted `Quota` Energy**: `2` energy points per whole bonded `QTN` per 24h epoch (`43,200` 2s blocks) — splitting `100 QTN` across 10 accounts produces the exact same `200` points (`1×`). Operations consume weighted costs (`1 / 5 / 10 / 50 / 100 pt`), unbonding carries a **14-day cooldown**, and heavy MPC syscalls carry a **mandatory 100% floor burn** (`0.05 QTN` `vetKD`, `0.10 QTN` X.509).
-   - **Web2 Fiat/USDC Sponsor Buyback-and-Burn**: Supports frictionless ACME UX where sponsors settle Web2 billing by purchasing and permanently burning `QTN` on-chain.
+3. **E-RoT (Equilibrium Root-of-Trust) PoS-BFT Economics (`src/chain_kernel.rs`)**:
+   - **Smooth Exponential Emission + Burn Recycling + Five-Pool Split**: Eliminates PoW bleed with mainnet reference genesis `100M QTN`, deterministic 30-day integer exponential decay (`1.50 → 0.25 QTN/block` perpetual tail, `T_½ ≈ 2.5 yr`, no hard cap — dynamically bounded by "burn vs low tail"), and **`α = 25%` × 30-day EMA burn recycling** (75% permanently net-burned). Splits rewards **35% L1 Validators & dACME / 40% L2 Threshold-HSM Signers / 15% MTC-CT Archive / 7% `TREASURY_POOL` (`10%` hard cap) / 3% `INSURANCE_POOL` (`5%` supply cap, excess auto-burned)**, plus **slashing** (50% burn / 50% insurance) and tiered unbonding (**14d L1 / 28d L2 signer**, no veToken bribery).
+   - **Dual-Layer Zero-Oracle One-Hop `Gas`**: No free staking quotas; security-aligned costs (light `1` / MTC 7d `2` / MTC 90d `5` / **revocation `0` prepaid** / `PQ-vetKD` `50` / X.509 7d `80` / X.509 90d `120`) across symmetric **`minted_gas`** (1-hop transferable) and **`received_gas`** (0-hop, spent first). `GasRateState` pairs a **BFT stake-weighted 50% median validator reserve floor `r_reserve`** (24h epoch `±12.5%`, updated via Passkey-signed `SetReserveGasRateVote` — mobile operator app ready with zero SSH/restart) with an **hourly Stock-Flow dual-pressure controller** (`10,000 Gas/h` target, `2×` mint cap, `>24×` unspent stock pressure defeating silent hoarding).
+   - **Fiat / USDC Decoupling**: Zero fiat/USDC logic or privileged Sponsor roles on-chain — users either buy `QTN` on exchanges and self-mint `Gas`, or purchase `Gas` off-chain from any permissionless Web2 Sponsor (with refunds handled off-chain + optional 1-hop `TransferGas` return).
 
 ## Repository Structure
 
@@ -53,14 +53,14 @@ qtn-core/
 │   ├── pki_chain.rs     # Genesis 11-of-16 Root & 9-of-13 Issuing CA with multi-SAN signed dACME
 │   ├── chain_kernel.rs  # PoS-BFT kernel: COSE_Sign1 Passkeys, staking/delegation, pq_lock, auto-refill
 │   ├── bin/qtn-cli.rs   # Zero-dependency user & developer CLI (keygen/tx/iccsa/mtc/vetkd/verify)
-│   ├── lib.rs           # Library exports & 18 cryptographic/security/persistence unit tests
-│   └── main.rs          # v0.4.0 sovereign chain simulation, artifact exporter & configurable node daemon
+│   ├── lib.rs           # Library exports & 27 cryptographic/security/persistence unit tests
+│   └── main.rs          # v0.5.0 sovereign chain simulation, artifact exporter & configurable node daemon
 ├── docs/
-│   ├── USER_GUIDE.md                   # Complete User & Developer Guide (v0.4.0, EN)
-│   ├── USER_GUIDE.zh-CN.md             # Complete User & Developer Guide (v0.4.0, ZH)
-│   ├── API_REFERENCE.md                # 36-Route HTTP API & CBOR/COSE CDDL Reference (v0.4.0)
-│   ├── QUANTUMTRUST_BLUEPRINT.md       # Protocol, Crypto & Tokenomics Spec (v0.4.0, EN)
-│   └── QUANTUMTRUST_BLUEPRINT.zh-CN.md # Protocol, Crypto & Tokenomics Spec (v0.4.0, ZH)
+│   ├── USER_GUIDE.md                   # Complete User & Developer Guide (v0.5.0, EN)
+│   ├── USER_GUIDE.zh-CN.md             # Complete User & Developer Guide (v0.5.0, ZH)
+│   ├── API_REFERENCE.md                # 37-Route HTTP API & CBOR/COSE CDDL Reference (v0.5.0)
+│   ├── QUANTUMTRUST_BLUEPRINT.md       # Protocol, Crypto & Tokenomics Spec (v0.5.0, EN)
+│   └── QUANTUMTRUST_BLUEPRINT.zh-CN.md # Protocol, Crypto & Tokenomics Spec (v0.5.0, ZH)
 ├── verify_openssl.py    # Independent OpenSSL 4.1+ X.509v3 chain, EKU, AIA/CDP, serial & CRL verifier
 └── e2e_acme_client.py   # 16-stage live ACME v2 (PQ+ES256+EAB+DNS-01+mTLS) + persistence + CLI E2E suite
 ```
@@ -68,7 +68,7 @@ qtn-core/
 ## Quick Start & Verification
 
 ```bash
-# 1. Run all 18 unit, security regression, DNS-01 & persistence tests
+# 1. Run all 27 unit, security regression, DNS-01 & persistence tests
 cargo test --release
 
 # 2. Build both binaries (`qtn-core` node & `qtn-cli` user CLI)
@@ -86,16 +86,16 @@ python3 verify_openssl.py
 python3 e2e_acme_client.py
 ```
 
-## Key Changes in `v0.4.0` (Minimum Usable Devnet Loop)
+## Key Capabilities in `v0.5.0` (Unified AccountId, Compact CBOR & Pure-BME One-Hop `Gas`)
 
-- **Unified Gateway & Chain Ledger**: `AcmeGatewayState` now directly owns `QuantumTrustChain` — every ACME issuance, revocation, `PQ-ICCSA` operation, and `PQ-vetKD` derivation settles real proportional `Quota` energy, burst/floor `QTN` burns, or **Web2 EAB (`HS256`) Sponsor buyback-burns** and seals a `43-of-64` PQ-finalized block.
+- **Unified Gateway & Chain Ledger**: `AcmeGatewayState` directly owns `QuantumTrustChain` — every ACME issuance, revocation, `PQ-ICCSA` operation, and `PQ-vetKD` derivation settles pure-BME capacity-anchored **`Gas`** or **Web2 EAB (`HS256`) Sponsor on-demand `QTN → Gas` burns** (100% permanently burned) and seals a `43-of-64` PQ-finalized block.
 - **Dynamic UTC Clock, Auto-Replenishment & Rolling MTC**: Replaced all hardcoded timestamps (`src/time_util.rs`), implemented **dynamic RFC 9773 ARI** (shifting immediately upon revocation), automatic pre-signature bundle replenishment (never stalls after 15 certs), and automatic **rolling `SignedMtcTreeHead`** updates with `?format=cbor` support.
 - **Standard ACME Interoperability & Profiles**: Added **`ES256` (NIST P-256)** JWS account support alongside `ML-DSA-65`, **`POST /acme/key-change`** (`ES256 → ML-DSA-65` + optional `pqLock`), `POST /acme/acct/{id}` & `/orders`, pure-Rust RFC 1035 **`dns-01` UDP TXT queries** (enabling `*.example.com` wildcards), real DNS `--public-http01` with private-IP SSRF blocking, 4 profiles (`tls-server`, `shortlived`, `tls-client`, `mtls` + SPIFFE URI SANs), plus RFC 5280 **AIA** (`/pki/ica.pem`) and **CDP** (`/pki/crl.pem`) extensions.
-- **Atomic CBOR Persistence & Chain Ops**: Added `--data-dir` atomic canonical CBOR snapshots (`state.cbor`, `devnet_keys.cbor` `0600`) and wired per-replica `fsync`ed `wal/replica-*.wal` tombstones; added `BondStake`, `DelegateStake`, `UndelegateStake`, `RevokePasskey` (with lockout guards), `SetGuardianRecovery`, `RegisterAccount`, and `SponsorEabFeeBurn`.
-- **Chain RPC, Metrics & `qtn-cli`**: Exposed 36 total HTTP routes (`/acme/*`, `/pki/*`, `/chain/*` supporting CBOR/JSON txs, `/metrics`) and shipped zero-dependency **`qtn-cli`**, plus unified user & API documentation (removing stale pre-v0.3.0 HTML snapshots).
+- **Atomic CBOR Persistence & Chain Ops**: Added `--data-dir` atomic integer-keyed canonical CBOR snapshots (`state.cbor`, `schema_version = 6`, `devnet_keys.cbor` `0600`) and wired per-replica `fsync`ed `wal/replica-*.wal` tombstones; supports `BurnQtnForGas`, `TransferGas`, `SetReserveGasRateVote`, `BondStake`, `DelegateStake`, `UndelegateStake`, `RevokePasskey` (with lockout guards), `SetGuardianRecovery`, and `RegisterAccount` (with mandatory `COSE_Sign1` PoP).
+- **Chain RPC, Metrics & `qtn-cli`**: Exposed 37 total HTTP routes (`/acme/*`, `/pki/*`, `/chain/*` supporting CBOR/JSON txs & mobile-ready `/chain/reserve-votes`, `/metrics`) and shipped zero-dependency **`qtn-cli`**, plus unified user & API documentation (removing stale pre-v0.3.0 HTML snapshots).
 
 ## Documentation
 
-- **User & Developer Guide (`v0.4.0`)**: [English (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md) · [简体中文 (`docs/USER_GUIDE.zh-CN.md`)](docs/USER_GUIDE.zh-CN.md)
-- **HTTP / CBOR / COSE API Reference**: [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) (36 endpoints + RFC 8610 CDDL)
+- **User & Developer Guide (`v0.5.0`)**: [English (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md) · [简体中文 (`docs/USER_GUIDE.zh-CN.md`)](docs/USER_GUIDE.zh-CN.md)
+- **HTTP / CBOR / COSE API Reference**: [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) (37 endpoints + RFC 8610 CDDL)
 - **Protocol, Crypto & Tokenomics Blueprint**: [English (`docs/QUANTUMTRUST_BLUEPRINT.md`)](docs/QUANTUMTRUST_BLUEPRINT.md) · [简体中文 (`docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md`)](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md)

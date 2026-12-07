@@ -33,7 +33,7 @@
 git clone https://github.com/quantumtrust-network/qtn-core.git
 cd qtn-core
 
-# 1. 运行全部 18 项密码学、经济模型、DNS-01 与持久化单元测试
+# 1. 运行全部 27 项密码学、经济模型、DNS-01 与持久化单元测试
 cargo test --release
 
 # 2. 编译两个二进制文件：节点 qtn-core 与命令行工具 qtn-cli
@@ -74,14 +74,17 @@ python3 e2e_acme_client.py
 ./target/release/qtn-cli faucet --key ./alice.json --liquid 50 --bond 20 --pq-lock
 ./target/release/qtn-cli faucet --key ./bob.json   --liquid 1  --bond 10 --pq-lock
 
-# 追加质押 10 QTN（立即提升每日 Quota 能量额度）
+# 单向烧毁 QTN 铸造 200 Gas（即使账户当前为 0 Gas 也会内联自动铸扣 1 Gas 交易费，永不锁死）
+./target/release/qtn-cli tx burn-gas --key ./alice.json --gas 200 --cbor
+
+# 追加自质押 10 QTN（用于 PoS 共识担保与 R_base 收益，不赠送免费 Gas）
 ./target/release/qtn-cli tx bond --key ./alice.json --amount 10 --cbor
 
 # 给 Bob 转账 5 QTN（使用 RFC 8949 规范 CBOR + RFC 9052 COSE_Sign1）
 BOB_ID=$(python3 -c 'import json; print(json.load(open("bob.json"))["account_id"])')
 ./target/release/qtn-cli tx transfer --key ./alice.json --to "$BOB_ID" --amount 5 --cbor
 
-# 查看账户余额、能量、nonce 与网络状态
+# 查看账户 QTN / Gas 余额、nonce 与网络状态（含动态 Gas 汇率）
 ./target/release/qtn-cli account --key ./alice.json
 ./target/release/qtn-cli status
 ```
@@ -99,41 +102,47 @@ BOB_ID=$(python3 -c 'import json; print(json.load(open("bob.json"))["account_id"
 | **Track A（公共 WebPKI 合规根）** | 面向公共浏览器的网站 HTTPS（对齐 Chrome 2027 CQRP 与 CA/B BR）                                         | `tls-server`（90 天，纯 `serverAuth`）、`shortlived`（7 天，纯 `serverAuth`） |    是（主网需 CCADB 审批）    |
 | **Track B（原生主权根）**         | **立即可用**：AI Agent 身份（`PQ-ICCSA`）、微服务零信任 mTLS（SPIFFE）、`dMsg` 加密通信、IoT、Web3 RPC | `tls-client`（纯 `clientAuth`）、`mtls`（双 EKU + `uri` SAN）、`PQ-ICCSA`     | 否（通过 MTC / SDK 离线验证） |
 
-### 2.2 自造血 PoS-BFT 与 `Quota` 能量计费
+### 2.2 E-RoT PoS-BFT 与双层纯 BME `Gas` 计费
 
-QuantumTrust 已移除 PoW 挖矿能耗失血，采用**服务质押型 PoS-BFT**：
-- **区块基础发行**：创世 `8.0 QTN/块`，每 `31,536,000` 块（约 2 年）减半，直至 **`1.0 QTN/块`** 永续尾部保底。
-- **可分配收益池（基础发行 + 50% 突发手续费）**：
-  - `40%` → L1 PoS 验证者与多视角 dACME 校验节点
-  - `45%` → L2 `9-of-13` 门限 / HSM 签名池
+QuantumTrust 已移除 PoW 挖矿能耗失血，采用 **E-RoT（均衡信任根）服务质押型 PoS-BFT + 纯 BME（燃烧铸造均衡）`Gas`**（主网参考创世供应量 `100M QTN`，详见[协议蓝图 §2](QUANTUMTRUST_BLUEPRINT.zh-CN.md)）：
+- **平滑指数发行与 30 天 EMA 销毁回收（无硬顶）**：废除悬崖减半，从 `1.50 QTN/块` 按 30 天步进指数衰减（$T_{1/2} \approx 2.5$ 年）至 **`0.25 QTN/块`**（`3.942M QTN/年`）永续尾部；另按 **`α = 25%` × 30 天 EMA 日销毁量**平滑回收补充安全预算（**75% 永久净销毁**，严格抗自刷套利）。长期供应量由“销毁 vs 低尾部”动态约束。
+- **五池 Proof-of-Service 分配（`R_base(h) + burn_recycled(h)`，零直接手续费分成）**：
+  - `35%` → L1 PoS 验证者与多视角 dACME 校验节点
+  - `40%` → L2 `9-of-13` 门限 / HSM 签名与 `PQ-vetKD` 池
   - `15%` → MTC-CT 归档与独立镜像共签池
-- **罚没（Slashing）**：违规节点质押罚没 `50%` 永久销毁 + `50%` 进入 PKI 误签保险池。
+  - `7%` → 合规与审计国库池（`TREASURY_POOL`，硬顶 `10%`，用于 Track A WebTrust/ETSI 审计与 HSM）
+  - `3%` → PKI 误签保险池（`INSURANCE_POOL`，上限为总供应量 **`5%`**，**超额自动永久销毁**且不计入 EMA）
+- **风险对称分层质押与罚没（拒绝 veToken 贿选）**：自质押（`bond`）与委托（`delegate`）仅用于 PoS 共识安全与收益分配，**不赠送免费 `Gas`**。L1 验证 / 委托解押冷却 **14 天（`604,800` 块）**，L2 门限-HSM 签名者（`is_l2_signer = true`）解押冷却 **28 天（`1,209,600` 块）**。违规节点罚没 `50%` 永久销毁 + `50%` 进入 `INSURANCE_POOL`。
 
-#### 按质押比例加权的抗女巫 `Quota` 能量池
+#### 签名能力锚定单跳 `Gas` 与双层零预言机动态汇率
 
-每个 24 小时周期（`43,200` 个 2 秒块），账户按自质押量（`locked_bond_uqtn`）线性获得能量：
+- **账号平等、单向不可逆、单跳转让（`minted_gas` + `received_gas`）**：
+  - 协议层**不感知法币/USDC，也不设任何特权 Sponsor 角色**。用户可在交易所用 USDC 买 `QTN` 后自铸，也可在链下向任意第三方 Sponsor 付法币购买。
+  - `tx burn-gas`（`BurnQtnForGas`）**100% 永久销毁 `QTN`** 铸入目标账户的 **`minted_gas`**（支持 `--to <22-b64url>` 直接为他人铸造），永久禁止 `Gas → QTN` 反向兑换。
+  - `tx transfer-gas`（`TransferGas`）允许将 **`minted_gas` 单跳转出 1 次**，落入接收方的 **`received_gas`**（仅可消费、不可再转，彻底阻断多跳 DEX/CEX 二级市场）。协商退单时用户可将未用 `minted_gas` 转回给 Sponsor（落入 `sponsor.received_gas` 供其自身或 EAB 网关优先消耗），换号时也可自助迁移。
+  - **消费优先级**：所有操作**优先消耗 `received_gas`**，不足再扣 `minted_gas`。
+- **零余额防锁死**：`totalGas == 0` 时调用 `tx burn-gas` 会自动内联多铸并消耗 `1 Gas` 作为交易费。
+- **双层动态汇率（零法币预言机）**：
+  - **下层保留汇率 `r_reserve`**：验证者（有效质押 `> 0`）通过 Passkey 签名交易 `SetReserveGasRateVote`（`tx set-reserve-rate`）投票，按 **BFT 质押加权 50% 中位数**每 24h epoch（`43,200` 块）限幅 **`±12.5%`** 更新（创世 `0.01 QTN/Gas`），彻底防止冷启动跌穿。**面向手机运维客户端就绪**：运维者可在移动端实时查看 `/chain/status` 与 `/chain/reserve-votes` 并用 FaceID/TouchID 调价，无需 SSH 登录或重启节点进程。
+  - **上层 Stock-Flow 存量-流量双压**：每 `1,800` 块（≈ 1 小时）按 $D_{\text{eff}} = \max(G_{\text{mint}}, G_{\text{used}}) + P_{\text{stock}}$ 对标创世目标产能 `10,000 Gas/h`（单窗口 **`±12.5%`**、铸造上限 **`2×` = `20,000 Gas`**；边界 `[0.0001, 10.0] QTN/Gas` 且永不低于 `r_reserve`）。当全网未消耗 `Gas > 24×` 目标产能时冻结下调并主动叠加存量涨价压力，阻断卡线静默囤积。
 
-$$E_{\max} = \left\lfloor \frac{\text{已质押 } QTN}{1\text{ QTN}} \right\rfloor \times 2 \quad \text{点 / 24h}$$
+| 操作类型                                                                                                  | `Gas` 消耗 | 创世汇率参考（`0.01 QTN/Gas`） |
+| :-------------------------------------------------------------------------------------------------------- | :--------: | :----------------------------: |
+| 轻量交易（转账、`burn-gas`、`transfer-gas`、`set-reserve-rate`、质押、委托、轮换/撤销密钥、开户、设守护者） |   **`1`**  |           `0.01 QTN`           |
+| MTC 7 天短效证书注册（`shortlived: true`）                                                                 |   **`2`**  |           `0.02 QTN`           |
+| MTC 90 天 / `PQ-ICCSA` 注册与轮换                                                                         |   **`5`**  |           `0.05 QTN`           |
+| **证书 / ACME / `PQ-ICCSA` 吊销（签发时预付，永不阻断紧急吊销）**                                          |   **`0`**  |           `0.00 QTN`           |
+| `PQ-vetKD` 门限机密密钥派生                                                                                |  **`50`**  |           `0.50 QTN`           |
+| `9-of-13` 门限 X.509 7 天短效证书（`shortlived` profile）                                                  |  **`80`**  |           `0.80 QTN`           |
+| `9-of-13` 门限 X.509 90 天证书（`tls-server` / `tls-client` / `mtls`）                                     | **`120`**  |           `1.20 QTN`           |
 
-将 `100 QTN` 拆成 10 个 `10 QTN` 账户总能量仍是 `200` 点（严格 `1×` 抗女巫）。发起解押（`unbond` / `undelegate`）后立即停止产能量，并进入 **14 天（`604,800` 块）**冷静期。
-
-| 操作类型                                                    | 能量消耗（`pt`） | 能量不足时的突发费（50% 销毁） | 强制底价燃烧（100% 永久销毁） |
-| :---------------------------------------------------------- | :--------------: | :----------------------------: | :---------------------------: |
-| 轻量交易（转账、质押、委托、轮换/撤销密钥、开户、设守护者） |       `1`        |           `0.05 QTN`           |          `0.00 QTN`           |
-| MTC / `PQ-ICCSA` 注册与轮换                                 |       `5`        |           `0.10 QTN`           |          `0.00 QTN`           |
-| 证书 / `PQ-ICCSA` 吊销（注：紧急吊销永不因欠费被拒）        |       `10`       |           `0.20 QTN`           |          `0.00 QTN`           |
-| `PQ-vetKD` 门限机密密钥派生                                 |       `50`       |           `0.50 QTN`           |        **`0.05 QTN`**         |
-| `9-of-13` 门限 X.509 证书签发（ACME finalize / 链上签发）   |      `100`       |           `1.00 QTN`           |        **`0.10 QTN`**         |
-
-**快速算例**：
-- 质押 **`50 QTN`** → 每 24h 获得 **`100 pt`**，每天可覆盖 **1 张 X.509 证书**（仍需支付 `0.10 QTN` 强制底价燃烧）或 **2 次 `PQ-vetKD` 派生**（每次底价燃烧 `0.05 QTN`）或 **20 次 `PQ-ICCSA` 注册**。
-- **Web2 零持币模式（EAB Sponsor）**：在 `/acme/new-account` 附带 `externalAccountBinding`（HS256），全部突发费与底价费由 Sponsor 账户代付并 **100% 回购销毁**，终端运维无需持有 `QTN`。
+- **Web2 零持币模式（EAB Sponsor）**：在 `/acme/new-account` 附带 `externalAccountBinding`（HS256），全部 `Gas` 由 Sponsor 账户扣除或按需即时烧毁 `QTN` 铸造（**100% 永久销毁**），终端运维无需持有 `QTN`。
 
 ### 2.3 不可逆量子棘轮（`pq_lock`）与防锁死护栏
 
 - 账户可先用经典 **`ES256`（NIST P-256，`COSE -7`）** 注册以兼容现有设备与 ACME 客户端。
 - 添加 **`ML-DSA-65`（`COSE -49`，RFC 9964）** 密钥并开启 `pq_lock = true` 后，经典 `ES256` 将**永久禁止**执行**任何**状态变更操作（包括转账、解押、发证、轮换）。
-- **防锁死保护（`v0.4.0`）**：
+- **防锁死保护（`v0.5.0`）**：
   - `RevokePasskey` 禁止删除账户的**最后一把凭证**；
   - 当 `pq_lock = true` 时，禁止删除**最后一把 `ML-DSA-65` 凭证**；
   - 强烈建议在开启 `pq_lock` 前添加至少 2 把后量子硬件密钥，并通过 `tx set-guardian` 绑定守护者账户。
@@ -211,7 +220,7 @@ acme.example.org {
 3. **`POST /acme/new-account`** 使用 `ML-DSA-65` 或 `ES256` JWK 开户（可选附带 `externalAccountBinding`）。
 4. **`POST /acme/new-order`** 提交 `identifiers`（`dns` 及 Track B `uri`）与 `profile`。
 5. **`POST /acme/authz/{id}`** → 部署 `http-01` 文件（`/.well-known/acme-challenge/{token}` 内容 `{token}.{thumbprint}`）或 `dns-01` TXT 记录（`_acme-challenge.{base_domain}` 内容 `base64url(SHA256(keyAuth))`）→ **`POST /acme/chall/{id}`** 触发 13 节点 dACME 并行核验。
-6. **`POST /acme/finalize/{id}`** 提交 `ML-DSA-65` DER CSR；节点自动检查能量/余额或 EAB Sponsor、**自动补充预签名池（永不在第 15 张耗尽）**、执行 `9-of-13` 门限签名、滚动签发新 **MTC 窗口树头** 并返回 `certificate`、`qtnSerialHex`、`qtnAriCertId` 与 `qtnFeeReceipt`。
+6. **`POST /acme/finalize/{id}`** 提交 `ML-DSA-65` DER CSR；节点自动检查 `Gas` 余额或 EAB Sponsor（`shortlived` 扣 `80 Gas`，其余扣 `120 Gas`）、**自动补充预签名池（永不在第 15 张耗尽）**、执行 `9-of-13` 门限签名、滚动签发新 **MTC 窗口树头** 并返回 `certificate`、`qtnSerialHex`、`qtnAriCertId` 与 `qtnFeeReceipt`。
 7. **`GET /acme/renewal-info/{qtnAriCertId}`**（RFC 9773 ARI）：正常证书返回 2/3 生命周期处的建议续期窗口（附 `Retry-After: 21600`）；**一旦证书被吊销，建议窗口立即切换为 `[now, now + 1h]`**。
 8. **`POST /acme/key-change`**（RFC 8555 §7.3.5）：通过嵌套内层 JWS 将 `ES256` 账户无损升级至 `ML-DSA-65`（内层 payload 加 `"pqLock": true` 可同步开启不可逆量子棘轮）。
 
@@ -297,7 +306,7 @@ curl -s http://127.0.0.1:18880/pki/crl.pem  -o crl.pem
   --message "top-secret-api-token" \
   --out ./vault.ct.json
 
-# 2. JWS 鉴权向 9-of-13 副本请求传输盲化份额并在本地明文恢复（消耗 50 pt + 0.05 QTN 底价销毁）
+# 2. JWS 鉴权向 9-of-13 副本请求传输盲化份额并在本地明文恢复（消耗 50 Gas）
 ./target/release/qtn-cli vetkd derive \
   --key ./alice.json \
   --ct ./vault.ct.json
@@ -314,15 +323,19 @@ curl -s http://127.0.0.1:18880/pki/crl.pem  -o crl.pem
 | 命令                  | 用途                                       | 关键参数                                                                                             |
 | :-------------------- | :----------------------------------------- | :--------------------------------------------------------------------------------------------------- |
 | `keygen`              | 生成 `ML-DSA-65` 或 `ES256` 密钥文件       | `--alg mldsa65\|es256 --out <file> [--cred-id <id>]`                                                 |
-| `status`              | 查看链高度、供应/销毁、奖励池与 P2P 在线数 | `[--url <url>]`                                                                                      |
-| `faucet`              | Devnet 注册或充值账户                      | `--key <file> [--liquid 100] [--bond 20] [--pq-lock]`                                                |
-| `account`             | 查询余额、能量、nonce、委托与 `COSE_Key`   | `--key <file>` 或 `--id <22-b64url>`（支持 `--id=-xxx`）                                             |
+| `status`              | 查看链高度、E-RoT 发行/销毁、五池余额与 P2P 在线数 | `[--url <url>]`                                                                                      |
+| `reserve-votes`       | 查看验证者 `r_reserve` 投票明细与质押加权中位数    | `[--url <url>]`                                                                                      |
+| `faucet`              | Devnet 注册或充值账户                      | `--key <file> [--liquid 100] [--bond 20] [--gas 0] [--pq-lock]`                                      |
+| `account`             | 查询 `QTN`/`Gas` 余额、nonce、委托与密钥   | `--key <file>` 或 `--id <22-b64url>`（支持 `--id=-xxx`）                                             |
 | `vanity`              | 多线程零私钥并行挖取靓号 `AccountId`       | `--key <file>` 或 `--alg <alg> --pubkey <hex>`，配 `--prefix/--suffix [--ignore-case] [--threads N]` |
 | `blocks`              | 分页查询已终局区块摘要                     | `[--from 0] [--limit 20]`                                                                            |
 | `audit-smt`           | 导出透明日志全量 SMT 记录与吊销日期        | `[--url <url>]`                                                                                      |
-| `tx transfer`         | 转账 `QTN`                                 | `--key <f> --to <hex> --amount <QTN> [--cbor]`                                                       |
-| `tx bond`             | 追加自质押（提升 `Quota` 能量）            | `--key <f> --amount <QTN> [--cbor]`                                                                  |
-| `tx unbond`           | 发起解押（进入 14 天冷静期）               | `--key <f> --amount <QTN> [--cbor]`                                                                  |
+| `tx burn-gas`         | 单向烧毁 `QTN` 铸造 `minted_gas`（支持代充） | `--key <f> --gas <UNITS> [--to <22-b64url>] [--max-qtn <QTN>] [--slippage-bps 1250] [--cbor]`        |
+| `tx transfer-gas`     | 单跳转让 `minted_gas → received_gas`       | `--key <f> --to <22-b64url> --gas <UNITS> [--cbor]`                                                  |
+| `tx set-reserve-rate` | 验证者 Passkey 投票调整下周期 `r_reserve`  | `--key <f> --rate <QTN> [--cbor]`（免 SSH/免重启，适配手机运维客户端）                               |
+| `tx transfer`         | 转账 `QTN`                                 | `--key <f> --to <22-b64url> --amount <QTN> [--cbor]`                                                 |
+| `tx bond`             | 追加 PoS 自质押（担保共识，不赠送 `Gas`）  | `--key <f> --amount <QTN> [--cbor]`                                                                  |
+| `tx unbond`           | 发起解押（L1 14 天 / L2 签名者 28 天冷静期） | `--key <f> --amount <QTN> [--cbor]`                                                                  |
 | `tx claim`            | 领取冷静期届满的解押 `QTN`                 | `--key <f> [--cbor]`                                                                                 |
 | `tx delegate`         | 委托质押给 L1 验证者账户                   | `--key <f> --validator <hex> --amount <QTN> [--cbor]`                                                |
 | `tx undelegate`       | 取消委托（进入 14 天冷静期）               | `--key <f> --validator <hex> --amount <QTN> [--cbor]`                                                |
@@ -330,13 +343,12 @@ curl -s http://127.0.0.1:18880/pki/crl.pem  -o crl.pem
 | `tx revoke-key`       | 撤销丢失/泄露的凭证（带防锁死检查）        | `--key <f> --cred-id <id> [--cbor]`                                                                  |
 | `tx set-guardian`     | 设置或清除恢复守护者账户                   | `--key <f> --guardian <hex\|none> [--cbor]`                                                          |
 | `tx register-account` | 用自有余额赞助新开链上账户（零增发）       | `--key <f> --new-key <f2> [--bond <QTN>] [--liquid <QTN>] [--pq-lock]`                               |
-| `tx sponsor-burn`     | 记录并 100% 销毁 Sponsor 代付费            | `--key <f> --ref <label> --amount <QTN> [--cbor]`                                                    |
 | `iccsa`               | `register` / `rotate` / `get` / `revoke`   | 见 [§5.1](#51-ai-agent-pq-iccsa-身份凭证全生命周期)                                                  |
 | `mtc`                 | `tree-head` / `bundle`（支持 `--cbor`）    | 见 [§5.2](#52-实时滚动-mtc-树头与离线验证支持规范-cbor)                                              |
 | `vetkd`               | `encrypt` / `derive`                       | 见 [§5.3](#53-pq-vetkd-zk-绑定门限机密加解密)                                                        |
 | `verify`              | `cert` / `mtc` 离线密码学校验              | `--cert`/`--issuer` 或 `--tree-head`/`--bundle`                                                      |
 
-> **浏览器 WebAuthn 适配说明**：`POST /chain/tx` 当前验证标准 RFC 9052 `COSE_Sign1` 直接包裹 `SignedPasskeyTx::signing_digest()`（`external_aad = "QTN-COSE-TX-V3|" || chain_id || sender || nonce`）。对接真实浏览器 `navigator.credentials.get()` 时，前端需在未来 WebAuthn 包装器中把 `signing_digest()` 填入 `challenge`，由链端增加 `authenticatorData || SHA256(clientDataJSON)` 验证分支。
+> **浏览器 WebAuthn 与手机运维客户端说明**：`POST /chain/tx` 当前验证标准 RFC 9052 `COSE_Sign1` 直接包裹 `SignedPasskeyTx::signing_digest()`（`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`）。对接真实浏览器或移动端 Passkey `navigator.credentials.get()`（如手机端免 SSH 调整 `r_reserve`）时，前端需在未来 WebAuthn 包装器中把 `signing_digest()` 填入 `challenge`，由链端增加 `authenticatorData || SHA256(clientDataJSON)` 验证分支。
 
 ---
 
@@ -367,13 +379,17 @@ curl -s http://127.0.0.1:18880/pki/crl.pem  -o crl.pem
 | `qtn_presig_bundles_available`                                                   | gauge           | 当前可用 `9-of-13` 预签名包数量（低于 2 自动补池） |
 | `qtn_presig_refills_total`                                                       | counter         | 累计自动补充预签名包数量                           |
 | `qtn_total_supply_uqtn` / `qtn_active_stake_uqtn`                                | gauge           | 总供应量 / 活跃质押+委托量（`uQTN`）               |
-| `qtn_cumulative_burned_uqtn` / `qtn_sponsor_burned_uqtn`                         | counter         | 累计销毁量 / Web2 Sponsor 代付销毁量（`uQTN`）     |
+| `qtn_cumulative_burned_uqtn`                                                     | counter         | 累计永久销毁量（`uQTN`）                           |
+| `qtn_gas_mint_rate_uqtn` / `qtn_gas_reserve_rate_uqtn`                           | gauge           | 当前 `QTN→Gas` 汇率 / BFT 验证者保留底价 `r_reserve` |
+| `qtn_base_block_reward_uqtn` / `qtn_burn_recycled_per_block_uqtn`                | gauge           | 当前平滑基础块奖励 / 30d EMA 每块销毁回收奖励        |
+| `qtn_ema_daily_burned_uqtn` / `qtn_gas_supply_total`                             | gauge           | 30 天 EMA 日销毁量（`uQTN`）/ 全网未消耗 `Gas` 总量  |
+| `qtn_gas_minted_total` / `qtn_gas_consumed_total`                                | counter         | 累计铸造 / 累计消耗 `Gas` 总量                     |
 | `qtn_accounts_total` / `qtn_http_requests_total`                                 | gauge / counter | 链上账户数 / HTTP 请求总数                         |
 | `qtn_certs_issued_total` / `qtn_certs_revoked_total` / `qtn_vetkd_derived_total` | counter         | 签发 / 吊销 / `vetKD` 派生计数                     |
 
 ### 7.3 原型边界与主网路线图
 
-以下能力在 `v0.4.0` 中**尚未达到生产标准**，将在后续版本推进：
+以下能力在 `v0.5.0` 中**尚未达到生产标准**，将在后续版本推进：
 1. **多主机真分布式网络**：当前 13 个副本与 64 验证者快速平面运行在同一进程内；主网需接入 Malachite / CometBFT BFT 引擎与独立进程/跨机部署。
 2. **交互式分布式 MPC DKG & 离线截断**：当前模 9 / 模 `2γ₁` 与 `HighBits(A*y)` 预处理为单机理想功能仿真；主网需替换为恶意安全 MPC 协议。
 3. **P2P 传输层加密**：TCP RPC 已有 `ML-DSA-65` `COSE_Sign1` 鉴权与防重放，但载荷为明文 CBOR；主网需包裹 mTLS / `X25519MLKEM768`。

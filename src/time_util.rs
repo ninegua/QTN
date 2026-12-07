@@ -1,4 +1,4 @@
-//! Zero-dependency exact UTC clock & ASN.1 / RFC 3339 formatting utilities (`v0.4.0`).
+//! Zero-dependency exact UTC clock & ASN.1 / RFC 3339 formatting utilities (`v0.5.0`).
 //!
 //! Uses `std::time::SystemTime` and Howard Hinnant's proleptic Gregorian `civil_from_days`
 //! formula (exact across all leap years including 2000, 2028, 2100, up to year 9999).

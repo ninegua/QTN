@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-End-to-End Live Networked Verification Suite for QuantumTrust Network v0.4.0:
+End-to-End Live Networked Verification Suite for QuantumTrust Network v0.5.0:
 - RFC 8555 ACME v2 (both RFC 9964 ML-DSA-65 AND standard NIST P-256 ES256 accounts)
 - RFC 8555 §7.3.4 External Account Binding (EAB HS256 Web2 Sponsor zero-token billing)
 - RFC 8555 §7.3.5 keyChange (ES256 -> ML-DSA-65 upgrade with irreversible pqLock)
@@ -43,7 +43,7 @@ ACME_PORT = 18880
 HTTP01_PORT = 18881
 DNS01_PORT = 18853
 BASE_URL = f"http://127.0.0.1:{ACME_PORT}"
-UA = "QuantumTrust-ACME-E2E/0.4.0"
+UA = "QuantumTrust-ACME-E2E/0.5.0"
 
 SPONSOR_KID = "devnet-sponsor-1"
 SPONSOR_SECRET = b"qtn-devnet-sponsor-hmac-secret-v4"
@@ -416,9 +416,10 @@ def main():
         ari_id = fin_json["qtnAriCertId"]
         serial_hex = fin_json["qtnSerialHex"]
         assert fin_json["qtnMtcWindowId"] > init_win
-        assert fin_json["qtnFeeReceipt"]["floor_burn_uqtn"] == 100_000
-        assert fin_json["qtnFeeReceipt"]["used_energy"] is True
-        print(f"[8. PQ HTTP-01 Finalize OK]      {fin_ms:.1f} ms | energy=100pt | floorBurn=0.10 QTN | MTC win=#{fin_json['qtnMtcWindowId']}")
+        assert fin_json["qtnFeeReceipt"]["gas_consumed"] == 120
+        assert fin_json["qtnFeeReceipt"]["gas_minted"] == 0
+        assert fin_json["qtnFeeReceipt"]["total_burned_uqtn"] == 0
+        print(f"[8. PQ HTTP-01 Finalize OK]      {fin_ms:.1f} ms | gas=120 | rate={fin_json['qtnFeeReceipt']['gas_mint_rate_uqtn']} uQTN/Gas | MTC win=#{fin_json['qtnMtcWindowId']}")
 
         # 9. Verify 3-cert chain against REAL UTC clock + AIA + CDP + pure serverAuth
         code, hdrs, pem_chain = http_req("POST", cert_url, sign_jws_pq(acct_sk, cert_url, nonce, None, kid=acct_kid), "application/jose+json")
@@ -516,13 +517,15 @@ def main():
         nonce = get_header_ci(hdrs, "Replay-Nonce")
         wc_fin = json.loads(body)
         assert wc_fin["qtnFeeReceipt"]["sponsored"] is True and wc_fin["qtnFeeReceipt"]["sponsor_id"] == SPONSOR_KID
+        assert wc_fin["qtnFeeReceipt"]["gas_consumed"] == 80 and wc_fin["qtnFeeReceipt"]["gas_minted"] == 80
+        assert wc_fin["qtnFeeReceipt"]["total_burned_uqtn"] > 0
         wc_serial_hex = wc_fin["qtnSerialHex"]
         code, hdrs, wc_pem = http_req("POST", wc_fin["certificate"], sign_jws_es256(es_sk, wc_fin["certificate"], nonce, None, kid=es_kid), "application/jose+json")
         assert code == 200
         nonce = get_header_ci(hdrs, "Replay-Nonce")
         wc_leaf = x509.load_pem_x509_certificates(wc_pem)[0]
         assert (wc_leaf.not_valid_after_utc - wc_leaf.not_valid_before_utc).days == 7
-        print(f"[11. ES256 + EAB + DNS-01 *. OK] Wildcard *.dmsg.net | 7d shortlived | Sponsor burned 1.10 QTN")
+        print(f"[11. ES256 + EAB + DNS-01 *. OK] Wildcard *.dmsg.net | 7d shortlived | Sponsor minted {wc_fin['qtnFeeReceipt']['gas_minted']} Gas (burned {wc_fin['qtnFeeReceipt']['total_burned_uqtn']/1e6:.2f} QTN)")
 
         # 12. RFC 8555 §7.3.5 keyChange: upgrade ES256 -> ML-DSA-65 with irreversible pqLock=True!
         new_pq_sk = mldsa.MLDSA65PrivateKey.generate()
@@ -621,11 +624,25 @@ def main():
         carol_info = json.loads(run_cli("keygen", "--alg", "mldsa65", "--prefix", "CA", "--out", carol_k))
         run_cli("faucet", "--url", BASE_URL, "--key", alice_k, "--liquid", "50", "--bond", "20", "--pq-lock")
         run_cli("faucet", "--url", BASE_URL, "--key", bob_k, "--liquid", "1", "--bond", "10", "--pq-lock")
+        # Pure BME zero-soft-lock Gas bootstrap: Alice has 0 Gas and burns QTN -> 200 Gas on-chain!
+        burn_out = json.loads(run_cli("tx", "burn-gas", "--url", BASE_URL, "--key", alice_k, "--gas", "200", "--cbor"))
+        assert burn_out["status"] == "finalized"
         # Decision 1: sponsored on-chain register-account with mandatory COSE_Sign1 PoP + vanity nonce over CBOR!
         reg_out = json.loads(run_cli("tx", "register-account", "--url", BASE_URL, "--key", alice_k, "--new-key", carol_k, "--bond", "5", "--liquid", "2", "--pq-lock", "--cbor"))
         assert reg_out["status"] == "finalized"
+        # Third-party direct mint: Alice burns QTN directly into Carol's 1-hop minted_gas!
+        topup_out = json.loads(run_cli("tx", "burn-gas", "--url", BASE_URL, "--key", alice_k, f"--to={carol_info['accountId']}", "--gas", "10", "--cbor"))
+        assert topup_out["status"] == "finalized"
         carol_acct = json.loads(run_cli("account", "--url", BASE_URL, f"--id={carol_info['accountId']}"))
         assert carol_acct["accountId"] == carol_info["accountId"] and carol_acct["liquidUqtn"] == 2_000_000
+        assert carol_acct["mintedGas"] == 10 and carol_acct["receivedGas"] == 0 and carol_acct["totalGas"] == 10
+        # Voluntary 1-hop refund: Carol returns 9 Gas back to Alice (1 Gas tx fee; lands in alice.receivedGas)!
+        refund_out = json.loads(run_cli("tx", "transfer-gas", "--url", BASE_URL, "--key", carol_k, f"--to={alice_info['accountId']}", "--gas", "9", "--cbor"))
+        assert refund_out["status"] == "finalized"
+        alice_after_refund = json.loads(run_cli("account", "--url", BASE_URL, f"--id={alice_info['accountId']}"))
+        assert alice_after_refund["receivedGas"] == 9
+        carol_after_refund = json.loads(run_cli("account", "--url", BASE_URL, f"--id={carol_info['accountId']}"))
+        assert carol_after_refund["totalGas"] == 0
 
         # Decision 3 + Reserved ID guard: faucet & transfer to SIGNER_POOL (AAAAAAAAAAAAAAAAAAAAAQ) MUST fail!
         bad_f_code, _, _ = http_req("POST", f"{BASE_URL}/chain/faucet", json.dumps({"account_id": "AAAAAAAAAAAAAAAAAAAAAQ", "add_liquid_uqtn": 1}).encode(), "application/json")
@@ -637,6 +654,11 @@ def main():
         assert bad_xfer.returncode != 0 and "ACCOUNT_ID_SYSTEM_RESERVED" in (bad_xfer.stdout + bad_xfer.stderr)
 
         run_cli("tx", "bond", "--url", BASE_URL, "--key", alice_k, "--amount", "10", "--cbor")
+        # E-RoT mobile-ready validator reserve rate Passkey vote (`SetReserveGasRateVote`) + query!
+        vote_out = json.loads(run_cli("tx", "set-reserve-rate", "--url", BASE_URL, "--key", alice_k, "--rate", "0.012", "--cbor"))
+        assert vote_out["status"] == "finalized" and vote_out["encoding"] == "cbor"
+        rv_out = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
+        assert rv_out["voteCount"] == 1 and rv_out["currentVoteMedianUqtn"] == 12_000
         tx_out = json.loads(run_cli("tx", "transfer", "--url", BASE_URL, "--key", alice_k, f"--to={bob_info['accountId']}", "--amount", "5", "--cbor"))
         assert tx_out["status"] == "finalized" and tx_out["encoding"] == "cbor"
         run_cli("iccsa", "register", "--url", BASE_URL, "--key", alice_k, "--uri", "agent://alice.dmsg/v1", "--spki-hash", "11" * 32)
@@ -649,6 +671,7 @@ def main():
         run_cli("keygen", "--alg", "es256", "--out", legacy_k)
         run_cli("keygen", "--alg", "mldsa65", "--out", legacy_pq_k)
         run_cli("faucet", "--url", BASE_URL, "--key", legacy_k, "--liquid", "10", "--bond", "10")
+        run_cli("tx", "burn-gas", "--url", BASE_URL, "--key", legacy_k, "--gas", "50", "--cbor")
         run_cli("iccsa", "register", "--url", BASE_URL, "--key", legacy_k, "--uri", "agent://legacy.dmsg/v1", "--spki-hash", "22" * 32)
         run_cli("tx", "add-key", "--url", BASE_URL, "--key", legacy_k, "--new-key", legacy_pq_k, "--enable-pq-lock", "--cbor")
         blocked_acme = subprocess.run(
@@ -672,11 +695,14 @@ def main():
         # 15. Verify `/chain/status` burns & Prometheus `/metrics` BEFORE cold restart
         _, _, cs_before_b = http_req("GET", f"{BASE_URL}/chain/status")
         cs_before = json.loads(cs_before_b)
-        assert cs_before["cumulativeBurnedUqtn"] > 0 and cs_before["cumulativeFiatSponsorBurnedUqtn"] > 0
+        assert cs_before["cumulativeBurnedUqtn"] > 0 and "cumulativeFiatSponsorBurnedUqtn" not in cs_before
+        assert cs_before["gas"]["reserveRateUqtn"] == 10_000 and cs_before["gas"]["costs"]["revocation"] == 0
+        assert cs_before["gas"]["costs"]["thresholdX509Shortlived"] == 80 and cs_before["gas"]["costs"]["thresholdX509"] == 120
+        assert cs_before["emission"]["burnRecycleBps"] == 2_500 and cs_before["pools"]["treasuryPoolUqtn"] > 0
         mc, _, mb = http_req("GET", f"{BASE_URL}/metrics")
-        assert mc == 200 and b"qtn_certs_issued_total 3" in mb
+        assert mc == 200 and b"qtn_certs_issued_total 3" in mb and b"qtn_gas_reserve_rate_uqtn 10000" in mb
         _, _, root_pem_before = http_req("GET", f"{BASE_URL}/pki/root.pem")
-        print(f"[15. Chain + Metrics OK]         height=#{cs_before['height']} | burned={cs_before['cumulativeBurnedUqtn']/1e6:.2f} QTN | sponsorBurn={cs_before['cumulativeFiatSponsorBurnedUqtn']/1e6:.2f} QTN")
+        print(f"[15. Chain + Metrics OK]         height=#{cs_before['height']} | burned={cs_before['cumulativeBurnedUqtn']/1e6:.2f} QTN | totalGas={cs_before['gas']['totalGasSupply']}")
 
         # 16. Cold restart persistence test (`--data-dir`)!
         server_proc.terminate()
@@ -692,6 +718,8 @@ def main():
         assert cs_after["mtcWindowId"] == cs_before["mtcWindowId"]
         bob_acct = json.loads(run_cli("account", "--url", BASE_URL, "--key", bob_k))
         assert bob_acct["liquidUqtn"] == 6_000_000  # 1 faucet + 5 transferred!
+        rv_after = json.loads(run_cli("reserve-votes", "--url", BASE_URL))
+        assert rv_after["voteCount"] == 1 and rv_after["currentVoteMedianUqtn"] == 12_000
         print(f"[16. Cold Restart Persist OK]    Same Root CA · height=#{cs_after['height']} · MTC win=#{cs_after['mtcWindowId']} · Bob=6.00 QTN")
 
         print("\n==========================================================================================")

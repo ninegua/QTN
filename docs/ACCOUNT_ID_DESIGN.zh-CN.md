@@ -216,7 +216,7 @@ id_bytes = digest[0..16]                            // 取前 128 bit（NIST SP 
 ```mermaid
 flowchart LR
     ID["AccountId\n16B / u128 / 22 字符 Base64URL"]
-    L1["AccountState（链上唯一事实来源）\ncredentials + pq_lock + key_epoch + tx_nonce\n余额 / 质押 / 解押 / 能量 / 守护者"]
+    L1["AccountState（链上唯一事实来源）\ncredentials + pq_lock + key_epoch + tx_nonce\n余额 / 质押 / 解押 / gas (minted+received) / 守护者"]
     ACME["AcmeAccountMeta（网关协议视图）\nactive_cred_id / thumbprint\ncontacts（链下 PII） / status / sponsor_id"]
     OWN["全系统归属索引（value = AccountId）\nchain.cert_owners · cert_id_to_account\niccsa_uri_owners · orders · authzs"]
 
@@ -231,8 +231,8 @@ flowchart LR
 存于 `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` 并提交至区块 `accounts_root`：
 
 - **身份与认证**：`account_id`（`AccountId`）、`credentials`（`BTreeMap<cred_id, PasskeyCredential>`）、`pq_lock`（`bool`，不可逆量子棘轮，开启后同时在 L1 交易与 ACME 网关永久禁止 `ES256`）、`key_epoch`（`u64`）、`tx_nonce`（`u64`）、`guardian_account`（`Option<AccountId>`，非自身、非保留区）。
-- **四态资金（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_height`（14 天冷静期）。
-- **比例加权能量**：`last_energy_epoch`（`height / 43_200`）、`energy_spent_in_epoch`（每 24 小时周期上限 = `floor(locked_bond_uqtn / 1_000_000) * 2` 点）。
+- **四态资金与分层质押（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_height`，以及 `is_l2_signer: bool`（CBOR key `14`：L1 验证与委托解押冷静期 **14 天**，L2 门限-HSM 签名者自质押解押冷静期 **28 天**）。
+- **纯 BME 单跳 `Gas`**：`minted_gas: u64`（可转 1 次，由 `BurnQtnForGas` 100% 永久烧毁 `QTN` 铸入）与 `received_gas: u64`（0 跳、仅可消费，由 `TransferGas` 转入；消费时**优先**于 `minted_gas`）。所有账户权利平等；质押**不**赠送免费 `Gas`。
 - `derivation_nonce` 仅在开户时一次性校验，不常驻热状态 `AccountState`。
 
 ### 5.2 网关 `AcmeAccountMeta`（链下协议视图）

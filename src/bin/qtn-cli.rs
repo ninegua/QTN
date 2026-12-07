@@ -3,10 +3,10 @@
 //! Supports:
 //! - Post-quantum `ML-DSA-65` (`COSE -49`, RFC 9964) & classical `ES256` (`COSE -7`, P-256) keygen
 //! - High-speed parallel zero-private-key vanity `AccountId` mining (`vanity`, `keygen --prefix/--suffix`)
-//! - Devnet faucet funding & account inspection (balances, proportional `Quota` energy, `COSE_Key`)
+//! - Devnet faucet funding & account inspection (balances, pure-BME `Gas`, `COSE_Key`)
 //! - Signed `COSE_Sign1` on-chain transactions via **CBOR (`application/cbor`, `cbor2`)** or JSON:
-//!   `transfer`, `bond`, `unbond`, `claim`, `delegate`, `undelegate`, `add-key`, `revoke-key`,
-//!   `register-account`, `set-guardian`, `sponsor-burn`
+//!   `burn-gas`, `transfer-gas`, `transfer`, `bond`, `unbond`, `claim`, `delegate`, `undelegate`,
+//!   `add-key`, `revoke-key`, `register-account`, `set-guardian`
 //! - Track B **`PQ-ICCSA`** register / rotate / get / revoke (JWS authenticated)
 //! - Track B **`PQ-vetKD`** encrypt (ZK-proof) & JWS-authenticated threshold derive + decrypt
 //! - Rolling **MTC** tree head & handshake bundle fetch (JSON or canonical CBOR)
@@ -507,13 +507,16 @@ COMMANDS:
       Parallel zero-private-key vanity AccountId miner (finds derivation_nonce: u128).
 
   status
-      Print live PoS-BFT chain status, supply/burn totals, reward pools, and P2P cluster health.
+      Print live PoS-BFT chain status, E-RoT emission/burn totals, reward pools, and P2P health.
 
-  faucet --key <key.json> [--liquid 100] [--bond 20] [--pq-lock]
+  reserve-votes
+      Inspect active validator reserve Gas rate (r_reserve) votes and stake-weighted median.
+
+  faucet --key <key.json> [--liquid 100] [--bond 20] [--gas 0] [--pq-lock]
       Register (verifying derivation_nonce) or fund an account on a local devnet node.
 
   account (--key <key.json> | --id <22-b64url>)
-      Inspect balances, proportional Quota energy, nonce, pq_lock, delegations, and COSE_Key CBOR.
+      Inspect QTN balances, prepaid Gas balance, nonce, pq_lock, delegations, and COSE_Key CBOR.
 
   blocks [--from 0] [--limit 20]
       List finalized PoS-BFT block summaries.
@@ -523,6 +526,12 @@ COMMANDS:
 
   tx <SUBCOMMAND> --key <key.json> [--cbor]
       Sign & submit a COSE_Sign1 transaction (use --cbor for compact RFC 8949 binary CBOR):
+        burn-gas         --gas <UNITS> [--to <22-b64url>] [--max-qtn <QTN>] [--slippage-bps 1250]
+                         (100% permanent QTN burn -> 1-hop minted_gas; works even at 0 Gas balance!)
+        transfer-gas     --to <22-b64url> --gas <UNITS>
+                         (1-hop transfer: sender.minted_gas -> recipient.received_gas, non-retransferable)
+        set-reserve-rate --rate <QTN>
+                         (validator Passkey vote on next 24h epoch r_reserve floor, in QTN per 1 Gas)
         transfer         --to <22-b64url> --amount <QTN>
         bond             --amount <QTN>
         unbond           --amount <QTN>
@@ -534,7 +543,6 @@ COMMANDS:
         set-guardian     --guardian <22-b64url | none>
         register-account --new-key <new.json> [--bond <QTN>] [--liquid <QTN>] [--pq-lock]
                          (automatically attaches mandatory COSE_Sign1 PoP signed by --new-key)
-        sponsor-burn     --ref <label> --amount <QTN>
 
   iccsa <register|rotate|get|revoke>
       register --key <key.json> --uri <uri> --spki-hash <64-hex>
@@ -774,6 +782,10 @@ fn run() -> Result<(), String> {
             let kf = KeyFile::load(&key_path)?;
             let liquid = parse_qtn_to_uqtn(&get_opt(&args, "--liquid").unwrap_or_else(|| "100".into()))?;
             let bond = parse_qtn_to_uqtn(&get_opt(&args, "--bond").unwrap_or_else(|| "20".into()))?;
+            let add_gas: u64 = get_opt(&args, "--gas")
+                .unwrap_or_else(|| "0".into())
+                .parse()
+                .map_err(|_| "invalid --gas integer")?;
             let pq_lock = has_flag(&args, "--pq-lock");
             let body = serde_json::to_vec(&json!({
                 "account_id": kf.account_id,
@@ -784,6 +796,7 @@ fn run() -> Result<(), String> {
                 "pq_lock": pq_lock,
                 "add_bond_uqtn": bond,
                 "add_liquid_uqtn": liquid,
+                "add_gas": add_gas,
             }))
             .unwrap();
             let r = http_request(
@@ -834,6 +847,19 @@ fn run() -> Result<(), String> {
             let r = http_request("GET", &format!("{}/chain/audit/smt", base_url), None, None, &[])?;
             println!("{}", String::from_utf8_lossy(&r.body));
         }
+        "reserve-votes" => {
+            let r = http_request(
+                "GET",
+                &format!("{}/chain/reserve-votes", base_url),
+                None,
+                None,
+                &[],
+            )?;
+            println!("{}", String::from_utf8_lossy(&r.body));
+            if r.status != 200 {
+                return Err(format!("reserve-votes failed HTTP {}", r.status));
+            }
+        }
         "tx" => {
             let sub = args.get(1).ok_or("tx requires a subcommand (see --help)")?;
             let kp = get_opt(&args, "--key").ok_or("tx requires --key <key.json>")?;
@@ -841,6 +867,79 @@ fn run() -> Result<(), String> {
             let use_cbor = has_flag(&args, "--cbor");
             let (chain_id, nonce) = fetch_next_nonce(&base_url, &kf.account_id)?;
             let payload = match sub.as_str() {
+                "burn-gas" => {
+                    let gas_amount: u64 = get_opt(&args, "--gas")
+                        .ok_or("burn-gas requires --gas <UNITS>")?
+                        .parse()
+                        .map_err(|_| "invalid --gas integer")?;
+                    let recipient = match get_opt(&args, "--to") {
+                        Some(r) => parse_account_id(&r)?,
+                        None => kf.account_id()?,
+                    };
+                    let max_burn_uqtn = if let Some(m) = get_opt(&args, "--max-qtn") {
+                        parse_qtn_to_uqtn(&m)?
+                    } else {
+                        let slippage_bps: u64 = get_opt(&args, "--slippage-bps")
+                            .unwrap_or_else(|| "1250".into())
+                            .parse()
+                            .map_err(|_| "invalid --slippage-bps integer")?;
+                        let st_r = http_request(
+                            "GET",
+                            &format!("{}/chain/status", base_url),
+                            None,
+                            None,
+                            &[],
+                        )?;
+                        let st_v: Value =
+                            serde_json::from_slice(&st_r.body).map_err(|e| e.to_string())?;
+                        let rate = st_v["gas"]["nextBlockMintRateUqtn"]
+                            .as_u64()
+                            .or_else(|| st_v["gas"]["mintRateUqtn"].as_u64())
+                            .ok_or("missing gas.nextBlockMintRateUqtn in /chain/status")?;
+                        let ac_r = http_request(
+                            "GET",
+                            &format!("{}/chain/account/{}", base_url, kf.account_id),
+                            None,
+                            None,
+                            &[],
+                        )?;
+                        let ac_v: Value =
+                            serde_json::from_slice(&ac_r.body).map_err(|e| e.to_string())?;
+                        let cur_gas = ac_v["totalGas"].as_u64().unwrap_or(0);
+                        let total_units = if cur_gas >= 1 {
+                            gas_amount
+                        } else {
+                            gas_amount.checked_add(1).ok_or("gas_amount overflow")?
+                        };
+                        let base = (total_units as u128)
+                            .checked_mul(rate as u128)
+                            .ok_or("gas quote overflow")?;
+                        let with_slip = base
+                            .saturating_mul(10_000u128 + slippage_bps as u128)
+                            .div_ceil(10_000u128);
+                        u64::try_from(with_slip).map_err(|_| "max_burn_uqtn overflow")?
+                    };
+                    SystemPrimitivePayload::BurnQtnForGas {
+                        recipient,
+                        gas_amount,
+                        max_burn_uqtn,
+                    }
+                }
+                "transfer-gas" => SystemPrimitivePayload::TransferGas {
+                    to: parse_account_id(
+                        &get_opt(&args, "--to").ok_or("transfer-gas requires --to")?,
+                    )?,
+                    amount: get_opt(&args, "--gas")
+                        .ok_or("transfer-gas requires --gas <UNITS>")?
+                        .parse()
+                        .map_err(|_| "invalid --gas integer")?,
+                },
+                "set-reserve-rate" => SystemPrimitivePayload::SetReserveGasRateVote {
+                    reserve_rate_uqtn: parse_qtn_to_uqtn(
+                        &get_opt(&args, "--rate")
+                            .ok_or("set-reserve-rate requires --rate <QTN>")?,
+                    )?,
+                },
                 "transfer" => SystemPrimitivePayload::TransferQtn {
                     to: parse_account_id(&get_opt(&args, "--to").ok_or("transfer requires --to")?)?,
                     amount_uqtn: parse_qtn_to_uqtn(
@@ -914,12 +1013,6 @@ fn run() -> Result<(), String> {
                         initial_liquid_uqtn: liq,
                     }
                 }
-                "sponsor-burn" => SystemPrimitivePayload::SponsorEabFeeBurn {
-                    sponsor_ref: get_opt(&args, "--ref").ok_or("sponsor-burn requires --ref")?,
-                    amount_uqtn: parse_qtn_to_uqtn(
-                        &get_opt(&args, "--amount").ok_or("sponsor-burn requires --amount")?,
-                    )?,
-                },
                 other => return Err(format!("unknown tx subcommand '{}'", other)),
             };
             submit_signed_tx(&base_url, &chain_id, nonce, &kf, payload, use_cbor)?;

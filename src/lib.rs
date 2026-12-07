@@ -22,18 +22,23 @@ pub mod x509;
 mod tests {
     use crate::acme_server::start_networked_qtn_acme_cluster;
     use crate::chain_kernel::{
-        block_base_emission_uqtn, compute_kernel_vetkd_scope, derive_account_id,
-        sign_account_registration_pop, sign_passkey_tx, verify_finalized_block, AccountId,
-        CosePasskeyAlg, PasskeyCredential, QuantumTrustChain, SystemPrimitivePayload,
-        ThresholdSyscallReceipt, ACCOUNT_STAKE_BOND_UQTN, BASE_BLOCK_REWARD_UQTN,
-        DEFAULT_CHAIN_ID, FLOOR_BURN_X509_UQTN, HALVING_INTERVAL_BLOCKS, MICRO_QTN,
-        TAIL_BLOCK_REWARD_UQTN, UNBOND_COOLDOWN_BLOCKS,
+        block_base_emission_uqtn, compute_kernel_vetkd_scope, compute_stake_weighted_median_rate,
+        derive_account_id, sign_account_registration_pop, sign_passkey_tx, verify_finalized_block,
+        AccountId, CosePasskeyAlg, EmissionEmaState, GasRateState, PasskeyCredential,
+        QuantumTrustChain, SystemPrimitivePayload, ThresholdSyscallReceipt,
+        ACCOUNT_STAKE_BOND_UQTN, BASE_BLOCK_REWARD_UQTN, BURN_RECYCLE_BPS, DEFAULT_CHAIN_ID,
+        DEFAULT_TARGET_GAS_PER_WINDOW, EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS,
+        GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY, GAS_COST_MTC_SHORTLIVED, GAS_COST_REVOCATION,
+        GAS_COST_THRESHOLD_X509, GAS_COST_THRESHOLD_X509_SHORTLIVED, GAS_OVERHANG_BUFFER_WINDOWS,
+        GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_UQTN, INITIAL_GAS_MINT_RATE_UQTN,
+        L2_SIGNER_UNBOND_COOLDOWN_BLOCKS, MAX_GAS_MINT_RATE_UQTN, MICRO_QTN,
+        MIN_GAS_MINT_RATE_UQTN, TAIL_BLOCK_REWARD_UQTN, UNBOND_COOLDOWN_BLOCKS,
     };
     use crate::dkg::{proactive_refresh_shares, run_distributed_keygen};
     use crate::fast_plane::{FastConsensusPlane, PqIccsaCredential, Q_C};
     use crate::mtc_cqrp::{
         issue_threshold_mtc_tree_head, MtcTlsHandshakeBundle, CHROME_2027_MAX_VALIDITY_BLOCKS,
-        DEFAULT_LEAF_VALIDITY_BLOCKS,
+        CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS,
     };
     use crate::p2p_node::{
         call_p2p_rpc, call_p2p_rpc_raw, spawn_replica_tcp_daemon, AuthenticatedP2pRpcEnvelope,
@@ -618,8 +623,11 @@ mod tests {
                 0,
                 false,
                 ACCOUNT_STAKE_BOND_UQTN,
-                5 * MICRO_QTN,
+                5 * MICRO_QTN + 10 * INITIAL_GAS_MINT_RATE_UQTN,
             )
+            .unwrap();
+        chain
+            .mint_gas_by_burning_qtn(alice_acct, alice_acct, 10, 10 * INITIAL_GAS_MINT_RATE_UQTN)
             .unwrap();
         chain
             .register_derived_account(
@@ -684,7 +692,9 @@ mod tests {
         let blk = chain
             .produce_and_finalize_block(val_acct, vec![tx_upgrade])
             .unwrap();
-        assert_eq!(blk.energy_covered_txs, 1);
+        assert_eq!(blk.gas_consumed, GAS_COST_LIGHT_STATE);
+        assert_eq!(chain.accounts[&alice_acct].minted_gas, 9);
+        assert_eq!(chain.accounts[&alice_acct].received_gas, 0);
         assert!(chain.accounts[&alice_acct].pq_lock);
 
         // 3. Regression: once `pq_lock = true`, classical ES256 MUST ALSO be blocked from TransferQtn!
@@ -722,7 +732,7 @@ mod tests {
     }
 
     #[test]
-    fn test_sybil_invariant_quota_floor_burn_atomicity_and_slashing() {
+    fn test_pure_bme_gas_rate_controller_atomicity_and_slashing() {
         let mut rng = ChaCha20Rng::seed_from_u64(2026_88);
         let (mut chain, attestor_sks) = boot_test_sovereign_chain();
         let val_acct = AccountId::GATEWAY_PROPOSER;
@@ -730,7 +740,7 @@ mod tests {
         let whale_pk_bytes = whale_pk.into_bytes();
         let whale = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &whale_pk_bytes, 0);
 
-        // Whale stakes 100 QTN -> 200 energy pts/epoch
+        // 1. Pure BME invariant: bonded QTN earns ZERO free Gas (neither whale nor Sybil accounts)!
         chain
             .register_derived_account(
                 whale,
@@ -745,13 +755,12 @@ mod tests {
                 10 * MICRO_QTN,
             )
             .unwrap();
-        let whale_energy = chain.accounts[&whale].available_energy_at(chain.height + 1);
-        assert_eq!(whale_energy, 200);
+        assert_eq!(chain.accounts[&whale].total_gas(), 0);
 
-        // Sybil splits 100 QTN into 10 x 10 QTN accounts -> EXACTLY same 200 total energy pts!
-        let mut sybil_total_energy = 0u64;
+        let mut peer_id = whale;
+        let mut peer_sk = None;
         for i in 0..10u128 {
-            let (pk, _) = keygen_ml_dsa_65(&mut rng);
+            let (pk, sk) = keygen_ml_dsa_65(&mut rng);
             let pk_bytes = pk.into_bytes();
             let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, i);
             chain
@@ -768,38 +777,300 @@ mod tests {
                     0,
                 )
                 .unwrap();
-            sybil_total_energy += chain.accounts[&id].available_energy_at(chain.height + 1);
+            assert_eq!(chain.accounts[&id].total_gas(), 0);
+            peer_id = id;
+            peer_sk = Some(sk);
         }
-        assert_eq!(sybil_total_energy, whale_energy);
+        let peer_sk = peer_sk.unwrap();
 
-        // Unverified on-chain X.509 issuance (empty dACME attestations) MUST fail atomically!
+        // 2. Normal tx at 0 Gas MUST fail atomically with INSUFFICIENT_GAS
+        let supply_snap0 = chain.total_liquid_and_locked_supply_uqtn;
+        let tx_no_gas = sign_passkey_tx(
+            whale,
+            "whale-cose49",
+            1,
+            SystemPrimitivePayload::TransferQtn {
+                to: peer_id,
+                amount_uqtn: MICRO_QTN,
+            },
+            Some(&whale_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_no_gas])
+            .unwrap_err()
+            .contains("INSUFFICIENT_GAS"));
+        assert_eq!(chain.accounts[&whale].tx_nonce, 0);
+        assert_eq!(chain.total_liquid_and_locked_supply_uqtn, supply_snap0);
+
+        // 3. Slippage protection, reserved ID guard, and window mint cap on BurnQtnForGas
+        let tx_bad_slip = sign_passkey_tx(
+            whale,
+            "whale-cose49",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: whale,
+                gas_amount: 310,
+                max_burn_uqtn: 310 * INITIAL_GAS_MINT_RATE_UQTN, // missing +1 inline auto-fee!
+            },
+            Some(&whale_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_bad_slip])
+            .unwrap_err()
+            .contains("GAS_SLIPPAGE_EXCEEDED"));
+
+        let tx_bad_sys = sign_passkey_tx(
+            whale,
+            "whale-cose49",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: AccountId::SIGNER_POOL,
+                gas_amount: 10,
+                max_burn_uqtn: u64::MAX,
+            },
+            Some(&whale_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_bad_sys])
+            .unwrap_err()
+            .contains("ACCOUNT_ID_SYSTEM_RESERVED"));
+
+        let tx_over_cap = sign_passkey_tx(
+            whale,
+            "whale-cose49",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: whale,
+                gas_amount: DEFAULT_TARGET_GAS_PER_WINDOW * 2 + 1,
+                max_burn_uqtn: u64::MAX,
+            },
+            Some(&whale_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_over_cap])
+            .unwrap_err()
+            .contains("GAS_WINDOW_MINT_CAP_EXCEEDED"));
+
+        // 4. Zero-soft-lock bootstrap self-mint (0 Gas -> burns 381 * rate -> exact 380 Gas credited)
+        //    plus third-party sponsor top-up (whale burns 20 * rate to credit peer_id with 20 Gas,
+        //    paying 1 Gas execution fee from whale's freshly minted balance).
+        let tx_self_mint = sign_passkey_tx(
+            whale,
+            "whale-cose49",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: whale,
+                gas_amount: 380,
+                max_burn_uqtn: 381 * INITIAL_GAS_MINT_RATE_UQTN,
+            },
+            Some(&whale_sk),
+            None,
+        );
+        let tx_sponsor_topup = sign_passkey_tx(
+            whale,
+            "whale-cose49",
+            2,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: peer_id,
+                gas_amount: 20,
+                max_burn_uqtn: 20 * INITIAL_GAS_MINT_RATE_UQTN,
+            },
+            Some(&whale_sk),
+            None,
+        );
+        let blk_mint = chain
+            .produce_and_finalize_block(val_acct, vec![tx_self_mint, tx_sponsor_topup])
+            .unwrap();
+        let expected_burn = 401 * INITIAL_GAS_MINT_RATE_UQTN;
+        assert_eq!(blk_mint.gas_minted, 401);
+        assert_eq!(blk_mint.gas_consumed, 2);
+        assert_eq!(blk_mint.gas_mint_burned_uqtn, expected_burn);
+        assert_eq!(blk_mint.insurance_overflow_burned_uqtn, 0);
+        assert_eq!(blk_mint.burned_uqtn, expected_burn);
+        assert_eq!(blk_mint.burn_recycled_uqtn, 0);
+        // E-RoT five-pool PoS split (35 / 40 / 15 / 7 / 3) with exact conservation!
+        assert_eq!(blk_mint.validator_pool_uqtn, INITIAL_BLOCK_REWARD_UQTN * 35 / 100);
+        assert_eq!(blk_mint.signer_pool_uqtn, INITIAL_BLOCK_REWARD_UQTN * 40 / 100);
+        assert_eq!(blk_mint.archive_pool_uqtn, INITIAL_BLOCK_REWARD_UQTN * 15 / 100);
+        assert_eq!(blk_mint.treasury_pool_uqtn, INITIAL_BLOCK_REWARD_UQTN * 7 / 100);
+        assert_eq!(blk_mint.insurance_pool_uqtn, INITIAL_BLOCK_REWARD_UQTN * 3 / 100);
+        assert_eq!(
+            blk_mint.validator_pool_uqtn
+                + blk_mint.signer_pool_uqtn
+                + blk_mint.archive_pool_uqtn
+                + blk_mint.treasury_pool_uqtn
+                + blk_mint.insurance_pool_uqtn
+                + blk_mint.insurance_overflow_burned_uqtn,
+            BASE_BLOCK_REWARD_UQTN
+        );
+        assert_eq!(chain.accounts[&whale].minted_gas, 379);
+        assert_eq!(chain.accounts[&whale].received_gas, 0);
+        assert_eq!(chain.accounts[&peer_id].minted_gas, 20);
+        assert_eq!(chain.accounts[&peer_id].received_gas, 0);
+        assert_eq!(chain.total_gas_supply, 399);
+        assert_eq!(
+            chain.total_liquid_and_locked_supply_uqtn,
+            supply_snap0 + BASE_BLOCK_REWARD_UQTN - expected_burn
+        );
+        verify_finalized_block(&blk_mint, None, &chain.fast_consensus.pk).unwrap();
+
+        // 4b. One-hop TransferGas: guards, voluntary refund back to sponsor, received_gas-first fee
+        //     consumption, and strict 2nd-hop rejection (blocks multi-hop DEX pools)!
+        let tx_self_xgas = sign_passkey_tx(
+            whale,
+            "whale-cose49",
+            3,
+            SystemPrimitivePayload::TransferGas {
+                to: whale,
+                amount: 1,
+            },
+            Some(&whale_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_self_xgas])
+            .unwrap_err()
+            .contains("INVALID_GAS_TRANSFER"));
+
+        let tx_zero_xgas = sign_passkey_tx(
+            whale,
+            "whale-cose49",
+            3,
+            SystemPrimitivePayload::TransferGas {
+                to: peer_id,
+                amount: 0,
+            },
+            Some(&whale_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_zero_xgas])
+            .unwrap_err()
+            .contains("INVALID_GAS_AMOUNT"));
+
+        let tx_sys_xgas = sign_passkey_tx(
+            whale,
+            "whale-cose49",
+            3,
+            SystemPrimitivePayload::TransferGas {
+                to: AccountId::SIGNER_POOL,
+                amount: 1,
+            },
+            Some(&whale_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_sys_xgas])
+            .unwrap_err()
+            .contains("ACCOUNT_ID_SYSTEM_RESERVED"));
+
+        // peer_id has 20 minted_gas; transferring all 20 leaves no room for the 1 Gas tx fee!
+        let tx_peer_over = sign_passkey_tx(
+            peer_id,
+            "s",
+            1,
+            SystemPrimitivePayload::TransferGas {
+                to: whale,
+                amount: 20,
+            },
+            Some(&peer_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_peer_over])
+            .unwrap_err()
+            .contains("INSUFFICIENT_MINTED_GAS"));
+
+        // peer_id voluntarily refunds 19 Gas back to whale (lands in whale.received_gas), then
+        // whale sends 10 minted_gas to peer_id (1 Gas tx fee drains whale.received_gas FIRST!).
+        let tx_peer_refund = sign_passkey_tx(
+            peer_id,
+            "s",
+            1,
+            SystemPrimitivePayload::TransferGas {
+                to: whale,
+                amount: 19,
+            },
+            Some(&peer_sk),
+            None,
+        );
+        let tx_whale_send = sign_passkey_tx(
+            whale,
+            "whale-cose49",
+            3,
+            SystemPrimitivePayload::TransferGas {
+                to: peer_id,
+                amount: 10,
+            },
+            Some(&whale_sk),
+            None,
+        );
+        let blk_xgas = chain
+            .produce_and_finalize_block(val_acct, vec![tx_peer_refund, tx_whale_send])
+            .unwrap();
+        assert_eq!(blk_xgas.gas_minted, 0);
+        assert_eq!(blk_xgas.gas_consumed, 2);
+        assert_eq!(chain.accounts[&whale].minted_gas, 369);
+        assert_eq!(chain.accounts[&whale].received_gas, 18); // 19 - 1 fee!
+        assert_eq!(chain.accounts[&peer_id].minted_gas, 0);
+        assert_eq!(chain.accounts[&peer_id].received_gas, 10);
+        assert_eq!(chain.total_gas_supply, 397);
+        verify_finalized_block(&blk_xgas, Some(&blk_mint), &chain.fast_consensus.pk).unwrap();
+
+        // Second hop MUST fail atomically: peer_id only holds received_gas (0 minted_gas)!
+        let tx_second_hop = sign_passkey_tx(
+            peer_id,
+            "s",
+            2,
+            SystemPrimitivePayload::TransferGas {
+                to: whale,
+                amount: 5,
+            },
+            Some(&peer_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_second_hop])
+            .unwrap_err()
+            .contains("INSUFFICIENT_MINTED_GAS"));
+        assert_eq!(chain.accounts[&peer_id].received_gas, 10);
+        assert_eq!(chain.accounts[&peer_id].tx_nonce, 1);
+
+        // 5. Unverified on-chain X.509 issuance (empty dACME attestations) MUST fail atomically!
         let (sub_pk, _) = keygen_ml_dsa_65(&mut rng);
         let tx_unverified = sign_passkey_tx(
             whale,
             "whale-cose49",
-            1,
+            4,
             SystemPrimitivePayload::RequestThresholdX509Cert {
                 common_name: "google.com".into(),
                 dns_sans: vec!["google.com".into()],
                 subject_pk: sub_pk.into_bytes().into(),
                 dacme_attestations: vec![],
+                shortlived: false,
             },
             Some(&whale_sk),
             None,
         );
         let supply_snap = chain.total_liquid_and_locked_supply_uqtn;
         let bal_snap = chain.accounts[&whale].liquid_uqtn;
+        let minted_snap = chain.accounts[&whale].minted_gas;
+        let recv_snap = chain.accounts[&whale].received_gas;
         assert!(chain
             .produce_and_finalize_block(val_acct, vec![tx_unverified])
             .unwrap_err()
             .contains("DACME_QUORUM_REQUIRED"));
-        // Verify atomic rollback: balance, nonce, energy, supply untouched!
         assert_eq!(chain.accounts[&whale].liquid_uqtn, bal_snap);
-        assert_eq!(chain.accounts[&whale].tx_nonce, 0);
+        assert_eq!(chain.accounts[&whale].minted_gas, minted_snap);
+        assert_eq!(chain.accounts[&whale].received_gas, recv_snap);
+        assert_eq!(chain.accounts[&whale].tx_nonce, 3);
         assert_eq!(chain.total_liquid_and_locked_supply_uqtn, supply_snap);
 
-        // Submit 3 verified X.509 certs: #1 & #2 consume 200 energy (0 burst, 0.20 floor burn),
-        // #3 pays 1.00 QTN burst (0.50 burned + 0.50 to pools) + 0.10 QTN floor burn!
+        // 6. Submit 3 verified 90d X.509 certs: consumes 360 Gas (drains 18 received_gas + 342 minted_gas)
         let mut txs = Vec::new();
         for idx in 1..=3u64 {
             let dom = format!("edge-{}.dmsg.net", idx);
@@ -821,12 +1092,13 @@ mod tests {
             txs.push(sign_passkey_tx(
                 whale,
                 "whale-cose49",
-                idx,
+                idx + 3,
                 SystemPrimitivePayload::RequestThresholdX509Cert {
                     common_name: dom.clone(),
                     dns_sans: vec![dom],
                     subject_pk: pk_bytes.into(),
                     dacme_attestations: atts,
+                    shortlived: false,
                 },
                 Some(&whale_sk),
                 None,
@@ -834,35 +1106,102 @@ mod tests {
         }
 
         let blk = chain.produce_and_finalize_block(val_acct, txs).unwrap();
-        assert_eq!(blk.energy_covered_txs, 2);
-        assert_eq!(blk.paid_burst_txs, 1);
-        assert_eq!(blk.total_energy_consumed, 200);
-        assert_eq!(blk.floor_burned_uqtn, 3 * FLOOR_BURN_X509_UQTN); // 0.30 QTN
-        assert_eq!(blk.burst_burned_uqtn, 500_000); // 0.50 QTN
-        assert_eq!(blk.burned_uqtn, 800_000); // 0.80 QTN total burned
-        // Exact supply conservation
+        assert_eq!(blk.gas_minted, 0);
+        assert_eq!(blk.gas_consumed, 3 * GAS_COST_THRESHOLD_X509);
+        assert_eq!(blk.gas_mint_burned_uqtn, 0);
+        assert_eq!(blk.burned_uqtn, blk.insurance_overflow_burned_uqtn);
+        assert_eq!(chain.accounts[&whale].received_gas, 0);
+        assert_eq!(chain.accounts[&whale].minted_gas, 27);
+        assert_eq!(chain.total_gas_supply, 37);
         assert_eq!(
             chain.total_liquid_and_locked_supply_uqtn,
-            supply_snap + BASE_BLOCK_REWARD_UQTN - 800_000
+            supply_snap + BASE_BLOCK_REWARD_UQTN - blk.insurance_overflow_burned_uqtn
         );
-        verify_finalized_block(&blk, None, &chain.fast_consensus.pk).unwrap();
+        verify_finalized_block(&blk, Some(&blk_xgas), &chain.fast_consensus.pk).unwrap();
 
-        // Check emission halving & tail floor
-        assert_eq!(block_base_emission_uqtn(0), BASE_BLOCK_REWARD_UQTN);
+        // 7. E-RoT dual-layer Stock-Flow GasRateState controller math checks
+        let mut gr = GasRateState::genesis(0);
+        // 2x target minting -> +12.5% (10_000 -> 11_250)
+        gr.window_gas_minted = DEFAULT_TARGET_GAS_PER_WINDOW * 2;
+        gr.advance_to_height(GAS_RATE_WINDOW_BLOCKS, 1_000);
+        assert_eq!(gr.mint_rate_uqtn, 11_250);
+        assert_eq!(gr.window_index, 1);
+        assert_eq!(gr.window_gas_minted, 0);
+        // Exact target (below overhang buffer) -> unchanged
+        gr.window_gas_consumed = DEFAULT_TARGET_GAS_PER_WINDOW;
+        gr.advance_to_height(GAS_RATE_WINDOW_BLOCKS * 2, 1_000);
+        assert_eq!(gr.mint_rate_uqtn, 11_250);
+        // Consumption-only spike (> target, 0 minted) -> still rises!
+        gr.window_gas_consumed = DEFAULT_TARGET_GAS_PER_WINDOW * 2;
+        gr.advance_to_height(GAS_RATE_WINDOW_BLOCKS * 3, 1_000);
+        assert!(gr.mint_rate_uqtn > 11_250);
+        // Overhang brake: idle window with unspent supply > 24 * target freezes downward decay
+        let frozen_rate = gr.mint_rate_uqtn;
+        let high_supply = DEFAULT_TARGET_GAS_PER_WINDOW * GAS_OVERHANG_BUFFER_WINDOWS + 1;
+        gr.advance_to_height(GAS_RATE_WINDOW_BLOCKS * 10, high_supply);
+        assert_eq!(gr.mint_rate_uqtn, frozen_rate);
+        // Cold-start floor protection: idle decay NEVER collapses below r_reserve (10_000 at genesis)!
+        let mut gr_floor = GasRateState::genesis(0);
+        gr_floor.advance_to_height(GAS_RATE_WINDOW_BLOCKS * 200, 0);
+        assert_eq!(gr_floor.mint_rate_uqtn, INITIAL_GAS_MINT_RATE_UQTN);
+        // With r_reserve explicitly lowered to protocol MIN, idle window decays -12.5% down to 100
+        let mut gr_decay = GasRateState::genesis(0);
+        gr_decay.reserve_rate_uqtn = MIN_GAS_MINT_RATE_UQTN;
+        gr_decay.advance_to_height(GAS_RATE_WINDOW_BLOCKS, 0);
+        assert_eq!(gr_decay.mint_rate_uqtn, 8_750);
+        gr_decay.advance_to_height(GAS_RATE_WINDOW_BLOCKS * 200, 0);
+        assert_eq!(gr_decay.mint_rate_uqtn, MIN_GAS_MINT_RATE_UQTN);
+        // Silent exact-target hoarding defense: minting == target with 0 consumption over 7 days
+        // pushes overhang_pressure > 0 and drives mint_rate_uqtn up to MAX_GAS_MINT_RATE_UQTN!
+        let mut gr_hoard = GasRateState::genesis(0);
+        let mut hoard_supply = 0u64;
+        for w in 1..=168u64 {
+            gr_hoard.window_gas_minted = DEFAULT_TARGET_GAS_PER_WINDOW;
+            hoard_supply += DEFAULT_TARGET_GAS_PER_WINDOW;
+            gr_hoard.advance_to_height(GAS_RATE_WINDOW_BLOCKS * w, hoard_supply);
+        }
+        assert_eq!(gr_hoard.mint_rate_uqtn, MAX_GAS_MINT_RATE_UQTN);
+        // Ceiling clamp
+        let mut gr_ceil = GasRateState::genesis(0);
+        gr_ceil.mint_rate_uqtn = MAX_GAS_MINT_RATE_UQTN;
+        gr_ceil.window_gas_minted = DEFAULT_TARGET_GAS_PER_WINDOW * 2;
+        gr_ceil.advance_to_height(GAS_RATE_WINDOW_BLOCKS, 0);
+        assert_eq!(gr_ceil.mint_rate_uqtn, MAX_GAS_MINT_RATE_UQTN);
+
+        // 8. Tampered snapshot gas supply & reserve floor MUST be rejected on restore
+        let mut bad_snap = chain.export_ledger_snapshot();
+        bad_snap.total_gas_supply += 1;
+        assert!(chain
+            .restore_ledger_snapshot(bad_snap)
+            .unwrap_err()
+            .contains("total_gas_supply"));
+        let mut bad_floor = chain.export_ledger_snapshot();
+        bad_floor.gas_rate.mint_rate_uqtn = bad_floor.gas_rate.reserve_rate_uqtn - 1;
+        assert!(chain
+            .restore_ledger_snapshot(bad_floor)
+            .unwrap_err()
+            .contains("mint_rate_uqtn"));
+
+        // Check smooth exponential emission decay (zero cliff halvings) & tail floor
+        assert_eq!(block_base_emission_uqtn(0), INITIAL_BLOCK_REWARD_UQTN);
+        assert_eq!(block_base_emission_uqtn(EMISSION_DECAY_STEP_BLOCKS * 30), 880_962);
+        assert_eq!(block_base_emission_uqtn(EMISSION_DECAY_STEP_BLOCKS * 61), 561_315);
         assert_eq!(
-            block_base_emission_uqtn(HALVING_INTERVAL_BLOCKS),
-            BASE_BLOCK_REWARD_UQTN / 2
-        );
-        assert_eq!(
-            block_base_emission_uqtn(HALVING_INTERVAL_BLOCKS * 10),
+            block_base_emission_uqtn(EMISSION_DECAY_STEP_BLOCKS * 1000),
             TAIL_BLOCK_REWARD_UQTN
         );
+        for s in 0..120u64 {
+            assert!(
+                block_base_emission_uqtn(s * EMISSION_DECAY_STEP_BLOCKS)
+                    >= block_base_emission_uqtn((s + 1) * EMISSION_DECAY_STEP_BLOCKS)
+            );
+        }
 
-        // Check 14-day unbonding cooldown
+        // Check 14-day unbonding cooldown (nonces 7 & 8 after 2 mints + 1 transfer-gas + 3 X.509 txs)
         let tx_unbond = sign_passkey_tx(
             whale,
             "whale-cose49",
-            4,
+            7,
             SystemPrimitivePayload::InitiateUnbond {
                 amount_uqtn: 20 * MICRO_QTN,
             },
@@ -880,7 +1219,7 @@ mod tests {
         let tx_early_claim = sign_passkey_tx(
             whale,
             "whale-cose49",
-            5,
+            8,
             SystemPrimitivePayload::ClaimUnbonded,
             Some(&whale_sk),
             None,
@@ -890,14 +1229,266 @@ mod tests {
             .unwrap_err()
             .contains("UNBOND_COOLDOWN_ACTIVE"));
 
-        // Check validator slashing (50% burned, 50% to insurance pool)
+        // Check validator slashing (50% burned, 50% added to insurance pool)
+        let ins_before = chain.accounts[&chain.insurance_pool_account].liquid_uqtn;
         let (sl_burn, sl_ins) = chain.slash_validator(whale, 10 * MICRO_QTN).unwrap();
         assert_eq!(sl_burn, 5 * MICRO_QTN);
         assert_eq!(sl_ins, 5 * MICRO_QTN);
         assert_eq!(
             chain.accounts[&chain.insurance_pool_account].liquid_uqtn,
-            5 * MICRO_QTN
+            ins_before + 5 * MICRO_QTN
         );
+    }
+
+    #[test]
+    fn test_erot_reserve_votes_ema_recycle_insurance_cap_shortlived_and_l2_unbond() {
+        let mut rng = ChaCha20Rng::seed_from_u64(2026_99);
+        let (mut chain, attestor_sks) = boot_test_sovereign_chain();
+        let val_acct = AccountId::GATEWAY_PROPOSER;
+
+        // 1. BFT stake-weighted 50% median resists < 1/3 Byzantine extreme outlier votes
+        let med_high_byz = compute_stake_weighted_median_rate(&[
+            (10_000, 35),
+            (11_000, 35),
+            (MAX_GAS_MINT_RATE_UQTN, 30), // 30% Byzantine high spike
+        ]);
+        assert_eq!(med_high_byz, Some(11_000));
+        let med_low_byz = compute_stake_weighted_median_rate(&[
+            (MIN_GAS_MINT_RATE_UQTN, 30), // 30% Byzantine crash attempt
+            (10_000, 35),
+            (11_000, 35),
+        ]);
+        assert_eq!(med_low_byz, Some(10_000));
+        assert_eq!(compute_stake_weighted_median_rate(&[]), None);
+
+        // 2. On-chain SetReserveGasRateVote validation & 24h epoch ±12.5% clamped update
+        let (v_pk, v_sk) = keygen_ml_dsa_65(&mut rng);
+        let v_pk_b = v_pk.into_bytes();
+        let voter = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &v_pk_b, 0);
+        chain
+            .faucet_credit_devnet(
+                voter,
+                Some(PasskeyCredential {
+                    cred_id: "v-pq".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: v_pk_b.to_vec().into(),
+                }),
+                0,
+                true,
+                100 * MICRO_QTN,
+                10 * MICRO_QTN,
+                200,
+            )
+            .unwrap();
+        let (z_pk, z_sk) = keygen_ml_dsa_65(&mut rng);
+        let z_pk_b = z_pk.into_bytes();
+        let zero_stake = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &z_pk_b, 0);
+        chain
+            .faucet_credit_devnet(
+                zero_stake,
+                Some(PasskeyCredential {
+                    cred_id: "z-pq".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: z_pk_b.to_vec().into(),
+                }),
+                0,
+                true,
+                0,
+                1 * MICRO_QTN,
+                10,
+            )
+            .unwrap();
+        // Zero-stake account cannot vote
+        let tx_z_vote = sign_passkey_tx(
+            zero_stake,
+            "z-pq",
+            1,
+            SystemPrimitivePayload::SetReserveGasRateVote {
+                reserve_rate_uqtn: 20_000,
+            },
+            Some(&z_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_z_vote])
+            .unwrap_err()
+            .contains("INSUFFICIENT_VALIDATOR_STAKE"));
+        // Out-of-bounds rate vote rejected
+        let tx_oob_vote = sign_passkey_tx(
+            voter,
+            "v-pq",
+            1,
+            SystemPrimitivePayload::SetReserveGasRateVote {
+                reserve_rate_uqtn: MIN_GAS_MINT_RATE_UQTN - 1,
+            },
+            Some(&v_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![tx_oob_vote])
+            .unwrap_err()
+            .contains("INVALID_RESERVE_RATE_VOTE"));
+        // Valid vote (20_000 uQTN/Gas) recorded on-chain and clamped +12.5% (10_000 -> 11_250) on next epoch
+        let tx_ok_vote = sign_passkey_tx(
+            voter,
+            "v-pq",
+            1,
+            SystemPrimitivePayload::SetReserveGasRateVote {
+                reserve_rate_uqtn: 20_000,
+            },
+            Some(&v_sk),
+            None,
+        );
+        chain
+            .produce_and_finalize_block(val_acct, vec![tx_ok_vote])
+            .unwrap();
+        assert_eq!(chain.current_reserve_vote_median_uqtn(), Some(20_000));
+        assert_eq!(
+            chain.gas_rate.next_epoch_reserve_rate(chain.current_reserve_vote_median_uqtn()),
+            11_250
+        );
+        let mut gr_ep = chain.gas_rate.clone();
+        gr_ep.advance_to_height_with_reserve(EPOCH_BLOCKS, 0, Some(20_000));
+        assert_eq!(gr_ep.reserve_rate_uqtn, 11_250);
+        assert_eq!(gr_ep.mint_rate_uqtn, 11_250);
+
+        // 3. 30-day EMA burn recycling (α = 25%)
+        let mut ema = EmissionEmaState::genesis(0);
+        ema.epoch_burned_uqtn = 30 * 1_000 * MICRO_QTN; // 30,000 QTN burned in day 0
+        ema.advance_to_height(EPOCH_BLOCKS);
+        assert_eq!(ema.ema_daily_burned_uqtn, 1_000 * MICRO_QTN);
+        assert_eq!(ema.epoch_burned_uqtn, 0);
+        let expected_per_blk = ((1_000u128 * MICRO_QTN as u128 * BURN_RECYCLE_BPS as u128)
+            / (10_000u128 * EPOCH_BLOCKS as u128)) as u64;
+        assert_eq!(ema.per_block_recycle_uqtn(), expected_per_blk);
+        assert!(expected_per_blk > 0);
+
+        // 4. Short-lived MTC (2 Gas, 7d expiry), 0-Gas prepaid revocation (works even at 0 Gas!),
+        //    and short-lived threshold X.509 (80 Gas)
+        let tx_mtc_short = sign_passkey_tx(
+            voter,
+            "v-pq",
+            2,
+            SystemPrimitivePayload::RegisterMtcCert {
+                root_track: crate::pki_chain::RootTrack::SovereignNative,
+                identity_uri: "agent://short.dmsg/v1".into(),
+                spki_sha256: [0xAB; 32].into(),
+                shortlived: true,
+            },
+            Some(&v_sk),
+            None,
+        );
+        let (sub_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let sub_pk_b = sub_pk.into_bytes();
+        let spki_h: [u8; 32] = Sha256::digest(encode_spki_ml_dsa_65(&sub_pk_b)).into();
+        let atts: Vec<_> = (1..=9u32)
+            .map(|id| {
+                DAcmeReplicaAttestation::sign_new(
+                    id,
+                    "short.dmsg.net".into(),
+                    true,
+                    true,
+                    spki_h,
+                    &attestor_sks[&id],
+                )
+            })
+            .collect();
+        let tx_x509_short = sign_passkey_tx(
+            voter,
+            "v-pq",
+            3,
+            SystemPrimitivePayload::RequestThresholdX509Cert {
+                common_name: "short.dmsg.net".into(),
+                dns_sans: vec!["short.dmsg.net".into()],
+                subject_pk: sub_pk_b.into(),
+                dacme_attestations: atts,
+                shortlived: true,
+            },
+            Some(&v_sk),
+            None,
+        );
+        let blk_short = chain
+            .produce_and_finalize_block(val_acct, vec![tx_mtc_short, tx_x509_short])
+            .unwrap();
+        assert_eq!(
+            blk_short.gas_consumed,
+            GAS_COST_MTC_SHORTLIVED + GAS_COST_THRESHOLD_X509_SHORTLIVED
+        );
+        let mtc_serial = chain
+            .cert_owners
+            .iter()
+            .find(|(_, owner)| **owner == voter)
+            .map(|(s, _)| s.clone())
+            .unwrap();
+        let mtc_rec = &chain.smt_ct.records[&cert_smt_key(&chain.ica_ski, &mtc_serial)];
+        assert_eq!(
+            mtc_rec.expires_at_height,
+            blk_short.height + CHROME_CQRP_SHORTLIVED_BLOCKS
+        );
+        // Drain voter gas balance artificially to 0 and prove RevokeCert STILL succeeds (0 Gas prepaid)!
+        let rem_gas = chain.accounts[&voter].minted_gas;
+        chain.accounts.get_mut(&voter).unwrap().minted_gas = 0;
+        chain.total_gas_supply -= rem_gas;
+        assert_eq!(GAS_COST_REVOCATION, 0);
+        let tx_free_revoke = sign_passkey_tx(
+            voter,
+            "v-pq",
+            4,
+            SystemPrimitivePayload::RevokeCert {
+                serial_be: mtc_serial.into(),
+                reason_code: 1,
+                revocation_utc: "2026-12-07T00:00:00Z".into(),
+            },
+            Some(&v_sk),
+            None,
+        );
+        let blk_rev = chain
+            .produce_and_finalize_block(val_acct, vec![tx_free_revoke])
+            .unwrap();
+        assert_eq!(blk_rev.gas_consumed, 0);
+
+        // 5. L2 signer 28-day unbonding cooldown (double L1's 14-day cooldown)
+        chain.accounts.get_mut(&voter).unwrap().minted_gas = 10;
+        chain.total_gas_supply += 10;
+        chain.set_l2_signer_status(voter, true).unwrap();
+        let tx_l2_unbond = sign_passkey_tx(
+            voter,
+            "v-pq",
+            5,
+            SystemPrimitivePayload::InitiateUnbond {
+                amount_uqtn: 10 * MICRO_QTN,
+            },
+            Some(&v_sk),
+            None,
+        );
+        let blk_l2 = chain
+            .produce_and_finalize_block(val_acct, vec![tx_l2_unbond])
+            .unwrap();
+        assert_eq!(
+            chain.accounts[&voter].unbond_unlock_height,
+            blk_l2.height + L2_SIGNER_UNBOND_COOLDOWN_BLOCKS
+        );
+        assert_eq!(L2_SIGNER_UNBOND_COOLDOWN_BLOCKS, UNBOND_COOLDOWN_BLOCKS * 2);
+
+        // 6. INSURANCE_POOL 5% supply cap auto-burn (excluded from EMA burn recycling!)
+        let cap_fill = 50 * MICRO_QTN; // far above 5% of ~118 QTN supply
+        chain
+            .accounts
+            .get_mut(&chain.insurance_pool_account)
+            .unwrap()
+            .liquid_uqtn += cap_fill;
+        chain.total_liquid_and_locked_supply_uqtn += cap_fill;
+        let ema_burn_before = chain.emission_ema.epoch_burned_uqtn;
+        let blk_cap = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
+        assert_eq!(blk_cap.insurance_pool_uqtn, 0);
+        assert_eq!(
+            blk_cap.insurance_overflow_burned_uqtn,
+            INITIAL_BLOCK_REWARD_UQTN * 3 / 100
+        );
+        assert_eq!(blk_cap.gas_mint_burned_uqtn, 0);
+        assert_eq!(blk_cap.burned_uqtn, blk_cap.insurance_overflow_burned_uqtn);
+        assert_eq!(chain.emission_ema.epoch_burned_uqtn, ema_burn_before);
+        verify_finalized_block(&blk_cap, Some(&blk_l2), &chain.fast_consensus.pk).unwrap();
     }
 
     #[test]
@@ -919,9 +1510,12 @@ mod tests {
                 },
                 0,
                 true,
-                25 * MICRO_QTN, // 50 energy pts
-                1 * MICRO_QTN,  // covers 0.05 QTN floor burn
+                25 * MICRO_QTN,
+                1 * MICRO_QTN + 60 * INITIAL_GAS_MINT_RATE_UQTN,
             )
+            .unwrap();
+        chain
+            .mint_gas_by_burning_qtn(bidder, bidder, 60, 60 * INITIAL_GAS_MINT_RATE_UQTN)
             .unwrap();
 
         let timelock_scope = compute_kernel_vetkd_scope("timelock-seal");
@@ -1231,8 +1825,11 @@ mod tests {
                 0,
                 true,
                 10 * MICRO_QTN,
-                100 * MICRO_QTN,
+                100 * MICRO_QTN + 50 * INITIAL_GAS_MINT_RATE_UQTN,
             )
+            .unwrap();
+        chain
+            .mint_gas_by_burning_qtn(alice, alice, 50, 50 * INITIAL_GAS_MINT_RATE_UQTN)
             .unwrap();
         chain
             .register_derived_account(
@@ -1399,9 +1996,9 @@ mod tests {
             alice,
             "pq-2",
             9,
-            SystemPrimitivePayload::SponsorEabFeeBurn {
-                sponsor_ref: "invoice-2026-001".into(),
-                amount_uqtn: 2 * MICRO_QTN,
+            SystemPrimitivePayload::TransferGas {
+                to: bob,
+                amount: 12,
             },
             Some(&a_sk2),
             None,
@@ -1417,7 +2014,8 @@ mod tests {
         assert_eq!(chain.validator_delegated_stake_uqtn(&val), 15 * MICRO_QTN);
         assert_eq!(chain.accounts[&bob].locked_bond_uqtn, 10 * MICRO_QTN);
         assert_eq!(chain.accounts[&bob].liquid_uqtn, 5 * MICRO_QTN);
-        assert_eq!(chain.cumulative_fiat_sponsor_burned_uqtn, 2 * MICRO_QTN);
+        assert_eq!(chain.accounts[&bob].minted_gas, 0);
+        assert_eq!(chain.accounts[&bob].received_gas, 12);
 
         // Strict total supply conservation across every account & pool!
         let sum_all: u64 = chain
@@ -1426,6 +2024,8 @@ mod tests {
             .map(|a| a.liquid_uqtn + a.locked_bond_uqtn + a.delegated_uqtn + a.unbonding_uqtn)
             .sum();
         assert_eq!(sum_all, chain.total_liquid_and_locked_supply_uqtn);
+        let sum_gas: u64 = chain.accounts.values().map(|a| a.total_gas()).sum();
+        assert_eq!(sum_gas, chain.total_gas_supply);
 
         // Verify SignedPasskeyTx canonical CBOR roundtrip via cbor2!
         let cbor_tx = sign_passkey_tx(
@@ -1549,16 +2149,18 @@ mod tests {
                         true,
                         40 * MICRO_QTN,
                         25 * MICRO_QTN,
+                        50,
                     )
                     .unwrap();
+                st.chain.set_l2_signer_status(u_acct, true).unwrap();
+                st.chain.reserve_rate_votes.insert(u_acct, 12_500);
+                st.chain.emission_ema.epoch_burned_uqtn = 777_000;
                 st.chain
                     .settle_gateway_operation(
                         AccountId::GATEWAY_PROPOSER,
                         u_acct,
                         None,
-                        10,
-                        200_000,
-                        0,
+                        GAS_COST_MTC_ENTRY,
                         "persist-test-op",
                     )
                     .unwrap();
@@ -1596,7 +2198,16 @@ mod tests {
                 let restored = &st.chain.accounts[&u_acct];
                 assert_eq!(restored.locked_bond_uqtn, 40 * MICRO_QTN);
                 assert_eq!(restored.liquid_uqtn, 25 * MICRO_QTN);
-                assert_eq!(restored.energy_spent_in_epoch, 10);
+                assert_eq!(restored.minted_gas, 45);
+                assert_eq!(restored.received_gas, 0);
+                assert!(restored.is_l2_signer);
+                assert_eq!(st.chain.total_gas_supply, 45);
+                assert_eq!(st.chain.cumulative_gas_minted, 50);
+                assert_eq!(st.chain.cumulative_gas_consumed, GAS_COST_MTC_ENTRY);
+                assert_eq!(st.chain.gas_rate.mint_rate_uqtn, INITIAL_GAS_MINT_RATE_UQTN);
+                assert_eq!(st.chain.gas_rate.reserve_rate_uqtn, INITIAL_GAS_MINT_RATE_UQTN);
+                assert_eq!(st.chain.reserve_rate_votes.get(&u_acct), Some(&12_500));
+                assert_eq!(st.chain.emission_ema.epoch_burned_uqtn, 777_000);
                 // Check replicas actually loaded WAL mode
                 let health = st.chain.p2p_cluster.query_cluster_health();
                 assert!(health.iter().all(|h| h.persistent_tombstone_wal));
@@ -1625,8 +2236,11 @@ mod tests {
                 0,
                 true,
                 50 * MICRO_QTN,
-                100 * MICRO_QTN,
+                100 * MICRO_QTN + 100 * INITIAL_GAS_MINT_RATE_UQTN,
             )
+            .unwrap();
+        chain
+            .mint_gas_by_burning_qtn(alice, alice, 100, 100 * INITIAL_GAS_MINT_RATE_UQTN)
             .unwrap();
 
         // 1. Direct registration & faucet MUST reject system reserved IDs (0..=u32::MAX)
@@ -2071,6 +2685,7 @@ mod tests {
                 dns_sans: vec!["cbor.example".into()],
                 subject_pk: ByteArray::new(sub_pk_b),
                 dacme_attestations: vec![att],
+                shortlived: false,
             },
             Some(&sender_sk),
             None,
@@ -2362,9 +2977,10 @@ mod tests {
             unbonding_uqtn: 0,
             unbond_unlock_height: 0,
             liquid_uqtn: 0,
-            last_energy_epoch: 0,
-            energy_spent_in_epoch: 0,
+            minted_gas: 0,
+            received_gas: 0,
             guardian_account: None,
+            is_l2_signer: false,
         };
         assert!(crate::chain_kernel::AccountState::from_repr(bad_acct).is_err());
     }

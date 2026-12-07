@@ -1,14 +1,14 @@
-# QuantumTrust Network 协议、密码学与经济模型规范（`v0.4.0`）
+# QuantumTrust Network 协议、密码学与经济模型规范（`v0.5.0`）
 
 **[English](QUANTUMTRUST_BLUEPRINT.md) | [简体中文](QUANTUMTRUST_BLUEPRINT.zh-CN.md)** · [用户与开发者指南](USER_GUIDE.zh-CN.md) · [API 参考](API_REFERENCE.md)
 
-> **成熟度声明**：`qtn-core v0.4.0` 是**单机持久化本地测试网原型（Devnet Prototype）**，并非可上线主网的生产软件。本文明确区分 *（1）v0.4.0 已实现部分*、*（2）单机理想功能仿真边界* 与 *（3）主网上线前置条件*。
+> **成熟度声明**：`qtn-core v0.5.0` 是**单机持久化本地测试网原型（Devnet Prototype）**，并非可上线主网的生产软件。本文明确区分 *（1）v0.5.0 已实现部分*、*（2）单机理想功能仿真边界* 与 *（3）主网上线前置条件*。
 
 - **官方域名与 DNS `CAA` 标识**：`quantumtrust.network`（`0 issue "quantumtrust.network"`）
 - **官方代码仓库**：`https://github.com/quantumtrust-network/qtn-core`
 - **根证书与签发机构标识**：`O=QuantumTrust Authority, CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`
 - **核心标准**：NIST **FIPS 204**（`ML-DSA-65`）、IETF **RFC 9881**（X.509 ML-DSA）、IETF **RFC 9964**（JOSE/COSE ML-DSA，`COSE -49`、`kty: AKP`）、IETF **RFC 9052 / 9053**（`COSE_Sign1` / `COSE_Key`）、IETF **RFC 8949**（CBOR）、IETF **RFC 8555**（ACME v2）、IETF **RFC 9773**（ARI）
-- **原生资产**：主权结算代币 **`QTN`** + **抗女巫按质押比例加权 `Quota` 能量池**
+- **原生资产**：主权结算代币 **`QTN`** + **纯 BME 签名能力锚定单跳 `Gas`**（`minted_gas` + `received_gas`，单向烧毁 `QTN` 铸造、不可赎回、所有账户完全平等）
 
 ---
 
@@ -44,55 +44,120 @@ QuantumTrust Network 定位为一条**去中心化、可自我造血的后量子
 
 ---
 
-## 2. 可自我造血的 PoS-BFT 经济模型（`QTN` + 比例加权 `Quota`）
+## 2. E-RoT（均衡信任根）PoS-BFT 经济模型（`QTN` + 纯 BME `Gas`）
 
 ### 2.1 自我造血底线方程
 
 通胀发币是**冷启动补贴，不是造血**。公链长期自我造血必须满足：
 
-$$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 回购与销毁）} > \text{全网验证者 / HSM / 带宽 / 审计运维成本}$$
+$$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入并永久销毁铸造 Gas）} > \text{全网验证者 / HSM / 带宽 / 审计运维成本}$$
 
 普通公共 DV TLS 证书已被 Let's Encrypt 商品化为零价格基础设施。QuantumTrust 的外部现金流由**三层高附加值需求 + 无感 Web2 支付入口**构成：
 
 1. **高频机器身份与抗单点审查 PKI**：AI Agent 凭证（`PQ-ICCSA`）、多云零信任 mTLS、代码签名、S/MIME、IoT 与 Web3 基础设施。
 2. **链上通用后量子机密原语（`sys::pq_vetkd`）**：无助记词 Passkey 金库恢复、时间锁/抗 MEV 加密内存池、暗标拍卖、机密 AI 权重与数据交易市场——这是中心化 CA/KMS **因单点可偷看密文而无法替代**的高毛利核心业务。
 3. **CQRP 独立镜像与共同签名市场（Cosigning-as-a-Service）**：为外部 CA 提供去中心化后量子 MTC 透明日志见证与共签并按吞吐收费。
-4. **Web2 法币/USDC 代付入口（Sponsor）**：面向 `certbot`/`caddy` 与企业运维做到**零持币无感**（支持信用卡/USDC 结算），后台由 Sponsor 自动买入并永久销毁 `QTN`（`record_fiat_sponsor_burn`）。
+4. **法币 / USDC 与链上协议彻底解耦**：链上协议**不感知法币/USDC，也不设任何特权 `Sponsor` 角色**。外部需求通过两条平行路径流入：
+   - **自助路径（Crypto 原生）**：用户在交易所/DEX 用 USDC 等买入 `QTN` → 链上调 `BurnQtnForGas` 烧毁 `QTN` 铸造 `minted_gas`；
+   - **商业代付路径（Web2 Sponsor）**：任意第三方均可作为无许可 Sponsor 在链下收取法币/信用卡/发票，自行在市场买入 `QTN` 并调用 `BurnQtnForGas` 直铸 `Gas` 给客户账户（付款瞬间即锁定 `QTN` 价格与汇率），或以标准 EAB（`HS256`）方式代付网关请求。若发生协商退单，用户可通过单跳 `TransferGas` 将未用 `minted_gas` 退回给 Sponsor（落入 `sponsor.received_gas`，供 Sponsor 自身交易或 EAB 网关订单消耗），退款与风控条款完全在链下完成。
 
-### 2.2 移除 PoW 电力失血 → 服务质押型 PoS-BFT
+### 2.2 创世分配、平滑指数发行与五池 Proof-of-Service 结算
 
-在 `v0.2.1` 中，PoW 挖矿将 **40%** 的区块奖励分给了既不托管 HSM、不做多视角 dACME 校验、也不归档 MTC 树的矿工，形成纯卖压失血口。`v0.3.0` 彻底移除 PoW，切换为 **服务质押型 PoS-BFT**：
+在 `v0.2.1` 中，PoW 挖矿将 **40%** 的区块奖励分给了既不托管 HSM、不做多视角 dACME 校验、也不归档 MTC 树的矿工，形成纯卖压失血口。`v0.5.0` 实施完整的 **E-RoT（Equilibrium Root-of-Trust）服务质押型 PoS-BFT 模型**，取消直接手续费分成，彻底消除验证者自刷或人为制造拥堵的动机：
 
-- **发行减半与尾部保底**：创世 `R_base(0) = 8.0 QTN/块`，每 `31,536,000` 块（约 2 年）减半，直至 **`1.0 QTN/块`** 永续尾部保底。
-- **双重永久销毁**：
-  - 突发手续费（`F_burst`）的 **50%** 永久销毁（EIP-1559 激励相容，防自刷）；
-  - 重型 MPC 系统调用的底价燃烧费（`F_floor`）**100%** 永久销毁；
-  - 严格供应量守恒：`Supply(h) = Supply(h - 1) + R_base(h) - (0.5 * F_burst(h) + F_floor(h))`。
-- **可分配池三池结算**（`R_base(h) + 0.5 * F_burst(h)`）：
-  - **40% — L1 PoS 验证与多视角 dACME 节点池**（出块终局 + 全球多 ASN HTTP-01/DNS-01/CAA 校验）；
-  - **45% — L2 门限 / HSM 签名池**（根/签发 CA 签名 + `PQ-vetKD` 份额派生）；
-  - **15% — MTC-CT 归档与独立镜像共签池**（历史证明可用性与第三方共签）。
-- **链上 Slashing 与误签保险池**：对双签、违规签发或恶意门限份额执行质押罚没，**50% 永久销毁、50% 注入 PKI 误签赔付保险池**。
+- **主网参考创世供应量**（`MAINNET_GENESIS_SUPPLY_UQTN = 100,000,000 QTN`；Devnet `QuantumTrustChain::new()` 仍从 `0` 起步便于单元测试）：
 
-### 2.3 抗女巫按质押比例加权 `Quota` 能量池
+| 分配项 | 占比 | 数量（`QTN`） | 常量与归属说明 |
+| :--- | :---: | :---: | :--- |
+| 生态、开发者资助与镜像冷启动 | **35%** | `35,000,000` | `GENESIS_ALLOC_ECOSYSTEM_BPS = 3_500` |
+| 非营利信任根基金会（`QuantumTrust Authority`） | **20%** | `20,000,000` | `GENESIS_ALLOC_FOUNDATION_BPS = 2_000`（Track A WebTrust/ETSI/CCADB 合规治理） |
+| 核心贡献者 | **18%** | `18,000,000` | `GENESIS_ALLOC_TEAM_BPS = 1_800`（1 年悬崖 + 4 年线性归属） |
+| 早期基础设施与战略支持者 | **15%** | `15,000,000` | `GENESIS_ALLOC_SUPPORTERS_BPS = 1_500`（1 年悬崖 + 3 年线性归属） |
+| 初始流动性 | **7%** | `7,000,000` | `GENESIS_ALLOC_LIQUIDITY_BPS = 700` |
+| `INSURANCE_POOL` 创世种子 | **5%** | `5,000,000` | `GENESIS_ALLOC_INSURANCE_SEED_BPS = 500`（首日即满 5% 上限保护） |
 
-`v0.2.1`“锁 `10 QTN` 可退押金即每块固定送 1 次免费调用”的规则存在严重拆号白嫖漏洞（拆 100 个号每 2 秒可免费签 100 张 X.509 证书，将 `QTN` 销毁压为 0）。`v0.3.0` 改为**严格线性比例、按资源加权的能量池**：
+- **平滑指数发行（无悬崖减半、无硬顶，动态“销毁 vs 低尾部”均衡）**：
+  - 废除每 2 年腰斩的悬崖式减半，改用确定性纯整数 30 天步进指数衰减（`2s/块`、`15,768,000` 块/年、`EMISSION_DECAY_STEP_BLOCKS = 1,296,000` 块、`EMISSION_DECAY_STEP_MUL = 977_469_294 / 10^9`，半衰期 $T_{1/2} \approx 2.5$ 年）：
+    $$R_{\text{base}}(h) = R_{\text{tail}} + \left\lfloor (R_{\text{init}} - R_{\text{tail}}) \cdot \left(\frac{977{,}469{,}294}{10^9}\right)^{\lfloor h / 1{,}296{,}000 \rfloor} \right\rfloor$$
+  - 初始 `R_init = 1.50 QTN/块`（`1_500_000 uQTN`），永续尾部 `R_tail = 0.25 QTN/块`（`250_000 uQTN`，合 **`3.942M QTN/年`**）。
+  - 零销毁基准下的精确逐块供应量参考曲线（`S₀ = 100M QTN`）：
 
-$$E_{\max}(u) = \left\lfloor \frac{B_{\text{bond}}(u)}{1\text{ QTN}} \right\rfloor \times 2 \quad \text{点 / 24 小时周期（}43{,}200\text{ 块）}$$
+| 年份 | 当年基础发行 | 年末总供应量（零销毁） | 年化通胀率 |
+| :---: | :---: | :---: | :---: |
+| Y1 | `+21.35M` | `121.35M` | `21.35%` |
+| Y2 | `+17.14M` | `138.49M` | `14.12%` |
+| Y3 | `+13.94M` | `152.43M` | `10.07%` |
+| Y4 | `+11.52M` | `163.95M` | `7.56%` |
+| Y5 | `+9.69M` | `173.64M` | `5.91%` |
+| Y6 | `+8.30M` | `181.93M` | `4.78%` |
+| Y8 | `+6.44M` | `195.61M` | `3.41%` |
+| Y10 | `+5.38M` | `206.83M` | `2.67%` |
+| Y15 | `+4.30M` | `229.91M` | `1.91%` |
+| Y20 | `+4.03M` | `250.46M` | `1.64%` |
 
-- **严格 `1×` 抗女巫**：将 `100 QTN` 拆分为 `10 × 10 QTN` 账户，总能量为 `10 × 20 = 200` 点，与单账户 `200` 点完全相等。
-- **14 天解押冷静期**（`604,800` 块）：发起解押后立即停止产生能量并锁定 14 天，使免费额度对应真实的长期锁仓机会成本。
-- **资源加权计费矩阵**：
+  - 不设人造硬顶（避免未来安全预算归零）；总供应量长期由**“需求销毁 vs 低尾部发行”**动态约束。例如在高需求情景下年销毁 `50M QTN` 时（配合下文 `α = 25%` 回收 `12.50M` + 尾部 `3.942M` = 节点总预算 `16.442M`），全网净供应变化为 **`-33.558M QTN/年`**（强净通缩）。
 
-| 操作类型 | 能量消耗（`pt`） | 突发费（`QTN`，50% 销毁） | 强制底价燃烧（`QTN`，100% 销毁） |
-| :--- | :---: | :---: | :---: |
-| 轻量状态（转账、Passkey 轮换、解押） | `1` | `0.05` | `0.00` |
-| MTC 证书入树（`RegisterMtcCert`） | `5` | `0.10` | `0.00` |
-| 紧急吊销（`RevokeCert`） | `10` | `0.20` | `0.00` |
-| `sys::pq_vetkd_derive`（金库/时间锁派生） | `50` | `0.50` | **`0.05`** |
-| `9-of-13` 门限 X.509 签发（`RequestThresholdX509Cert`） | `100` | `1.00` | **`0.10`** |
+- **需求弹性销毁回收（30 天 EMA，`α = 25%`）**：
+  - `EmissionEmaState` 在每个 24 小时 epoch（`EPOCH_BLOCKS = 43,200` 块）滚动更新 30 日整数指数移动平均：$\text{EMA}_t = \lfloor (29 \cdot \text{EMA}_{t-1} + B_{\text{epoch}}) / 30 \rfloor$，其中 $B_{\text{epoch}}$ **仅统计 `gas_mint_burned_uqtn`**（不含保险池溢出自动销毁）。
+  - 每块额外释放 `burn_recycled_uqtn = floor(ema_daily_burned_uqtn × 2_500 / (10_000 × 43_200))`（`BURN_RECYCLE_BPS = 2_500`）。由于 **75% 永久净销毁**且回收跨 30 天平滑摊给全网五池，验证者自刷销毁恒定大幅亏损，严格抗自交易套利。
 
-*（主网阶段可进一步按 HSM 预签名全局吞吐上限动态按比例缩放：`E_global * B(u) / sum(B)`。）*
+- **双守恒方程**：
+  - `gas_mint_burned_uqtn = gas_minted × gas_mint_rate_uqtn` **100% 永久销毁**，无 `Gas → QTN` 反向赎回；
+  - `burned_uqtn = gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`；
+  - `QTN` 守恒：`Supply(h) = Supply(h - 1) + R_base(h) + burn_recycled_uqtn(h) - burned_uqtn(h)`（另加 50% 罚没销毁）；
+  - `Gas` 守恒：`TotalGas(h) = TotalGas(h - 1) + gas_minted(h) - gas_consumed(h) = Σ (a.minted_gas + a.received_gas)`。
+
+- **五池 Proof-of-Service 分配（`35 / 40 / 15 / 7 / 3`）**（分配基数 = `R_base(h) + burn_recycled_uqtn(h)`）：
+  - **35% — L1 PoS 验证与多视角 dACME 节点池**（出块终局 + 全球多 ASN HTTP-01/DNS-01/CAA 校验）；
+  - **40% — L2 门限 / HSM 签名池**（根/签发 CA 签名 + `PQ-vetKD` 份额派生）；
+  - **15% — MTC-CT 归档与独立镜像共签池**（历史证明可用性与第三方共签）；
+  - **7% — 合规与审计国库池（`TREASURY_POOL`）**（协议硬顶常量 `TREASURY_POOL_MAX_BPS = 1_000` 即 `10%`，专项覆盖 Track A WebTrust/ETSI 审计与 HSM 运维）；
+  - **3% — PKI 误签保险池（`INSURANCE_POOL`）**（动态上限 `INSURANCE_POOL_CAP_BPS = 500` 即总供应量的 **`5%`**；达到上限后的**超额部分自动永久销毁**为 `insurance_overflow_burned_uqtn`，不计入 EMA 回收）。
+
+- **风险对称分层质押（拒绝 veToken 贿选）**：
+  - 自质押（`locked_bond_uqtn`）与委托质押（`delegated_uqtn`）仅用于共识安全、五池奖励分配与罚没担保，**不赠送免费 `Gas`**。
+  - **L1 验证 / 委托解押冷却**：**14 天**（`UNBOND_COOLDOWN_BLOCKS = 604,800` 块）；
+  - **L2 门限-HSM 签名者解押冷却**：`AccountState.is_l2_signer = true`（参考最低自质押 `MIN_L2_SIGNER_BOND_UQTN = 100 QTN`）执行 **28 天**冷却（`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS = 1,209,600` 块），覆盖 CA 误签发现与审计取证窗口；后续委托解押取 `max()`，绝不缩短已生效的 28 天锁定；
+  - **去中心化软上限**：`OPERATOR_REWARD_CAP_BPS = 1_500`（单运维商 `15%` 奖励权重参考上限）；明确**拒绝 veToken 锁仓贿选**，防止公共信任根治理被短期流动性捕获；
+  - **Slashing 罚没**：对双签、违规签发或恶意门限份额，**50% 永久销毁、50% 注入 `INSURANCE_POOL`**。
+
+### 2.3 双层零预言机纯 BME `Gas` 定价与单跳转让
+
+> **口径界定**：QuantumTrust 的 **`Gas`** 不是以太坊中需要用户竞价 `gasPrice` 的算力计数，也不是锚定美元的“稳定币”，而是**账户内预充值的不可赎回服务燃料余额**。`1 Gas` 严格锚定 **1 单位标准轻量状态/签名处理能力**，从而摆脱外部法币预言机与稳定币金融监管包袱。
+
+- **彻底取消免费周期额度**：所有链上交易与网关服务统一消耗预铸 `Gas`，天然满足严格抗女巫（拆 100 个号消耗完全相同的 `Gas`）。
+- **单向不可逆 + 账号平等的单跳转让（`minted_gas` + `received_gas`）**：
+  - 仅允许通过 `BurnQtnForGas { recipient, gas_amount, max_burn_uqtn }` 单向烧毁 `QTN` 铸入 `recipient.minted_gas`，**永久禁止 `Gas → QTN` 反向兑换**（杜绝算法稳定币死亡螺旋）。
+  - 每个账户维护两个对称字段，**所有 `AccountId` 权利 100% 一致（无特权角色）**：
+    - **`minted_gas`**（可转 1 次）：由 `BurnQtnForGas` 直接铸入（自铸或他人代铸），可消费，也可通过 `TransferGas { to, amount }` **转出 1 次**；
+    - **`received_gas`**（0 跳、仅可消费）：通过 `TransferGas` 收到的 `Gas` 一律落在此处，**不可再次转让**（天然阻断 AMM / DEX / CEX 多跳二级市场炒作），但支持用户**协商退单回退给 Sponsor** 或**迁移到自己的新账户**。
+  - **消费优先级**：所有交易与网关扣费**优先消耗 `received_gas`**，不足再扣 `minted_gas`。
+  - **零余额防锁死引导**：当 `sender.total_gas() == 0` 时，执行 `BurnQtnForGas` 会自动在交易内联多铸并消耗 `1 Gas` 作为本笔交易费（计入 `max_burn_uqtn` 校验），持有 `QTN` 的账户永不会被软锁死。
+- **安全对齐签名能力计费矩阵**（单块上限 `MAX_BLOCK_GAS = 10,000 Gas`；鼓励 7 天短效证、**吊销永久免费**）：
+
+| 操作类型 | `Gas` 消耗 | 说明 |
+| :--- | :---: | :--- |
+| 轻量状态（转账、`TransferGas`、`SetReserveGasRateVote`、Passkey 轮换/撤销、开户、质押/委托/解押、`BurnQtnForGas`） | **`1`** | 含 `0 Gas` 账户执行 `BurnQtnForGas` 时的内联 `1 Gas` 自动铸造 |
+| MTC 7 天短效证书入树（`RegisterMtcCert { shortlived: true }`） | **`2`** | 鼓励 Chrome CQRP 短生命周期自动化轮换 |
+| MTC 90 天 / `PQ-ICCSA` 入树与轮换（`RegisterMtcCert { shortlived: false }`） | **`5`** | 紧凑 Merkle 透明日志写入 |
+| **证书 / ACME / `PQ-ICCSA` 吊销（`RevokeCert`）** | **`0`** | **签发时已预付，即使 `0 Gas` 账户也永不阻断紧急吊销！** |
+| `sys::pq_vetkd_derive`（金库/时间锁派生） | **`50`** | `9-of-13` ZK 绑定门限 MLWE-KEM 份额派生 |
+| `9-of-13` 门限 X.509 7 天短效（`shortlived: true`） | **`80`** | `shortlived` ACME profile / 链上短效签发（较 90 天优惠 `33%`） |
+| `9-of-13` 门限 X.509 90 天（`shortlived: false`） | **`120`** | 含多视角 dACME 校验 + `9-of-13` `ML-DSA-65` 门限签名 + 预付吊销 |
+
+- **双层零预言机动态汇率控制器（`GasRateState`）**（纯整数确定性运算，无浮点、无外部法币预言机）：
+  1. **下层保底汇率 `r_reserve`（`reserve_rate_uqtn`，防 35 小时冷启动跌穿）**：
+     - 创世默认 `10,000 uQTN/Gas`（`0.01 QTN/Gas`），硬边界 `[100, 10_000_000] uQTN`。
+     - 验证者（`effective_stake = locked_bond + delegated_in > 0`）通过 **Passkey 签名的链上交易 `SetReserveGasRateVote { reserve_rate_uqtn }`** 随时表达成本底价预期；全网按 **BFT 质押加权 50% 中位数**聚合（抗 `< 1/3` 拜占庭极端报高/报低攻击），每 24h epoch（`43,200` 块）更新一次且单次限幅 **`±12.5%`**。
+     - **移动端运维体验就绪**：运维者无需 SSH 登录节点机或重启进程，直接通过手机客户端（FaceID / TouchID Passkey 签名）查询 `GET /chain/status` 与 `GET /chain/reserve-votes` 并提交 `SetReserveGasRateVote`（命令行对应 `qtn-cli tx set-reserve-rate --rate <QTN>`）。
+  2. **上层存量-流量双压动态调节（Stock-Flow Dual-Pressure，防卡线精准囤积）**：
+     - 每 `GAS_RATE_WINDOW_BLOCKS = 1,800` 块（≈ 1 小时）结算一次；创世目标产能 `DEFAULT_TARGET_GAS_PER_WINDOW = 10,000 Gas/h`（单窗口铸造硬上限 `2×` = `20,000 Gas`）。
+     - 引入**未消耗存量压力项**（悬垂缓冲 `B = 24 × C_target`）：
+       $$P_{\text{stock}} = \begin{cases} 0 & \text{if } \text{TotalGas} \le 24 \cdot C_{\text{target}} \\ \max\left(1, \left\lfloor \dfrac{\text{TotalGas} - 24 \cdot C_{\text{target}}}{8} \right\rfloor\right) & \text{if } \text{TotalGas} > 24 \cdot C_{\text{target}} \end{cases}$$
+       $$D_{\text{eff}} = \max(G_{\text{mint}}, G_{\text{used}}) + P_{\text{stock}}$$
+     - **$D_{\text{eff}} > C_{\text{target}}$**：汇率上调（单窗口上限 **`+12.5%`**）；即便攻击者卡着 `G_mint == C_target` 且 `0` 消费连续静默囤积 7 天，存量压力仍会将汇率迅速推至上限 `10.0 QTN/Gas`（成本放大 >30,000×）。
+     - **$D_{\text{eff}} < C_{\text{target}}$**：**仅当** $\text{TotalGas} \le 24 \cdot C_{\text{target}}$ 时下调（单窗口上限 **`-12.5%`**），且**严格不得跌破 `reserve_rate_uqtn`**。
+  3. **状态根承诺**：`block_state_root`（`QTN-BLOCK-STATE-ROOT-V6|`）强制承诺 `total_gas_supply`、`gas_mint_rate_uqtn` 与 `reserve_rate_uqtn`；`verify_finalized_block()` 同时校验 `gas_mint_burned_uqtn == gas_minted × gas_mint_rate_uqtn`、`burned_uqtn == gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`、`gas_mint_rate_uqtn >= reserve_rate_uqtn` 与五池严格守恒。
 
 ---
 
@@ -119,7 +184,7 @@ $$E_{\max}(u) = \left\lfloor \frac{B_{\text{bond}}(u)}{1\text{ QTN}} \right\rflo
 
 ## 5. 原型边界与主网演进路线图
 
-| 模块 | `v0.4.0` 原型现状 | 主网上线前置条件 |
+| 模块 | `v0.5.0` 原型现状 | 主网上线前置条件 |
 | :--- | :--- | :--- |
 | **BFT 共识引擎** | 单进程内存仿真 `FastConsensusPlane`（43-of-64，已接通统一网关与 `/chain/*` RPC） | 接入 Malachite / CometBFT / Commonware 多节点共识与 gossip 同步 |
 | **DKG 与随机数截断** | 单进程理想功能（模 9 / `mpc_extract_w1_only`，支持自动补池） | 交互式分布式 MPC（RSS/混淆电路 + SPDZ MAC / ZK 范围证明） |

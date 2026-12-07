@@ -1,20 +1,35 @@
-//! QuantumTrust Network Sovereign Self-Sustaining PoS-BFT PKI Chain Kernel (`v0.3.0`).
+//! QuantumTrust Network Sovereign Self-Sustaining PoS-BFT PKI Chain Kernel (E-RoT `v0.5.0`).
 //!
-//! ## Architecture & Economic Upgrades over v0.2.1
-//! 1. **Service-Staked PoS-BFT (Removed PoW 40% Energy Bleed)**: Block production and finality are
-//!    secured by `QTN`-staked L1 validators performing *useful* PKI work (multi-vantage dACME
-//!    verification, MTC mirroring, BFT finality). Distributable revenue splits **40% L1 Validators
-//!    & dACME Attestors / 45% L2 Threshold-HSM Signers / 15% MTC-CT Archive & Cosigners**, plus
-//!    on-chain validator **slashing** funding a PKI Misissuance Insurance Pool.
-//! 2. **Sybil-Invariant Proportional Weighted `Quota` Energy Pool**: Replaces the exploitable
-//!    fixed `1 Quota / block` per `10 QTN` account. Each epoch (`43,200` 2s blocks = 24h), bonded
-//!    accounts earn **`ENERGY_UNITS_PER_QTN_PER_EPOCH = 2` points per whole bonded `QTN`** —
-//!    splitting `100 QTN` across `10` accounts yields the **exact same `200` energy points**!
-//!    Operations consume resource-weighted energy (`1 / 5 / 10 / 50 / 100 pt`), unbonding enforces
-//!    a **14-day cooldown**, and heavy MPC syscalls carry a **mandatory floor burn** so `QTN`
-//!    value capture cannot be zeroed out by Sybil staking.
-//! 3. **Emission Halving + Tail Floor + Web2 Sponsor Buyback-and-Burn**: Supports genesis `8.0 QTN`
-//!    emission halving down to `1.0 QTN` tail emission, plus `record_fiat_sponsor_burn()`.
+//! ## Equilibrium Root-of-Trust (E-RoT) Tokenomics & Architecture
+//! 1. **Service-Staked PoS-BFT (Five-Pool Proof-of-Service)**: Block production and finality are
+//!    secured by `QTN`-staked L1 validators & L2 threshold-HSM signers performing useful PKI work.
+//!    Block emission `R_base(h) + α · EMA_30d(burn)` splits **35% L1 Validators & dACME / 40% L2
+//!    Threshold-HSM Signers & `PQ-vetKD` / 15% MTC-CT Archive & Independent Mirrors / 7% Compliance
+//!    Audit Treasury (`TREASURY_POOL`, hard cap `<= 10%`) / 3% PKI Misissuance Insurance Pool
+//!    (`INSURANCE_POOL`, capped at `5%` of total supply — overflow is auto-burned!)**, plus
+//!    on-chain validator **slashing** (50% burned, 50% `INSURANCE_POOL`).
+//! 2. **Dual-Layer Zero-Oracle One-Hop `Gas` Engine**:
+//!    - **Symmetric Account Balances**: **`minted_gas`** (1-hop transferable, minted via 100%
+//!      permanent `QTN` burn in `BurnQtnForGas`) and **`received_gas`** (0-hop consume-only,
+//!      received via `TransferGas`; spent **before** `minted_gas`). Zero reverse `Gas -> QTN`
+//!      redemption and zero privileged `Sponsor` role.
+//!    - **Lower Layer (`r_reserve`)**: BFT validator stake-weighted 50% median reserve price
+//!      (`SetReserveGasRateVote` — Passkey-signed on-chain tx usable directly from a mobile
+//!      operator app with zero SSH / zero daemon restart!), clamped `±12.5%` per 24h epoch.
+//!    - **Dynamic Layer (Stock-Flow Dual-Pressure)**: Every 1h window (`1,800` blocks), effective
+//!      demand adds unspent `Gas` overhang pressure `max(0, total_gas - 24 × target) / 8` to
+//!      `max(minted, consumed)`, eliminating exact-target silent hoarding attacks; `mint_rate_uqtn`
+//!      is bounded by `[r_reserve, MAX_GAS_MINT_RATE_UQTN]`, `±12.5%` per window, and a `2×`
+//!      per-window mint cap.
+//!    - **Security-Aligned Pricing Matrix**: `1` light state, `2` short-lived (7d) MTC, `5` 90d
+//!      MTC / `PQ-ICCSA`, **`0` revocation (prepaid at issuance!)**, `50` `PQ-vetKD`, `80` 7d
+//!      threshold X.509, `120` 90d threshold X.509.
+//! 3. **Smooth Exponential Emission + Elastic Burn Recycling + Tiered Staking**:
+//!    - Smooth 30-day integer exponential decay (`1.50 -> 0.25 QTN/block`, `T_½ ≈ 2.5 years`, zero
+//!      halving-day cliffs) plus `α = 25%` 30-day EMA burn recycling (75% net permanently burned;
+//!      strictly anti-self-dealing). Long-run supply is dynamically bounded by burn vs low tail.
+//!    - Tiered unbonding cooldowns: **14 days** for L1/delegated stake, **28 days** for L2
+//!      threshold-HSM signer bonds (`is_l2_signer = true`). Fiat / USDC billing lives strictly off-chain.
 //!
 //! ## Security Fixes over v0.2.1
 //! - **Real NIST P-256 ECDSA (`p256`)** for `COSE -7 (ES256)` Passkeys (no more SHA-256 secret tag).
@@ -39,7 +54,7 @@ pub use crate::account_id::{
 };
 use crate::dkg::PqKeyTranscript;
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, FastConsensusPlane};
-use crate::mtc_cqrp::DEFAULT_LEAF_VALIDITY_BLOCKS;
+use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{is_safe_dns_name, NetworkedP2pCluster};
 use crate::pki_chain::{
     DAcmeReplicaAttestation, RootTrack, DEFAULT_PUBLIC_CRL_URL, DEFAULT_PUBLIC_ICA_URL,
@@ -55,7 +70,9 @@ use crate::smt_ct::{
     cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256, SmtTreeSnapshot, SparseMerklePkiTree,
 };
 use crate::stash::{NonceSamplingMode, PqPreSignatureStash, PreSignatureBundlePublic};
-use crate::time_util::{leaf_validity_window, DEFAULT_LEAF_VALIDITY_DAYS};
+use crate::time_util::{
+    leaf_validity_window, DEFAULT_LEAF_VALIDITY_DAYS, SHORTLIVED_LEAF_VALIDITY_DAYS,
+};
 use crate::x509::{
     assemble_x509_certificate_der, build_tbs_certificate_der, encode_spki_ml_dsa_65,
     generate_random_serial_16, CertProfile, DistinguishedName, TbsCertParams,
@@ -80,50 +97,461 @@ pub const DEFAULT_CHAIN_ID: &str = "qtn-sovereign-devnet-5";
 
 /// Fixed-point token precision: `1 QTN = 1_000_000 micro-QTN (uQTN)`.
 pub const MICRO_QTN: u64 = 1_000_000;
-/// Recommended minimum refundable stake bond: `10.0 QTN` (= `20` energy points per 24h epoch).
+/// Recommended minimum L1 validator/account PoS stake bond reference: `10.0 QTN`.
 pub const ACCOUNT_STAKE_BOND_UQTN: u64 = 10 * MICRO_QTN;
-/// Genesis block base emission: `8.0 QTN`.
-pub const BASE_BLOCK_REWARD_UQTN: u64 = 8 * MICRO_QTN;
-/// Tail perpetual block emission floor: `1.0 QTN`.
-pub const TAIL_BLOCK_REWARD_UQTN: u64 = 1 * MICRO_QTN;
-/// Halving interval (~2 years at 2s/block).
-pub const HALVING_INTERVAL_BLOCKS: u64 = 31_536_000;
+/// Recommended minimum L2 threshold-HSM signer bond reference: `100.0 QTN` (higher liability tier).
+pub const MIN_L2_SIGNER_BOND_UQTN: u64 = 100 * MICRO_QTN;
+/// Mainnet genesis reference supply (`100,000,000 QTN`, fully vested/locked on-chain per spec).
+pub const MAINNET_GENESIS_SUPPLY_UQTN: u64 = 100_000_000 * MICRO_QTN;
+/// Mainnet genesis allocation shares in basis points (sum == `10_000`).
+pub const GENESIS_ALLOC_ECOSYSTEM_BPS: u64 = 3_500; // 35% community, dev grants, mirror cold-start
+pub const GENESIS_ALLOC_FOUNDATION_BPS: u64 = 2_000; // 20% non-profit QuantumTrust Authority (Track A)
+pub const GENESIS_ALLOC_TEAM_BPS: u64 = 1_800; // 18% core contributors (1y cliff + 4y linear)
+pub const GENESIS_ALLOC_SUPPORTERS_BPS: u64 = 1_500; // 15% early infra/strategic supporters (1y + 3y)
+pub const GENESIS_ALLOC_LIQUIDITY_BPS: u64 = 700; // 7% initial liquidity
+pub const GENESIS_ALLOC_INSURANCE_SEED_BPS: u64 = 500; // 5% day-one INSURANCE_POOL seed (7% + 5% = 12%)
 
-/// Proportional `Quota` energy reset window (`24 hours` = `43,200` 2s blocks).
-pub const QUOTA_EPOCH_BLOCKS: u64 = 43_200;
-/// Unbonding cooldown period (`14 days` = `604,800` 2s blocks) preventing stake-and-drain attacks.
-pub const UNBOND_COOLDOWN_BLOCKS: u64 = 14 * QUOTA_EPOCH_BLOCKS;
-/// Linearly proportional energy accrual: `2` points per whole bonded `QTN` per 24h epoch.
-/// (Splitting `100 QTN` across 10 accounts gives `10 * 20 = 200` pts == `1 * 200` pts — 1x Sybil invariant!)
-pub const ENERGY_UNITS_PER_QTN_PER_EPOCH: u64 = 2;
+/// Canonical PoS epoch length (`24 hours` = `43,200` 2s blocks).
+pub const EPOCH_BLOCKS: u64 = 43_200;
+/// L1 / delegated unbonding cooldown period (`14 days` = `604,800` 2s blocks).
+pub const UNBOND_COOLDOWN_BLOCKS: u64 = 14 * EPOCH_BLOCKS;
+/// L2 threshold `ML-DSA-65` / HSM signer unbonding cooldown (`28 days` = `1,209,600` 2s blocks).
+pub const L2_SIGNER_UNBOND_COOLDOWN_BLOCKS: u64 = 28 * EPOCH_BLOCKS;
+/// Soft per-operator reward weight cap (`15%`) preserving multi-cloud & jurisdictional diversity.
+pub const OPERATOR_REWARD_CAP_BPS: u64 = 1_500;
 
-// Resource-weighted energy costs (no more 20x cost inversion!)
-pub const ENERGY_COST_LIGHT_STATE: u64 = 1;
-pub const ENERGY_COST_MTC_ENTRY: u64 = 5;
-pub const ENERGY_COST_REVOCATION: u64 = 10;
-pub const ENERGY_COST_PQ_VETKD: u64 = 50;
-pub const ENERGY_COST_THRESHOLD_X509: u64 = 100;
+// =============================================================================
+// E-RoT Smooth Exponential Emission + 30-Day EMA Burn Recycling + Five Pools
+// =============================================================================
 
-// Burst QTN prices (paid when epoch energy quota is insufficient; 50% burned, 50% to pools)
-pub const FEE_LIGHT_STATE_UQTN: u64 = 50_000; // 0.05 QTN
-pub const FEE_MTC_ENTRY_UQTN: u64 = 100_000; // 0.10 QTN
-pub const FEE_REVOCATION_UQTN: u64 = 200_000; // 0.20 QTN
-pub const FEE_PQ_VETKD_UQTN: u64 = 500_000; // 0.50 QTN
-pub const FEE_THRESHOLD_X509_UQTN: u64 = 1_000_000; // 1.00 QTN
+/// Initial base block emission at height 0: `1.50 QTN/block` (~21.35M QTN in Year 1 after smooth decay).
+pub const INITIAL_BLOCK_REWARD_UQTN: u64 = 1_500_000;
+/// Compatibility alias for [`INITIAL_BLOCK_REWARD_UQTN`].
+pub const BASE_BLOCK_REWARD_UQTN: u64 = INITIAL_BLOCK_REWARD_UQTN;
+/// Perpetual tail base block emission floor: `0.25 QTN/block` (`3.942M QTN/year`).
+pub const TAIL_BLOCK_REWARD_UQTN: u64 = 250_000;
+/// Smooth decay step interval: `30 days` (`1,296,000` 2s blocks) — eliminates cliff halving shocks.
+pub const EMISSION_DECAY_STEP_BLOCKS: u64 = 30 * EPOCH_BLOCKS;
+/// Fixed-point scale (`10^9`) for integer-only exponential decay.
+pub const EMISSION_DECAY_SCALE: u128 = 1_000_000_000;
+/// Exact 30-day decay multiplier `round(10^9 * 2^(-30 / 912.5))` for half-life `T_half = 2.5 years`.
+pub const EMISSION_DECAY_STEP_MUL: u128 = 977_469_294;
 
-// Mandatory floor burn (100% permanently burned even when using staked energy on heavy MPC syscalls)
-pub const FLOOR_BURN_VETKD_UQTN: u64 = 50_000; // 0.05 QTN
-pub const FLOOR_BURN_X509_UQTN: u64 = 100_000; // 0.10 QTN
+/// Demand-elastic burn recycling ratio `α = 25%` (`2,500 bps`) of the 30-day EMA daily `QTN` burn.
+/// The remaining `75%` is always permanently net-burned; strictly anti-self-dealing (EIP-1559).
+pub const BURN_RECYCLE_BPS: u64 = 2_500;
+/// Rolling EMA horizon (`30` daily epochs ≈ 30 days) smoothing recycled security budgets.
+pub const BURN_EMA_WINDOW_EPOCHS: u64 = 30;
+
+/// Five-pool Proof-of-Service distribution shares in basis points (sum == `10_000`).
+pub const POOL_SHARE_VALIDATOR_BPS: u64 = 3_500; // 35% L1 PoS validators & multi-vantage dACME
+pub const POOL_SHARE_SIGNER_BPS: u64 = 4_000; // 40% L2 threshold ML-DSA-65 / HSM & PQ-vetKD
+pub const POOL_SHARE_ARCHIVE_BPS: u64 = 1_500; // 15% MTC-CT archive & independent mirror cosigners
+pub const POOL_SHARE_TREASURY_BPS: u64 = 700; // 7% compliance audit treasury (Track A WebTrust/HSM)
+pub const POOL_SHARE_INSURANCE_BPS: u64 = 300; // 3% PKI misissuance insurance reserve
+/// Hard protocol governance ceiling on the compliance audit treasury share (`10%`).
+pub const TREASURY_POOL_MAX_BPS: u64 = 1_000;
+/// Target reserve cap for `INSURANCE_POOL` (`5%` of total `QTN` supply); overflow is auto-burned!
+pub const INSURANCE_POOL_CAP_BPS: u64 = 500;
+
+// =============================================================================
+// E-RoT Dual-Layer One-Hop `Gas` Constants (Zero External Fiat Oracle)
+// =============================================================================
+
+/// Security-aligned signing-capacity `Gas` matrix (`1 Gas` = 1 lightweight state capacity unit).
+pub const GAS_COST_LIGHT_STATE: u64 = 1;
+/// 7-day short-lived CQRP / AI Agent MTC entry (`104 Gas/year` — strongly favors dense MTC trees).
+pub const GAS_COST_MTC_SHORTLIVED: u64 = 2;
+/// 90-day standard MTC leaf entry / `PQ-ICCSA` registration & rotation.
+pub const GAS_COST_MTC_ENTRY: u64 = 5;
+/// Certificate / identity revocation is **prepaid at issuance (`0 Gas`)** for zero-friction WebPKI
+/// emergency response upon key compromise.
+pub const GAS_COST_REVOCATION: u64 = 0;
+/// `9-of-13` ZK-bound `PQ-vetKD` threshold derivation (high-margin confidential compute primitive).
+pub const GAS_COST_PQ_VETKD: u64 = 50;
+/// 7-day short-lived `9-of-13` threshold `ML-DSA-65` X.509 issuance (includes prepaid revocation).
+pub const GAS_COST_THRESHOLD_X509_SHORTLIVED: u64 = 80;
+/// 90-day standard `9-of-13` threshold `ML-DSA-65` X.509 issuance (includes 90d CRL + prepaid revocation).
+pub const GAS_COST_THRESHOLD_X509: u64 = 120;
+
+/// Maximum `Gas` consumed across transactions inside a single 2-second finalized block.
+pub const MAX_BLOCK_GAS: u64 = 10_000;
+
+/// Dynamic `QTN -> Gas` rate-adjustment window (`1,800` 2s blocks ≈ `1 hour`).
+pub const GAS_RATE_WINDOW_BLOCKS: u64 = 1_800;
+/// Realistic genesis target signing capacity per 1-hour window (`10,000 Gas/h` ≈ `876k` X.509/yr
+/// at 100-Gas equiv, or `17.52M` 90d MTC/yr); scales via governance as L2 HSM committees expand.
+pub const DEFAULT_TARGET_GAS_PER_WINDOW: u64 = 10_000;
+/// Hard per-window `Gas` mint cap multiplier (`2 × target_gas_per_window`), bounding hoard spikes.
+pub const GAS_WINDOW_MINT_CAP_MULTIPLIER: u64 = 2;
+/// Safe unspent `Gas` backlog buffer (`24` windows ≈ 24h of target signing capacity).
+pub const GAS_OVERHANG_BUFFER_WINDOWS: u64 = 24;
+/// Stock-Flow dual-pressure drain divisor (`K_drain = 8` windows): unspent `Gas` above the buffer
+/// adds `max(0, total_gas_supply - buffer) / 8` to effective demand, defeating exact-target hoarding.
+pub const GAS_OVERHANG_DRAIN_WINDOWS: u64 = 8;
+/// Maximum step per window for `mint_rate_uqtn` and per 24h epoch for `reserve_rate_uqtn` (`±12.5%`).
+pub const GAS_RATE_MAX_CHANGE_DENOM: u64 = 8;
+
+/// Genesis `QTN -> Gas` burn rate & initial validator reserve floor (`0.01 QTN` per `1 Gas`).
+pub const INITIAL_GAS_MINT_RATE_UQTN: u64 = 10_000;
+/// Absolute protocol minimum `QTN -> Gas` burn rate floor (`0.0001 QTN` per `1 Gas`).
+pub const MIN_GAS_MINT_RATE_UQTN: u64 = 100;
+/// Absolute protocol maximum `QTN -> Gas` burn rate ceiling (`10.0 QTN` per `1 Gas`).
+pub const MAX_GAS_MINT_RATE_UQTN: u64 = 10 * MICRO_QTN;
+
+/// Computes the stake-weighted 50% lower median of validator `r_reserve` votes (`< 1/3` BFT safe
+/// from both upward and downward Byzantine manipulation, zero floating point).
+pub fn compute_stake_weighted_median_rate(votes: &[(u64, u64)]) -> Option<u64> {
+    let mut entries: Vec<(u64, u128)> = votes
+        .iter()
+        .filter(|(_, w)| *w > 0)
+        .map(|(r, w)| ((*r).clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN), *w as u128))
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by_key(|(r, _)| *r);
+    let total_weight: u128 = entries.iter().map(|(_, w)| *w).sum();
+    let mut acc: u128 = 0;
+    for (rate, weight) in entries {
+        acc += weight;
+        if acc.saturating_mul(2) >= total_weight {
+            return Some(rate);
+        }
+    }
+    None
+}
+
+/// Deterministic 30-day EMA tracker for demand-elastic burn recycling (`α = 25%`).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct EmissionEmaState {
+    /// Active 24h epoch index (`height / EPOCH_BLOCKS`).
+    #[cbor(key = 1)]
+    pub ema_epoch: u64,
+    /// Cumulative `uQTN` burned by `Gas` minting during `ema_epoch` (fed into EMA on epoch close).
+    #[cbor(key = 2)]
+    pub epoch_burned_uqtn: u64,
+    /// Smoothed 30-day EMA of daily burned `uQTN`.
+    #[cbor(key = 3)]
+    pub ema_daily_burned_uqtn: u64,
+}
+
+impl EmissionEmaState {
+    pub fn genesis(start_height: u64) -> Self {
+        Self {
+            ema_epoch: start_height / EPOCH_BLOCKS,
+            epoch_burned_uqtn: 0,
+            ema_daily_burned_uqtn: 0,
+        }
+    }
+
+    /// Additional per-block security reward recycled from `ema_daily_burned_uqtn` (`α = 25%`).
+    pub fn per_block_recycle_uqtn(&self) -> u64 {
+        let num = (self.ema_daily_burned_uqtn as u128).saturating_mul(BURN_RECYCLE_BPS as u128);
+        let den = 10_000u128 * (EPOCH_BLOCKS as u128);
+        (num / den) as u64
+    }
+
+    /// Rolls closed 24h epochs into the 30-day integer EMA (`new = (ema * 29 + daily) / 30`).
+    pub fn advance_to_height(&mut self, height: u64) {
+        let new_epoch = height / EPOCH_BLOCKS;
+        if new_epoch <= self.ema_epoch {
+            return;
+        }
+        let n = BURN_EMA_WINDOW_EPOCHS as u128;
+        self.ema_daily_burned_uqtn = ((self.ema_daily_burned_uqtn as u128)
+            .saturating_mul(n - 1)
+            .saturating_add(self.epoch_burned_uqtn as u128)
+            / n) as u64;
+        self.epoch_burned_uqtn = 0;
+        let remaining_empty = new_epoch - self.ema_epoch - 1;
+        self.ema_epoch = new_epoch;
+        for _ in 0..remaining_empty {
+            if self.ema_daily_burned_uqtn == 0 {
+                break;
+            }
+            self.ema_daily_burned_uqtn =
+                ((self.ema_daily_burned_uqtn as u128).saturating_mul(n - 1) / n) as u64;
+        }
+    }
+}
+
+/// Deterministic, dual-layer zero-oracle on-chain `QTN -> Gas` BME exchange-rate controller:
+/// 1. **Lower Floor (`reserve_rate_uqtn`)**: BFT stake-weighted 50% median validator reserve vote
+///    (updated every 24h epoch, clamped `±12.5%`). Prevents cold-start collapse without a fiat oracle.
+/// 2. **Stock-Flow Dual-Pressure (`mint_rate_uqtn`)**: Adjusts every 1h window (`1,800` blocks) from
+///    `max(minted, consumed) + overhang_pressure`, eliminating silent exact-target hoarding attacks.
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct GasRateState {
+    /// Active 1h rate-adjustment window index (`height / GAS_RATE_WINDOW_BLOCKS`).
+    #[cbor(key = 1)]
+    pub window_index: u64,
+    /// Current burn price of `1 Gas` in `micro-QTN (uQTN)` (`100%` permanently burned on mint).
+    #[cbor(key = 2)]
+    pub mint_rate_uqtn: u64,
+    /// Target signing capacity (`Gas` per `GAS_RATE_WINDOW_BLOCKS` window).
+    #[cbor(key = 3)]
+    pub target_gas_per_window: u64,
+    /// Cumulative `Gas` minted by burning `QTN` in `window_index`.
+    #[cbor(key = 4)]
+    pub window_gas_minted: u64,
+    /// Cumulative `Gas` consumed by state/signing operations in `window_index`.
+    #[cbor(key = 5)]
+    pub window_gas_consumed: u64,
+    /// Active 24h epoch index (`height / EPOCH_BLOCKS`) for `reserve_rate_uqtn`.
+    #[cbor(key = 6)]
+    pub reserve_epoch: u64,
+    /// Dynamic BFT validator stake-weighted median reserve price floor (`uQTN` per `1 Gas`).
+    #[cbor(key = 7)]
+    pub reserve_rate_uqtn: u64,
+}
+
+impl GasRateState {
+    pub fn genesis(start_height: u64) -> Self {
+        Self {
+            window_index: start_height / GAS_RATE_WINDOW_BLOCKS,
+            mint_rate_uqtn: INITIAL_GAS_MINT_RATE_UQTN,
+            target_gas_per_window: DEFAULT_TARGET_GAS_PER_WINDOW,
+            window_gas_minted: 0,
+            window_gas_consumed: 0,
+            reserve_epoch: start_height / EPOCH_BLOCKS,
+            reserve_rate_uqtn: INITIAL_GAS_MINT_RATE_UQTN,
+        }
+    }
+
+    /// Maximum `Gas` that may be minted inside a single window (`2 × target_gas_per_window`).
+    pub fn max_mint_per_window(&self) -> u64 {
+        self.target_gas_per_window
+            .saturating_mul(GAS_WINDOW_MINT_CAP_MULTIPLIER)
+    }
+
+    /// Remaining mintable `Gas` headroom in the active window.
+    pub fn remaining_mint_capacity(&self) -> u64 {
+        self.max_mint_per_window()
+            .saturating_sub(self.window_gas_minted)
+    }
+
+    /// Safe unspent `Gas` backlog threshold (`24 × target_gas_per_window`).
+    pub fn overhang_buffer_gas(&self) -> u64 {
+        self.target_gas_per_window
+            .saturating_mul(GAS_OVERHANG_BUFFER_WINDOWS)
+    }
+
+    /// Additional stock-pressure demand added when `total_gas_supply > overhang_buffer_gas()`.
+    pub fn overhang_pressure_gas(&self, total_gas_supply: u64) -> u64 {
+        let buffer = self.overhang_buffer_gas();
+        if total_gas_supply <= buffer {
+            0
+        } else {
+            ((total_gas_supply - buffer) / GAS_OVERHANG_DRAIN_WINDOWS).max(1)
+        }
+    }
+
+    /// Active rate floor `max(MIN_GAS_MINT_RATE_UQTN, reserve_rate_uqtn)`.
+    pub fn effective_floor_uqtn(&self) -> u64 {
+        self.reserve_rate_uqtn
+            .clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN)
+    }
+
+    /// Exact `uQTN` required to burn-and-mint `gas_amount` at the active window's `mint_rate_uqtn`.
+    pub fn quote_burn_uqtn(&self, gas_amount: u64) -> Result<u64, String> {
+        gas_amount
+            .checked_mul(self.mint_rate_uqtn)
+            .ok_or_else(|| "gas burn quote overflow".to_string())
+    }
+
+    /// Single-epoch clamped step (`±12.5%`) moving `current` toward `target_median`.
+    pub fn step_reserve_rate(current: u64, target_median: Option<u64>) -> u64 {
+        let cur = current.clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN);
+        let Some(raw_tgt) = target_median else {
+            return cur;
+        };
+        let tgt = raw_tgt.clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN);
+        let max_step = (cur / GAS_RATE_MAX_CHANGE_DENOM).max(1);
+        if tgt > cur {
+            cur.saturating_add((tgt - cur).min(max_step))
+                .min(MAX_GAS_MINT_RATE_UQTN)
+        } else if tgt < cur {
+            cur.saturating_sub((cur - tgt).min(max_step))
+                .max(MIN_GAS_MINT_RATE_UQTN)
+        } else {
+            cur
+        }
+    }
+
+    fn compute_step_rate(
+        rate: u64,
+        floor_rate: u64,
+        target: u64,
+        window_minted: u64,
+        window_consumed: u64,
+        total_gas_supply: u64,
+    ) -> u64 {
+        let floor = floor_rate.clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN);
+        if target == 0 {
+            return rate.clamp(floor, MAX_GAS_MINT_RATE_UQTN);
+        }
+        let denom = GAS_RATE_MAX_CHANGE_DENOM as u128;
+        let max_step = ((rate / GAS_RATE_MAX_CHANGE_DENOM).max(1)) as u128;
+        let buffer = target.saturating_mul(GAS_OVERHANG_BUFFER_WINDOWS);
+        let overhang = if total_gas_supply > buffer {
+            ((total_gas_supply - buffer) / GAS_OVERHANG_DRAIN_WINDOWS).max(1)
+        } else {
+            0
+        };
+        let flow = window_minted.max(window_consumed);
+        let effective = flow.saturating_add(overhang);
+        let target_u128 = target as u128;
+        let rate_u128 = rate as u128;
+
+        if effective > target {
+            let excess = (effective - target) as u128;
+            let raw_delta = rate_u128
+                .saturating_mul(excess)
+                / target_u128.saturating_mul(denom);
+            let step = raw_delta.max(1).min(max_step);
+            rate_u128
+                .saturating_add(step)
+                .clamp(floor as u128, MAX_GAS_MINT_RATE_UQTN as u128) as u64
+        } else if effective < target {
+            // Overhang brake: never decay downward while unspent Gas exceeds the 24h buffer.
+            if total_gas_supply > buffer {
+                return rate.clamp(floor, MAX_GAS_MINT_RATE_UQTN);
+            }
+            let slack = (target - effective) as u128;
+            let raw_delta = rate_u128
+                .saturating_mul(slack)
+                / target_u128.saturating_mul(denom);
+            let step = raw_delta.max(1).min(max_step);
+            rate_u128
+                .saturating_sub(step)
+                .clamp(floor as u128, MAX_GAS_MINT_RATE_UQTN as u128) as u64
+        } else {
+            rate.clamp(floor, MAX_GAS_MINT_RATE_UQTN)
+        }
+    }
+
+    /// Projected `mint_rate_uqtn` once the current 1h window closes under current counters.
+    pub fn next_window_rate(&self, total_gas_supply: u64) -> u64 {
+        Self::compute_step_rate(
+            self.mint_rate_uqtn,
+            self.reserve_rate_uqtn,
+            self.target_gas_per_window,
+            self.window_gas_minted,
+            self.window_gas_consumed,
+            total_gas_supply,
+        )
+    }
+
+    /// Projected `reserve_rate_uqtn` at the next 24h epoch rollover given validator vote median.
+    pub fn next_epoch_reserve_rate(&self, median_vote: Option<u64>) -> u64 {
+        Self::step_reserve_rate(self.reserve_rate_uqtn, median_vote)
+    }
+
+    /// Pure forecast of the active `mint_rate_uqtn` that will apply at `height`.
+    pub fn rate_at_height(
+        &self,
+        height: u64,
+        total_gas_supply: u64,
+        median_vote: Option<u64>,
+    ) -> u64 {
+        let mut copy = self.clone();
+        copy.advance_to_height_with_reserve(height, total_gas_supply, median_vote);
+        copy.mint_rate_uqtn
+    }
+
+    /// Convenience wrapper advancing closed windows with no validator reserve-vote change.
+    pub fn advance_to_height(&mut self, height: u64, total_gas_supply: u64) {
+        self.advance_to_height_with_reserve(height, total_gas_supply, None);
+    }
+
+    /// Deterministically advances 24h `reserve_rate_uqtn` epochs and 1h `mint_rate_uqtn` windows
+    /// up to `height`.
+    pub fn advance_to_height_with_reserve(
+        &mut self,
+        height: u64,
+        total_gas_supply: u64,
+        median_vote: Option<u64>,
+    ) {
+        let new_epoch = height / EPOCH_BLOCKS;
+        if new_epoch > self.reserve_epoch {
+            let elapsed_epochs = new_epoch - self.reserve_epoch;
+            self.reserve_epoch = new_epoch;
+            if let Some(tgt) = median_vote {
+                let clamped_tgt = tgt.clamp(MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN);
+                for _ in 0..elapsed_epochs {
+                    let next = Self::step_reserve_rate(self.reserve_rate_uqtn, Some(clamped_tgt));
+                    self.reserve_rate_uqtn = next;
+                    if next == clamped_tgt {
+                        break;
+                    }
+                }
+            }
+        }
+        let floor = self.effective_floor_uqtn();
+        let new_window = height / GAS_RATE_WINDOW_BLOCKS;
+        if new_window <= self.window_index {
+            self.mint_rate_uqtn = self.mint_rate_uqtn.clamp(floor, MAX_GAS_MINT_RATE_UQTN);
+            return;
+        }
+        // Close the active 1h window using its recorded mint/consumption counters + stock overhang.
+        self.mint_rate_uqtn = Self::compute_step_rate(
+            self.mint_rate_uqtn,
+            floor,
+            self.target_gas_per_window,
+            self.window_gas_minted,
+            self.window_gas_consumed,
+            total_gas_supply,
+        );
+        self.window_gas_minted = 0;
+        self.window_gas_consumed = 0;
+        let remaining_empty = new_window - self.window_index - 1;
+        self.window_index = new_window;
+
+        // Close any intervening empty 1h windows (short-circuiting at equilibrium/bounds).
+        for _ in 0..remaining_empty {
+            let next = Self::compute_step_rate(
+                self.mint_rate_uqtn,
+                floor,
+                self.target_gas_per_window,
+                0,
+                0,
+                total_gas_supply,
+            );
+            if next == self.mint_rate_uqtn {
+                break;
+            }
+            self.mint_rate_uqtn = next;
+        }
+    }
+}
 
 // `AccountId` is re-exported from `crate::account_id` (16-byte strongly-typed newtype).
 
-/// Computes deterministic epoch-halving base block emission down to `TAIL_BLOCK_REWARD_UQTN`.
+fn fixed_pow_1e9(mut base: u128, mut exp: u64) -> u128 {
+    let mut res: u128 = EMISSION_DECAY_SCALE;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            res = res.saturating_mul(base) / EMISSION_DECAY_SCALE;
+        }
+        base = base.saturating_mul(base) / EMISSION_DECAY_SCALE;
+        exp >>= 1;
+    }
+    res
+}
+
+/// Computes deterministic smooth 30-day exponential base block emission:
+/// `R_tail + (R_init - R_tail) * 2^(-t / 2.5yr)` using pure integer fixed-point math (`zero f64`).
+/// Decays smoothly from `1.50 QTN/block` (`~21.35M QTN` in Year 1) down to perpetual
+/// `0.25 QTN/block` (`3.942M QTN/year`) tail security floor without cliff halving shocks.
 pub fn block_base_emission_uqtn(height: u64) -> u64 {
-    let halvings = height / HALVING_INTERVAL_BLOCKS;
-    if halvings >= 64 {
+    let steps = height / EMISSION_DECAY_STEP_BLOCKS;
+    if steps >= 1_000 {
         return TAIL_BLOCK_REWARD_UQTN;
     }
-    (BASE_BLOCK_REWARD_UQTN >> halvings).max(TAIL_BLOCK_REWARD_UQTN)
+    let factor = fixed_pow_1e9(EMISSION_DECAY_STEP_MUL, steps);
+    let span = (INITIAL_BLOCK_REWARD_UQTN - TAIL_BLOCK_REWARD_UQTN) as u128;
+    TAIL_BLOCK_REWARD_UQTN + ((span * factor) / EMISSION_DECAY_SCALE) as u64
 }
 
 /// COSE Algorithm Identifiers supporting WebAuthn transition to Post-Quantum (`RFC 9964`).
@@ -256,7 +684,7 @@ impl PasskeyCredential {
 }
 
 /// Unified On-Chain Account Abstraction State with Irreversible Quantum Ratchet (`pq_lock`),
-/// Proportional Weighted `Quota` Energy, and 14-Day Unbonding Queue.
+/// Pure-BME One-Hop `Gas` Balances (`minted_gas` + `received_gas`), and 14-Day PoS Unbonding Queue.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AccountState {
     #[cbor(key = 1)]
@@ -271,14 +699,14 @@ pub struct AccountState {
     pub key_epoch: u64,
     #[cbor(key = 5)]
     pub tx_nonce: u64,
-    /// Active self-bonded stake earning proportional energy points each 24h epoch.
+    /// Active self-bonded PoS stake securing consensus & slashing (14-day cooldown; does NOT mint free `Gas`).
     #[cbor(key = 6)]
     pub locked_bond_uqtn: u64,
     /// Active stake delegated to L1 PoS-BFT validators (earns staking yield, 14-day unbond cooldown).
     #[cbor(key = 7)]
     #[serde(default)]
     pub delegated_uqtn: u64,
-    /// Stake currently cooling down for 14 days (earns ZERO energy).
+    /// Stake currently cooling down for 14 days.
     #[cbor(key = 8)]
     pub unbonding_uqtn: u64,
     #[cbor(key = 9)]
@@ -286,56 +714,59 @@ pub struct AccountState {
     /// Transferable, accumulable `QTN` balance.
     #[cbor(key = 10)]
     pub liquid_uqtn: u64,
-    /// Epoch index (`height / QUOTA_EPOCH_BLOCKS`) of `energy_spent_in_epoch`.
+    /// One-hop transferable, non-redeemable `Gas` minted directly into this account via
+    /// `BurnQtnForGas` (self-mint or third-party top-up). May be consumed or transferred ONCE
+    /// via `TransferGas` (landing in the recipient's `received_gas`).
     #[cbor(key = 11)]
-    pub last_energy_epoch: u64,
-    /// Weighted energy points already consumed in `last_energy_epoch`.
+    #[serde(default)]
+    pub minted_gas: u64,
+    /// Zero-hop (non-transferable, non-redeemable) `Gas` received via `TransferGas`.
+    /// Consumed **before** `minted_gas` and cannot be re-transferred (blocks multi-hop DEX pools).
     #[cbor(key = 12)]
-    pub energy_spent_in_epoch: u64,
+    #[serde(default)]
+    pub received_gas: u64,
     /// Optional recovery guardian account (protects `pq_lock` users against sole-device loss).
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardian_account: Option<AccountId>,
+    /// When `true`, this account serves in the L2 threshold `ML-DSA-65` / HSM signer tier and is
+    /// subject to the longer **28-day** unbonding cooldown (`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS`).
+    #[cbor(key = 14)]
+    #[serde(default)]
+    pub is_l2_signer: bool,
 }
 
 /// Compatibility alias for [`AccountState`].
 pub type PasskeyAccountState = AccountState;
 
 impl AccountState {
-    /// Maximum energy points this account receives per 24h epoch — strictly linear in `locked_bond_uqtn`!
-    pub fn max_epoch_energy(&self) -> u64 {
-        (self.locked_bond_uqtn / MICRO_QTN).saturating_mul(ENERGY_UNITS_PER_QTN_PER_EPOCH)
+    /// Total spendable `Gas` balance (`received_gas + minted_gas`).
+    pub fn total_gas(&self) -> u64 {
+        self.received_gas.saturating_add(self.minted_gas)
     }
 
-    /// Remaining weighted energy quota available at `current_height` (resets each `QUOTA_EPOCH_BLOCKS`).
-    pub fn available_energy_at(&self, current_height: u64) -> u64 {
-        let epoch = current_height / QUOTA_EPOCH_BLOCKS;
-        let max_e = self.max_epoch_energy();
-        if self.last_energy_epoch < epoch {
-            max_e
-        } else {
-            max_e.saturating_sub(self.energy_spent_in_epoch)
+    /// Consumes `cost` units of `Gas`, spending non-transferable `received_gas` first so the
+    /// account retains as much 1-hop transferable `minted_gas` as possible.
+    pub(crate) fn consume_gas(&mut self, cost: u64) -> Result<(), String> {
+        let total = self
+            .received_gas
+            .checked_add(self.minted_gas)
+            .ok_or("gas balance overflow")?;
+        if total < cost {
+            return Err(format!(
+                "INSUFFICIENT_GAS: need {} Gas, have {} Gas",
+                cost, total
+            ));
         }
-    }
-
-    fn consume_energy(&mut self, current_height: u64, cost: u64) -> bool {
-        let epoch = current_height / QUOTA_EPOCH_BLOCKS;
-        if self.last_energy_epoch < epoch {
-            self.last_energy_epoch = epoch;
-            self.energy_spent_in_epoch = 0;
-        }
-        let avail = self.max_epoch_energy().saturating_sub(self.energy_spent_in_epoch);
-        if avail >= cost {
-            self.energy_spent_in_epoch += cost;
-            true
-        } else {
-            false
-        }
+        let from_received = self.received_gas.min(cost);
+        self.received_gas -= from_received;
+        self.minted_gas -= cost - from_received;
+        Ok(())
     }
 
     fn canonical_hash(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-ACCT-V5|");
+        sha3::Digest::update(&mut h, b"QTN-ACCT-V6|");
         sha3::Digest::update(&mut h, self.account_id.as_bytes());
         sha3::Digest::update(&mut h, [u8::from(self.pq_lock)]);
         sha3::Digest::update(&mut h, self.key_epoch.to_be_bytes());
@@ -345,8 +776,9 @@ impl AccountState {
         sha3::Digest::update(&mut h, self.unbonding_uqtn.to_be_bytes());
         sha3::Digest::update(&mut h, self.unbond_unlock_height.to_be_bytes());
         sha3::Digest::update(&mut h, self.liquid_uqtn.to_be_bytes());
-        sha3::Digest::update(&mut h, self.last_energy_epoch.to_be_bytes());
-        sha3::Digest::update(&mut h, self.energy_spent_in_epoch.to_be_bytes());
+        sha3::Digest::update(&mut h, self.minted_gas.to_be_bytes());
+        sha3::Digest::update(&mut h, self.received_gas.to_be_bytes());
+        sha3::Digest::update(&mut h, [u8::from(self.is_l2_signer)]);
         match self.guardian_account {
             Some(g) => {
                 sha3::Digest::update(&mut h, [1u8]);
@@ -420,11 +852,33 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 13)]
         amount_uqtn: u64,
     },
-    /// Moves liquid `QTN` into bonded stake (`locked_bond_uqtn`), immediately increasing
-    /// proportional `Quota` energy (`2 pt / QTN / 24h epoch`).
+    /// Moves liquid `QTN` into self-bonded PoS stake (`locked_bond_uqtn`), securing validator
+    /// consensus and slashing collateral (14-day cooldown; does NOT mint free `Gas`).
     BondStake {
         #[cbor(key = 13)]
         amount_uqtn: u64,
+    },
+    /// Unidirectional pure-BME `QTN -> Gas` burn-and-mint primitive.
+    /// Permanently burns `QTN` at the active capacity-anchored `mint_rate_uqtn` to credit
+    /// 1-hop transferable `minted_gas` to `recipient` (self or third-party top-up).
+    /// If `sender.total_gas() == 0`, automatically mints & consumes the `1 Gas` tx execution fee
+    /// inline (included inside `max_burn_uqtn`) so funded `QTN` accounts can never soft-lock.
+    BurnQtnForGas {
+        #[cbor(key = 30)]
+        recipient: AccountId,
+        #[cbor(key = 31)]
+        gas_amount: u64,
+        #[cbor(key = 32)]
+        max_burn_uqtn: u64,
+    },
+    /// One-hop `Gas` transfer (`sender.minted_gas -> to.received_gas`).
+    /// Transferred `Gas` lands in `to.received_gas` (consume-only, cannot be re-transferred),
+    /// supporting voluntary order refunds and account migration without enabling multi-hop DEX pools.
+    TransferGas {
+        #[cbor(key = 12)]
+        to: AccountId,
+        #[cbor(key = 33)]
+        amount: u64,
     },
     /// Delegates liquid `QTN` to an L1 PoS-BFT validator account.
     DelegateStake {
@@ -440,20 +894,20 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 13)]
         amount_uqtn: u64,
     },
-    /// Initiates refundable bond withdrawal (enters 14-day cooldown; stops earning energy immediately).
+    /// Submits or updates the validator's on-chain `r_reserve` minimum `Gas` rate vote (`uQTN/Gas`).
+    /// Signed with the validator's Passkey (`COSE_Sign1`), enabling mobile operator apps to tune
+    /// `r_reserve` live with zero SSH access and zero validator daemon restarts!
+    SetReserveGasRateVote {
+        #[cbor(key = 34)]
+        reserve_rate_uqtn: u64,
+    },
+    /// Initiates refundable PoS bond withdrawal (14-day cooldown for L1, 28-day for L2 signers).
     InitiateUnbond {
         #[cbor(key = 13)]
         amount_uqtn: u64,
     },
     /// Claims cooled-down unbonded `QTN` once `height >= unbond_unlock_height`.
     ClaimUnbonded,
-    /// Web2 fiat/USDC sponsor buyback-and-burn transaction permanently burning `amount_uqtn`.
-    SponsorEabFeeBurn {
-        #[cbor(key = 15)]
-        sponsor_ref: String,
-        #[cbor(key = 13)]
-        amount_uqtn: u64,
-    },
     /// Invokes `sys::pq_vetkd_derive` scoped to `"sys:vetkd::dmsg-vault"` (requires valid ZK proof).
     CallAppVaultDerive {
         #[cbor(key = 16)]
@@ -473,6 +927,7 @@ pub enum SystemPrimitivePayload {
         tpk: PqTransportPublicKey,
     },
     /// Registers a native or CQRP MTC leaf entry in the Sparse Merkle CT tree (`<= 100-day` expiry).
+    /// Setting `shortlived = true` issues a 7-day CQRP entry (`2 Gas` vs `5 Gas` for 90-day).
     RegisterMtcCert {
         #[cbor(key = 20)]
         root_track: RootTrack,
@@ -480,8 +935,12 @@ pub enum SystemPrimitivePayload {
         identity_uri: String,
         #[cbor(key = 22)]
         spki_sha256: ByteArray<32>,
+        #[cbor(key = 35)]
+        #[serde(default)]
+        shortlived: bool,
     },
-    /// High-priority emergency certificate revocation (caller must own the certificate).
+    /// High-priority emergency certificate revocation (caller must own the certificate; **`0 Gas`**,
+    /// prepaid at issuance for zero-friction WebPKI compromise response!).
     RevokeCert {
         #[cbor(key = 23)]
         serial_be: ByteBuf,
@@ -492,6 +951,7 @@ pub enum SystemPrimitivePayload {
     },
     /// Queues post-finality `9-of-13` `ML-DSA-65` X.509 signing (REQUIRES `>= threshold` verified
     /// `dACME` validator signatures for EVERY DNS SAN!).
+    /// Setting `shortlived = true` issues a 7-day cert (`80 Gas` vs `120 Gas` for 90-day).
     RequestThresholdX509Cert {
         #[cbor(key = 26)]
         common_name: String,
@@ -501,6 +961,9 @@ pub enum SystemPrimitivePayload {
         subject_pk: ByteArray<PK_BYTES>,
         #[cbor(key = 29)]
         dacme_attestations: Vec<DAcmeReplicaAttestation>,
+        #[cbor(key = 35)]
+        #[serde(default)]
+        shortlived: bool,
     },
 }
 
@@ -627,6 +1090,25 @@ impl SignedPasskeyTx {
                 sha3::Digest::update(&mut h, [0x0D]);
                 sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
             }
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient,
+                gas_amount,
+                max_burn_uqtn,
+            } => {
+                sha3::Digest::update(&mut h, [0x11]);
+                sha3::Digest::update(&mut h, recipient);
+                sha3::Digest::update(&mut h, gas_amount.to_be_bytes());
+                sha3::Digest::update(&mut h, max_burn_uqtn.to_be_bytes());
+            }
+            SystemPrimitivePayload::TransferGas { to, amount } => {
+                sha3::Digest::update(&mut h, [0x12]);
+                sha3::Digest::update(&mut h, to);
+                sha3::Digest::update(&mut h, amount.to_be_bytes());
+            }
+            SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_uqtn } => {
+                sha3::Digest::update(&mut h, [0x13]);
+                sha3::Digest::update(&mut h, reserve_rate_uqtn.to_be_bytes());
+            }
             SystemPrimitivePayload::DelegateStake {
                 validator_account,
                 amount_uqtn,
@@ -650,14 +1132,6 @@ impl SignedPasskeyTx {
             SystemPrimitivePayload::ClaimUnbonded => {
                 sha3::Digest::update(&mut h, [0x04]);
             }
-            SystemPrimitivePayload::SponsorEabFeeBurn {
-                sponsor_ref,
-                amount_uqtn,
-            } => {
-                sha3::Digest::update(&mut h, [0x10]);
-                hash_str(&mut h, sponsor_ref);
-                sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
-            }
             SystemPrimitivePayload::CallAppVaultDerive {
                 identity_suffix,
                 ciphertext,
@@ -680,11 +1154,13 @@ impl SignedPasskeyTx {
                 root_track,
                 identity_uri,
                 spki_sha256,
+                shortlived,
             } => {
                 sha3::Digest::update(&mut h, [0x07]);
                 sha3::Digest::update(&mut h, [*root_track as u8]);
                 hash_str(&mut h, identity_uri);
                 sha3::Digest::update(&mut h, &**spki_sha256);
+                sha3::Digest::update(&mut h, [u8::from(*shortlived)]);
             }
             SystemPrimitivePayload::RevokeCert {
                 serial_be,
@@ -701,6 +1177,7 @@ impl SignedPasskeyTx {
                 dns_sans,
                 subject_pk,
                 dacme_attestations,
+                shortlived,
             } => {
                 sha3::Digest::update(&mut h, [0x09]);
                 hash_str(&mut h, common_name);
@@ -714,6 +1191,7 @@ impl SignedPasskeyTx {
                     hash_bytes(&mut h, &att.canonical_message());
                     hash_bytes(&mut h, &att.signature);
                 }
+                sha3::Digest::update(&mut h, [u8::from(*shortlived)]);
             }
         }
         sha3::Digest::finalize(h).into()
@@ -1182,36 +1660,46 @@ pub struct FinalizedBlockSummary {
     #[cbor(key = 8)]
     pub tx_count: usize,
     #[cbor(key = 9)]
-    pub energy_covered_txs: usize,
+    pub gas_minted: u64,
     #[cbor(key = 10)]
-    pub paid_burst_txs: usize,
+    pub gas_consumed: u64,
     #[cbor(key = 11)]
-    pub total_energy_consumed: u64,
+    pub gas_mint_rate_uqtn: u64,
     #[cbor(key = 12)]
-    pub floor_burned_uqtn: u64,
+    pub total_gas_supply: u64,
     #[cbor(key = 13)]
-    pub burst_burned_uqtn: u64,
+    pub reserve_rate_uqtn: u64,
     #[cbor(key = 14)]
-    pub burned_uqtn: u64,
+    pub gas_mint_burned_uqtn: u64,
     #[cbor(key = 15)]
-    pub validator_pool_uqtn: u64,
+    pub insurance_overflow_burned_uqtn: u64,
     #[cbor(key = 16)]
-    pub signer_pool_uqtn: u64,
+    pub burned_uqtn: u64,
     #[cbor(key = 17)]
-    pub archive_pool_uqtn: u64,
+    pub burn_recycled_uqtn: u64,
     #[cbor(key = 18)]
-    pub total_supply_uqtn: u64,
+    pub validator_pool_uqtn: u64,
     #[cbor(key = 19)]
-    pub cumulative_burned_uqtn: u64,
+    pub signer_pool_uqtn: u64,
     #[cbor(key = 20)]
-    pub finality_c_tilde_hex: String,
+    pub archive_pool_uqtn: u64,
     #[cbor(key = 21)]
-    pub receipt_count: usize,
+    pub treasury_pool_uqtn: u64,
     #[cbor(key = 22)]
+    pub insurance_pool_uqtn: u64,
+    #[cbor(key = 23)]
+    pub total_supply_uqtn: u64,
+    #[cbor(key = 24)]
+    pub cumulative_burned_uqtn: u64,
+    #[cbor(key = 25)]
+    pub finality_c_tilde_hex: String,
+    #[cbor(key = 26)]
+    pub receipt_count: usize,
+    #[cbor(key = 27)]
     pub note: String,
 }
 
-/// Result returned when the unified HTTP ACME / PKI gateway settles a service fee against `QuantumTrustChain`.
+/// Result returned when the unified HTTP ACME / PKI gateway settles a pure-BME `Gas` fee against `QuantumTrustChain`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct GatewayFeeReceipt {
     #[cbor(key = 1)]
@@ -1221,21 +1709,23 @@ pub struct GatewayFeeReceipt {
     #[cbor(key = 3)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sponsor_id: Option<String>,
+    /// Fixed signing-capacity `Gas` units consumed (`0` only on protocol-subsidized emergency revoke).
     #[cbor(key = 4)]
-    pub used_energy: bool,
+    pub gas_consumed: u64,
+    /// `Gas` atomically minted on demand by an EAB sponsor (`0` when paid from prepaid `Gas`).
     #[cbor(key = 5)]
-    pub energy_consumed: u64,
+    pub gas_minted: u64,
+    /// Active `QTN -> Gas` burn rate (`uQTN` per `1 Gas`) at `block_height`.
     #[cbor(key = 6)]
-    pub burst_fee_uqtn: u64,
+    pub gas_mint_rate_uqtn: u64,
+    /// `uQTN` permanently burned during this settlement (`gas_minted * gas_mint_rate_uqtn`).
     #[cbor(key = 7)]
-    pub floor_burn_uqtn: u64,
-    #[cbor(key = 8)]
     pub total_burned_uqtn: u64,
-    #[cbor(key = 9)]
+    #[cbor(key = 8)]
     pub block_height: u64,
 }
 
-/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`v0.5.0` persistence).
+/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 6`).
 #[derive(Clone, Debug, Cbor)]
 pub struct ChainLedgerSnapshot {
     #[cbor(key = 1)]
@@ -1247,34 +1737,45 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 4)]
     pub cumulative_burned_uqtn: u64,
     #[cbor(key = 5)]
-    pub cumulative_fiat_sponsor_burned_uqtn: u64,
-    #[cbor(key = 6)]
     pub cumulative_slashed_uqtn: u64,
-    #[cbor(key = 7)]
+    #[cbor(key = 6)]
     pub accounts: Vec<PasskeyAccountState>,
-    #[cbor(key = 8)]
+    #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<(AccountId, AccountId, u64)>,
-    #[cbor(key = 9)]
+    #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cert_owners: Vec<(ByteBuf, AccountId)>,
-    #[cbor(key = 10)]
+    #[cbor(key = 9)]
     pub smt_snapshot: SmtTreeSnapshot,
-    #[cbor(key = 11)]
+    #[cbor(key = 10)]
     pub next_call_id: u64,
-    #[cbor(key = 12)]
+    #[cbor(key = 11)]
     pub next_bundle_id: u64,
-    #[cbor(key = 13)]
+    #[cbor(key = 12)]
     pub last_block_header_hash: ByteArray<32>,
-    #[cbor(key = 14)]
+    #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub block_summaries: Vec<FinalizedBlockSummary>,
-    #[cbor(key = 15)]
+    #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub completed_receipts: Vec<(u64, ThresholdSyscallReceipt)>,
-    #[cbor(key = 16)]
+    #[cbor(key = 15)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_syscalls: Vec<QueuedThresholdSyscall>,
+    #[cbor(key = 16)]
+    pub total_gas_supply: u64,
+    #[cbor(key = 17)]
+    pub cumulative_gas_minted: u64,
+    #[cbor(key = 18)]
+    pub cumulative_gas_consumed: u64,
+    #[cbor(key = 19)]
+    pub gas_rate: GasRateState,
+    #[cbor(key = 20)]
+    pub emission_ema: EmissionEmaState,
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reserve_rate_votes: Vec<(AccountId, u64)>,
 }
 
 pub fn validate_passkey_credential(cred: &PasskeyCredential) -> Result<(), String> {
@@ -1297,15 +1798,20 @@ pub struct FinalizedPublicBlock {
     pub receipts_root: Hash256,
     pub block_state_root: Hash256,
     pub tx_count: usize,
-    pub energy_covered_txs: usize,
-    pub paid_burst_txs: usize,
-    pub total_energy_consumed: u64,
-    pub floor_burned_uqtn: u64,
-    pub burst_burned_uqtn: u64,
+    pub gas_minted: u64,
+    pub gas_consumed: u64,
+    pub gas_mint_rate_uqtn: u64,
+    pub reserve_rate_uqtn: u64,
+    pub total_gas_supply: u64,
+    pub gas_mint_burned_uqtn: u64,
+    pub insurance_overflow_burned_uqtn: u64,
     pub burned_uqtn: u64,
+    pub burn_recycled_uqtn: u64,
     pub validator_pool_uqtn: u64,
     pub signer_pool_uqtn: u64,
     pub archive_pool_uqtn: u64,
+    pub treasury_pool_uqtn: u64,
+    pub insurance_pool_uqtn: u64,
     pub total_supply_uqtn: u64,
     pub cumulative_burned_uqtn: u64,
     pub pos_seal: ServiceStakedPosSeal,
@@ -1314,6 +1820,7 @@ pub struct FinalizedPublicBlock {
 }
 
 impl FinalizedPublicBlock {
+    #[allow(clippy::too_many_arguments)]
     pub fn compute_state_root(
         chain_id: &str,
         height: u64,
@@ -1325,9 +1832,12 @@ impl FinalizedPublicBlock {
         receipts_root: &Hash256,
         total_supply_uqtn: u64,
         cumulative_burned_uqtn: u64,
+        total_gas_supply: u64,
+        gas_mint_rate_uqtn: u64,
+        reserve_rate_uqtn: u64,
     ) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-BLOCK-STATE-ROOT-V5|");
+        sha3::Digest::update(&mut h, b"QTN-BLOCK-STATE-ROOT-V6|");
         hash_str(&mut h, chain_id);
         sha3::Digest::update(&mut h, height.to_be_bytes());
         sha3::Digest::update(&mut h, prev_block_hash);
@@ -1338,6 +1848,9 @@ impl FinalizedPublicBlock {
         sha3::Digest::update(&mut h, receipts_root);
         sha3::Digest::update(&mut h, total_supply_uqtn.to_be_bytes());
         sha3::Digest::update(&mut h, cumulative_burned_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, total_gas_supply.to_be_bytes());
+        sha3::Digest::update(&mut h, gas_mint_rate_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, reserve_rate_uqtn.to_be_bytes());
         sha3::Digest::finalize(h).into()
     }
 
@@ -1361,15 +1874,20 @@ impl FinalizedPublicBlock {
             accounts_root_hex: hex::encode(self.accounts_root),
             block_state_root_hex: hex::encode(self.block_state_root),
             tx_count: self.tx_count,
-            energy_covered_txs: self.energy_covered_txs,
-            paid_burst_txs: self.paid_burst_txs,
-            total_energy_consumed: self.total_energy_consumed,
-            floor_burned_uqtn: self.floor_burned_uqtn,
-            burst_burned_uqtn: self.burst_burned_uqtn,
+            gas_minted: self.gas_minted,
+            gas_consumed: self.gas_consumed,
+            gas_mint_rate_uqtn: self.gas_mint_rate_uqtn,
+            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            total_gas_supply: self.total_gas_supply,
+            gas_mint_burned_uqtn: self.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: self.insurance_overflow_burned_uqtn,
             burned_uqtn: self.burned_uqtn,
+            burn_recycled_uqtn: self.burn_recycled_uqtn,
             validator_pool_uqtn: self.validator_pool_uqtn,
             signer_pool_uqtn: self.signer_pool_uqtn,
             archive_pool_uqtn: self.archive_pool_uqtn,
+            treasury_pool_uqtn: self.treasury_pool_uqtn,
+            insurance_pool_uqtn: self.insurance_pool_uqtn,
             total_supply_uqtn: self.total_supply_uqtn,
             cumulative_burned_uqtn: self.cumulative_burned_uqtn,
             finality_c_tilde_hex: hex::encode(*self.fast_plane_finality_sig.c_tilde),
@@ -1423,6 +1941,9 @@ pub fn verify_finalized_block(
         &block.receipts_root,
         block.total_supply_uqtn,
         block.cumulative_burned_uqtn,
+        block.total_gas_supply,
+        block.gas_mint_rate_uqtn,
+        block.reserve_rate_uqtn,
     );
     if expected_state_root != block.block_state_root {
         return Err("block_state_root commitment mismatch".into());
@@ -1435,8 +1956,36 @@ pub fn verify_finalized_block(
     if !block.fast_plane_finality_sig.verify(consensus_pk) {
         return Err("43-of-64 fast-plane BFT finality signature INVALID".into());
     }
-    if block.burned_uqtn != block.floor_burned_uqtn + block.burst_burned_uqtn {
-        return Err("burn breakdown invariant violated".into());
+    if block.gas_mint_burned_uqtn
+        != block
+            .gas_minted
+            .saturating_mul(block.gas_mint_rate_uqtn)
+    {
+        return Err("BME gas mint burn invariant violated".into());
+    }
+    if block.burned_uqtn
+        != block
+            .gas_mint_burned_uqtn
+            .saturating_add(block.insurance_overflow_burned_uqtn)
+    {
+        return Err("block burn breakdown invariant violated".into());
+    }
+    if block.gas_mint_rate_uqtn < block.reserve_rate_uqtn {
+        return Err("gas_mint_rate_uqtn below reserve_rate_uqtn floor".into());
+    }
+    let gross_emission = block
+        .pos_seal
+        .base_emission_uqtn
+        .saturating_add(block.burn_recycled_uqtn);
+    let distributed = block
+        .validator_pool_uqtn
+        .saturating_add(block.signer_pool_uqtn)
+        .saturating_add(block.archive_pool_uqtn)
+        .saturating_add(block.treasury_pool_uqtn)
+        .saturating_add(block.insurance_pool_uqtn)
+        .saturating_add(block.insurance_overflow_burned_uqtn);
+    if distributed != gross_emission {
+        return Err("five-pool emission conservation invariant violated".into());
     }
     Ok(())
 }
@@ -1464,12 +2013,25 @@ pub struct QuantumTrustChain {
     pub height: u64,
     pub total_liquid_and_locked_supply_uqtn: u64,
     pub cumulative_burned_uqtn: u64,
-    pub cumulative_fiat_sponsor_burned_uqtn: u64,
     pub cumulative_slashed_uqtn: u64,
+    /// Exact sum of all unspent `(minted_gas + received_gas)` across the chain.
+    pub total_gas_supply: u64,
+    /// Cumulative `Gas` minted since genesis (via permanent `QTN` burns or devnet faucet).
+    pub cumulative_gas_minted: u64,
+    /// Cumulative `Gas` consumed across finalized blocks & gateway operations since genesis.
+    pub cumulative_gas_consumed: u64,
+    /// Dual-layer zero-oracle dynamic `QTN -> Gas` burn-rate controller (`r_reserve` + Stock-Flow).
+    pub gas_rate: GasRateState,
+    /// Rolling 30-day EMA tracker for demand-elastic burn recycling (`α = 25%`).
+    pub emission_ema: EmissionEmaState,
+    /// On-chain Passkey-signed validator `r_reserve` votes (`validator_account -> uQTN/Gas`).
+    pub reserve_rate_votes: BTreeMap<AccountId, u64>,
     pub accounts: BTreeMap<AccountId, PasskeyAccountState>,
     pub signer_pool_account: AccountId,
     pub archive_pool_account: AccountId,
-    /// On-chain PKI Misissuance Insurance Pool funded by 50% of validator slashing events.
+    /// On-chain Compliance Audit Treasury funded by 7% of block emission (hard cap `<= 10%`).
+    pub treasury_pool_account: AccountId,
+    /// On-chain PKI Misissuance Insurance Pool funded by 3% emission (capped at 5% supply) + 50% slashing.
     pub insurance_pool_account: AccountId,
     /// Maps `(delegator_account, validator_account)` -> actively delegated `uQTN`.
     pub delegations: BTreeMap<(AccountId, AccountId), u64>,
@@ -1515,13 +2077,14 @@ impl QuantumTrustChain {
     ) -> Self {
         let signer_pool_account = AccountId::SIGNER_POOL;
         let archive_pool_account = AccountId::ARCHIVE_POOL;
+        let treasury_pool_account = AccountId::TREASURY_POOL;
         let insurance_pool_account = AccountId::INSURANCE_POOL;
         let mut accounts = BTreeMap::new();
         for sys_acct in [
             signer_pool_account,
             archive_pool_account,
             insurance_pool_account,
-            AccountId::TREASURY_POOL,
+            treasury_pool_account,
         ] {
             accounts.insert(
                 sys_acct,
@@ -1536,9 +2099,10 @@ impl QuantumTrustChain {
                     unbonding_uqtn: 0,
                     unbond_unlock_height: 0,
                     liquid_uqtn: 0,
-                    last_energy_epoch: 0,
-                    energy_spent_in_epoch: 0,
+                    minted_gas: 0,
+                    received_gas: 0,
                     guardian_account: None,
+                    is_l2_signer: false,
                 },
             );
         }
@@ -1555,11 +2119,17 @@ impl QuantumTrustChain {
             height: start_height,
             total_liquid_and_locked_supply_uqtn: 0,
             cumulative_burned_uqtn: 0,
-            cumulative_fiat_sponsor_burned_uqtn: 0,
             cumulative_slashed_uqtn: 0,
+            total_gas_supply: 0,
+            cumulative_gas_minted: 0,
+            cumulative_gas_consumed: 0,
+            gas_rate: GasRateState::genesis(start_height),
+            emission_ema: EmissionEmaState::genesis(start_height),
+            reserve_rate_votes: BTreeMap::new(),
             accounts,
             signer_pool_account,
             archive_pool_account,
+            treasury_pool_account,
             insurance_pool_account,
             delegations: BTreeMap::new(),
             cert_owners: BTreeMap::new(),
@@ -1626,9 +2196,10 @@ impl QuantumTrustChain {
                 unbonding_uqtn: 0,
                 unbond_unlock_height: 0,
                 liquid_uqtn: initial_liquid_uqtn,
-                last_energy_epoch: 0,
-                energy_spent_in_epoch: 0,
+                minted_gas: 0,
+                received_gas: 0,
                 guardian_account: None,
+                is_l2_signer: false,
             },
         );
         Ok(())
@@ -1661,9 +2232,317 @@ impl QuantumTrustChain {
         )
     }
 
+    /// Marks or clears an account's L2 threshold-HSM signer tier (`28-day` unbond cooldown vs `14-day` L1).
+    pub fn set_l2_signer_status(
+        &mut self,
+        account_id: AccountId,
+        is_l2_signer: bool,
+    ) -> Result<(), String> {
+        let acct = self
+            .accounts
+            .get_mut(&account_id)
+            .ok_or("unknown account")?;
+        acct.is_l2_signer = is_l2_signer;
+        Ok(())
+    }
+
+    /// Computes live voting stake (`self_bonded + delegated_in`) for `validator`.
+    pub fn effective_validator_stake_uqtn(&self, validator: &AccountId) -> u64 {
+        Self::effective_validator_stake_on(&self.accounts, &self.delegations, validator)
+    }
+
+    /// Computes live voting stake (`self_bonded + delegated_in`) for `validator` on an account map.
+    fn effective_validator_stake_on(
+        accounts: &BTreeMap<AccountId, PasskeyAccountState>,
+        delegations: &BTreeMap<(AccountId, AccountId), u64>,
+        validator: &AccountId,
+    ) -> u64 {
+        let self_bond = accounts
+            .get(validator)
+            .map(|a| a.locked_bond_uqtn)
+            .unwrap_or(0);
+        let del_in = delegations
+            .iter()
+            .filter(|((_, v), _)| v == validator)
+            .fold(0u64, |acc, (_, &amt)| acc.saturating_add(amt));
+        self_bond.saturating_add(del_in)
+    }
+
+    /// Current live stake-weighted 50% median `r_reserve` vote across all active validators.
+    pub fn current_reserve_vote_median_uqtn(&self) -> Option<u64> {
+        Self::reserve_vote_median_on(&self.accounts, &self.delegations, &self.reserve_rate_votes)
+    }
+
+    fn reserve_vote_median_on(
+        accounts: &BTreeMap<AccountId, PasskeyAccountState>,
+        delegations: &BTreeMap<(AccountId, AccountId), u64>,
+        votes: &BTreeMap<AccountId, u64>,
+    ) -> Option<u64> {
+        let weighted: Vec<(u64, u64)> = votes
+            .iter()
+            .map(|(acct, &rate)| {
+                (
+                    rate,
+                    Self::effective_validator_stake_on(accounts, delegations, acct),
+                )
+            })
+            .filter(|(_, w)| *w > 0)
+            .collect();
+        compute_stake_weighted_median_rate(&weighted)
+    }
+
+    /// Target insurance reserve cap (`5%` of current total supply).
+    pub fn insurance_pool_cap_uqtn(&self) -> u64 {
+        ((self.total_liquid_and_locked_supply_uqtn as u128 * INSURANCE_POOL_CAP_BPS as u128)
+            / 10_000u128) as u64
+    }
+
+    /// Forecast of the `QTN -> Gas` burn rate (`uQTN` per `1 Gas`) applicable to the next block (`height + 1`).
+    pub fn next_block_gas_mint_rate_uqtn(&self) -> u64 {
+        let med = self.current_reserve_vote_median_uqtn();
+        self.gas_rate
+            .rate_at_height(self.height.saturating_add(1), self.total_gas_supply, med)
+    }
+
+    /// Shared E-RoT five-pool Proof-of-Service distribution (`35 / 40 / 15 / 7 / 3`) with
+    /// 30-day EMA burn recycling (`α = 25%`) and `INSURANCE_POOL` `5%` supply cap auto-burn.
+    #[allow(clippy::type_complexity)]
+    fn settle_five_pools_on(
+        &self,
+        staged_accounts: &mut BTreeMap<AccountId, PasskeyAccountState>,
+        staged_ema: &mut EmissionEmaState,
+        proposer_account: AccountId,
+        new_height: u64,
+        gas_mint_burned_uqtn: u64,
+    ) -> Result<
+        (
+            u64, // base_emission
+            u64, // burn_recycled_uqtn
+            u64, // validator_pool_uqtn
+            u64, // signer_pool_uqtn
+            u64, // archive_pool_uqtn
+            u64, // treasury_pool_uqtn
+            u64, // insurance_pool_uqtn
+            u64, // insurance_overflow_burned_uqtn
+            u64, // total_block_burned_uqtn
+            u64, // new_total_supply
+            u64, // new_cum_burned
+        ),
+        String,
+    > {
+        staged_ema.advance_to_height(new_height);
+        let base_emission = block_base_emission_uqtn(new_height);
+        let burn_recycled_uqtn = staged_ema.per_block_recycle_uqtn();
+        let gross_emission = base_emission
+            .checked_add(burn_recycled_uqtn)
+            .ok_or("gross emission overflow")?;
+
+        // Accumulate this block's Gas-mint burn for the NEXT 24h epoch EMA close (zero self-dealing).
+        staged_ema.epoch_burned_uqtn = staged_ema
+            .epoch_burned_uqtn
+            .checked_add(gas_mint_burned_uqtn)
+            .ok_or("epoch burn accumulator overflow")?;
+
+        let validator_pool_uqtn =
+            ((gross_emission as u128 * POOL_SHARE_VALIDATOR_BPS as u128) / 10_000u128) as u64;
+        let signer_pool_uqtn =
+            ((gross_emission as u128 * POOL_SHARE_SIGNER_BPS as u128) / 10_000u128) as u64;
+        let archive_pool_uqtn =
+            ((gross_emission as u128 * POOL_SHARE_ARCHIVE_BPS as u128) / 10_000u128) as u64;
+        let treasury_pool_uqtn =
+            ((gross_emission as u128 * POOL_SHARE_TREASURY_BPS as u128) / 10_000u128) as u64;
+        let raw_insurance_uqtn = gross_emission
+            - validator_pool_uqtn
+            - signer_pool_uqtn
+            - archive_pool_uqtn
+            - treasury_pool_uqtn;
+
+        let pre_overflow_supply = self
+            .total_liquid_and_locked_supply_uqtn
+            .checked_add(gross_emission)
+            .and_then(|s| s.checked_sub(gas_mint_burned_uqtn))
+            .ok_or("supply conservation error")?;
+        let insurance_cap =
+            ((pre_overflow_supply as u128 * INSURANCE_POOL_CAP_BPS as u128) / 10_000u128) as u64;
+        let cur_ins = staged_accounts[&self.insurance_pool_account].liquid_uqtn;
+        let headroom = insurance_cap.saturating_sub(cur_ins);
+        let insurance_pool_uqtn = raw_insurance_uqtn.min(headroom);
+        let insurance_overflow_burned_uqtn = raw_insurance_uqtn - insurance_pool_uqtn;
+
+        let prop = staged_accounts
+            .entry(proposer_account)
+            .or_insert(PasskeyAccountState {
+                account_id: proposer_account,
+                credentials: BTreeMap::new(),
+                pq_lock: true,
+                key_epoch: 1,
+                tx_nonce: 0,
+                locked_bond_uqtn: 0,
+                delegated_uqtn: 0,
+                unbonding_uqtn: 0,
+                unbond_unlock_height: 0,
+                liquid_uqtn: 0,
+                minted_gas: 0,
+                received_gas: 0,
+                guardian_account: None,
+                is_l2_signer: false,
+            });
+        prop.liquid_uqtn = prop
+            .liquid_uqtn
+            .checked_add(validator_pool_uqtn)
+            .ok_or("validator reward overflow")?;
+        let signer_acct = staged_accounts.get_mut(&self.signer_pool_account).unwrap();
+        signer_acct.liquid_uqtn = signer_acct
+            .liquid_uqtn
+            .checked_add(signer_pool_uqtn)
+            .ok_or("signer reward overflow")?;
+        let archive_acct = staged_accounts.get_mut(&self.archive_pool_account).unwrap();
+        archive_acct.liquid_uqtn = archive_acct
+            .liquid_uqtn
+            .checked_add(archive_pool_uqtn)
+            .ok_or("archive reward overflow")?;
+        let treasury_acct = staged_accounts.get_mut(&self.treasury_pool_account).unwrap();
+        treasury_acct.liquid_uqtn = treasury_acct
+            .liquid_uqtn
+            .checked_add(treasury_pool_uqtn)
+            .ok_or("treasury reward overflow")?;
+        let ins_acct = staged_accounts
+            .get_mut(&self.insurance_pool_account)
+            .unwrap();
+        ins_acct.liquid_uqtn = ins_acct
+            .liquid_uqtn
+            .checked_add(insurance_pool_uqtn)
+            .ok_or("insurance reward overflow")?;
+
+        let total_block_burned_uqtn = gas_mint_burned_uqtn
+            .checked_add(insurance_overflow_burned_uqtn)
+            .ok_or("block burn overflow")?;
+        let new_total_supply = pre_overflow_supply
+            .checked_sub(insurance_overflow_burned_uqtn)
+            .ok_or("supply conservation overflow burn error")?;
+        let new_cum_burned = self
+            .cumulative_burned_uqtn
+            .checked_add(total_block_burned_uqtn)
+            .ok_or("cumulative burn overflow")?;
+        Ok((
+            base_emission,
+            burn_recycled_uqtn,
+            validator_pool_uqtn,
+            signer_pool_uqtn,
+            archive_pool_uqtn,
+            treasury_pool_uqtn,
+            insurance_pool_uqtn,
+            insurance_overflow_burned_uqtn,
+            total_block_burned_uqtn,
+            new_total_supply,
+            new_cum_burned,
+        ))
+    }
+
+    /// Direct kernel helper performing a strict 100%-burn pure-BME `QTN -> Gas` conversion
+    /// (`payer` permanently burns `gas_amount * mint_rate_uqtn` `uQTN` to credit `recipient.minted_gas`).
+    /// Enforces non-reserved recipient, per-window mint cap, slippage limit, and supply conservation.
+    pub fn mint_gas_by_burning_qtn(
+        &mut self,
+        payer: AccountId,
+        recipient: AccountId,
+        gas_amount: u64,
+        max_burn_uqtn: u64,
+    ) -> Result<u64, String> {
+        if gas_amount == 0 {
+            return Err("INVALID_GAS_AMOUNT: gas_amount must be > 0".into());
+        }
+        if recipient.is_system_reserved() {
+            return Err(
+                "ACCOUNT_ID_SYSTEM_RESERVED: cannot mint Gas into a system reserved account".into(),
+            );
+        }
+        if !self.accounts.contains_key(&recipient) {
+            return Err("recipient account must be registered first".into());
+        }
+        let mut next_rate = self.gas_rate.clone();
+        next_rate.advance_to_height_with_reserve(
+            self.height,
+            self.total_gas_supply,
+            self.current_reserve_vote_median_uqtn(),
+        );
+        let new_window_minted = next_rate
+            .window_gas_minted
+            .checked_add(gas_amount)
+            .ok_or("window gas mint overflow")?;
+        if new_window_minted > next_rate.max_mint_per_window() {
+            return Err(format!(
+                "GAS_WINDOW_MINT_CAP_EXCEEDED: requested {} Gas, remaining window capacity {} Gas",
+                gas_amount,
+                next_rate.remaining_mint_capacity()
+            ));
+        }
+        let burn_uqtn = next_rate.quote_burn_uqtn(gas_amount)?;
+        if burn_uqtn > max_burn_uqtn {
+            return Err(format!(
+                "GAS_SLIPPAGE_EXCEEDED: required {} uQTN > max_burn_uqtn {} uQTN",
+                burn_uqtn, max_burn_uqtn
+            ));
+        }
+        let payer_liquid = self
+            .accounts
+            .get(&payer)
+            .ok_or("unknown payer account")?
+            .liquid_uqtn;
+        if payer_liquid < burn_uqtn {
+            return Err(format!(
+                "INSUFFICIENT_LIQUID_QTN: need {} uQTN to mint {} Gas (rate {} uQTN/Gas), have {}",
+                burn_uqtn, gas_amount, next_rate.mint_rate_uqtn, payer_liquid
+            ));
+        }
+        let new_recipient_minted = self.accounts[&recipient]
+            .minted_gas
+            .checked_add(gas_amount)
+            .ok_or("recipient minted_gas overflow")?;
+        new_recipient_minted
+            .checked_add(self.accounts[&recipient].received_gas)
+            .ok_or("recipient total gas overflow")?;
+        let new_total_gas = self
+            .total_gas_supply
+            .checked_add(gas_amount)
+            .ok_or("total gas supply overflow")?;
+        let new_cum_minted = self
+            .cumulative_gas_minted
+            .checked_add(gas_amount)
+            .ok_or("cumulative gas minted overflow")?;
+        let new_total_supply = self
+            .total_liquid_and_locked_supply_uqtn
+            .checked_sub(burn_uqtn)
+            .ok_or("supply conservation error")?;
+        let new_cum_burned = self
+            .cumulative_burned_uqtn
+            .checked_add(burn_uqtn)
+            .ok_or("cumulative burn overflow")?;
+
+        let mut next_ema = self.emission_ema.clone();
+        next_ema.advance_to_height(self.height);
+        next_ema.epoch_burned_uqtn = next_ema
+            .epoch_burned_uqtn
+            .checked_add(burn_uqtn)
+            .ok_or("epoch burn accumulator overflow")?;
+
+        self.accounts.get_mut(&payer).unwrap().liquid_uqtn -= burn_uqtn;
+        self.accounts.get_mut(&recipient).unwrap().minted_gas = new_recipient_minted;
+        next_rate.window_gas_minted = new_window_minted;
+        self.gas_rate = next_rate;
+        self.emission_ema = next_ema;
+        self.total_gas_supply = new_total_gas;
+        self.cumulative_gas_minted = new_cum_minted;
+        self.total_liquid_and_locked_supply_uqtn = new_total_supply;
+        self.cumulative_burned_uqtn = new_cum_burned;
+        Ok(burn_uqtn)
+    }
+
     /// **Devnet Faucet helper**: registers a new account if absent (verifying `derivation_nonce`
     /// and rejecting reserved `0..=u32::MAX` IDs), or tops up an existing non-reserved account's
-    /// `liquid_uqtn` and `locked_bond_uqtn` while maintaining strict supply accounting.
+    /// `liquid_uqtn`, `locked_bond_uqtn`, and optional devnet `add_gas` (credited to `minted_gas`)
+    /// while maintaining strict supply accounting. (Mainnet `Gas` is minted exclusively via permanent `QTN` burns.)
+    #[allow(clippy::too_many_arguments)]
     pub fn faucet_credit_devnet(
         &mut self,
         account_id: AccountId,
@@ -1672,28 +2551,50 @@ impl QuantumTrustChain {
         pq_lock: bool,
         add_bond_uqtn: u64,
         add_liquid_uqtn: u64,
+        add_gas: u64,
     ) -> Result<&AccountState, String> {
         account_id.ensure_registrable().map_err(|e| e.to_string())?;
         let added = add_bond_uqtn
             .checked_add(add_liquid_uqtn)
             .ok_or("faucet supply overflow")?;
+        let new_total_gas = self
+            .total_gas_supply
+            .checked_add(add_gas)
+            .ok_or("faucet gas supply overflow")?;
+        let new_cum_gas_minted = self
+            .cumulative_gas_minted
+            .checked_add(add_gas)
+            .ok_or("faucet cumulative gas overflow")?;
         if let Some(acct) = self.accounts.get_mut(&account_id) {
+            let new_bond = acct
+                .locked_bond_uqtn
+                .checked_add(add_bond_uqtn)
+                .ok_or("bond overflow")?;
+            let new_liquid = acct
+                .liquid_uqtn
+                .checked_add(add_liquid_uqtn)
+                .ok_or("liquid overflow")?;
+            let new_minted_gas = acct
+                .minted_gas
+                .checked_add(add_gas)
+                .ok_or("minted_gas overflow")?;
+            new_minted_gas
+                .checked_add(acct.received_gas)
+                .ok_or("total gas overflow")?;
+            let new_supply = self
+                .total_liquid_and_locked_supply_uqtn
+                .checked_add(added)
+                .ok_or("total supply overflow")?;
             if let Some(cred) = initial_cred {
                 validate_passkey_credential(&cred)?;
                 acct.credentials.entry(cred.cred_id.clone()).or_insert(cred);
             }
-            acct.locked_bond_uqtn = acct
-                .locked_bond_uqtn
-                .checked_add(add_bond_uqtn)
-                .ok_or("bond overflow")?;
-            acct.liquid_uqtn = acct
-                .liquid_uqtn
-                .checked_add(add_liquid_uqtn)
-                .ok_or("liquid overflow")?;
-            self.total_liquid_and_locked_supply_uqtn = self
-                .total_liquid_and_locked_supply_uqtn
-                .checked_add(added)
-                .ok_or("total supply overflow")?;
+            acct.locked_bond_uqtn = new_bond;
+            acct.liquid_uqtn = new_liquid;
+            acct.minted_gas = new_minted_gas;
+            self.total_liquid_and_locked_supply_uqtn = new_supply;
+            self.total_gas_supply = new_total_gas;
+            self.cumulative_gas_minted = new_cum_gas_minted;
         } else {
             let cred = initial_cred.ok_or("initial_cred required when creating a new account")?;
             self.register_derived_account(
@@ -1704,6 +2605,11 @@ impl QuantumTrustChain {
                 add_bond_uqtn,
                 add_liquid_uqtn,
             )?;
+            if add_gas > 0 {
+                self.accounts.get_mut(&account_id).unwrap().minted_gas = add_gas;
+                self.total_gas_supply = new_total_gas;
+                self.cumulative_gas_minted = new_cum_gas_minted;
+            }
         }
         Ok(&self.accounts[&account_id])
     }
@@ -1744,22 +2650,29 @@ impl QuantumTrustChain {
         Ok(generated)
     }
 
-    /// Charges a unified gateway service operation (ACME X.509 finalize, revoke, ICCSA, `vetKD`)
-    /// directly against `QuantumTrustChain`, honoring proportional weighted `Quota` energy,
-    /// EIP-1559 50% burst burn, 100% heavy floor burn, and optional Web2 EAB Sponsor buyback-burn,
-    /// then seals a finalized PoS-BFT block with `43-of-64` PQ consensus signature!
-    #[allow(clippy::too_many_arguments)]
+    /// Settles a unified gateway service call (`ACME`, `PQ-ICCSA`, `PQ-vetKD`) under the E-RoT
+    /// pure-BME `Gas` model, then seals a finalized PoS-BFT block with a `43-of-64` PQ consensus signature.
+    ///
+    /// - When `sponsor` is `Some((sponsor_id_acct, label))`, deducts `gas_cost` from the sponsor's
+    ///   prepaid `Gas` (`received_gas` first, then `minted_gas`), atomically burning
+    ///   `shortfall * mint_rate_uqtn` `uQTN` on demand if needed (100% permanently burned).
+    /// - When `sponsor` is `None`, strictly requires `payer_account.total_gas() >= gas_cost`
+    ///   (except `gas_cost == 0` for protocol-subsidized emergency WebPKI revocation).
     pub fn settle_gateway_operation(
         &mut self,
         proposer_account: AccountId,
         payer_account: AccountId,
         sponsor: Option<(AccountId, String)>,
-        energy_cost: u64,
-        burst_price: u64,
-        floor_burn: u64,
+        gas_cost: u64,
         note: &str,
     ) -> Result<(FinalizedPublicBlock, GatewayFeeReceipt), String> {
         let new_height = self.height.checked_add(1).ok_or("height overflow")?;
+        if gas_cost > MAX_BLOCK_GAS {
+            return Err(format!(
+                "BLOCK_GAS_LIMIT_EXCEEDED: operation costs {} Gas > block cap {} Gas",
+                gas_cost, MAX_BLOCK_GAS
+            ));
+        }
         let prev_block_hash = self
             .finalized_chain
             .last()
@@ -1767,133 +2680,136 @@ impl QuantumTrustChain {
             .unwrap_or(self.last_block_header_hash);
 
         let mut staged_accounts = self.accounts.clone();
-        let (
-            used_energy,
-            energy_consumed,
-            burst_fee_charged,
-            floor_burn_charged,
-            sponsor_burn_added,
-            sponsored,
-            sponsor_id,
-            billed_acct,
-        ) = if let Some((sponsor_acct_id, sid)) = sponsor {
-            let total_sponsor_burn = burst_price
-                .checked_add(floor_burn)
-                .ok_or("sponsor fee overflow")?;
-            let sa = staged_accounts
-                .get_mut(&sponsor_acct_id)
-                .ok_or("unknown EAB sponsor account")?;
-            if sa.liquid_uqtn < total_sponsor_burn {
-                return Err(format!(
-                    "INSUFFICIENT_SPONSOR_QTN: sponsor '{}' needs {} uQTN, has {}",
-                    sid, total_sponsor_burn, sa.liquid_uqtn
-                ));
-            }
-            sa.liquid_uqtn -= total_sponsor_burn;
-            (
-                false,
-                0,
-                0,
-                total_sponsor_burn,
-                total_sponsor_burn,
-                true,
-                Some(sid),
-                sponsor_acct_id,
-            )
-        } else {
-            let pa = staged_accounts
-                .get_mut(&payer_account)
-                .ok_or("unknown payer account (fund via faucet, bond stake, or attach EAB sponsor)")?;
-            let can_use_energy = energy_cost > 0 && pa.available_energy_at(new_height) >= energy_cost;
-            let fee_debit = if can_use_energy {
-                floor_burn
+        let mut staged_gas_rate = self.gas_rate.clone();
+        let mut staged_ema = self.emission_ema.clone();
+        let mut staged_total_gas_supply = self.total_gas_supply;
+        let vote_median = Self::reserve_vote_median_on(
+            &staged_accounts,
+            &self.delegations,
+            &self.reserve_rate_votes,
+        );
+        staged_gas_rate.advance_to_height_with_reserve(
+            new_height,
+            staged_total_gas_supply,
+            vote_median,
+        );
+        let active_rate = staged_gas_rate.mint_rate_uqtn;
+        let active_reserve = staged_gas_rate.reserve_rate_uqtn;
+
+        let (gas_minted, gas_mint_burned_uqtn, sponsored, sponsor_id, billed_acct) =
+            if let Some((sponsor_acct_id, sid)) = sponsor {
+                let sa = staged_accounts
+                    .get_mut(&sponsor_acct_id)
+                    .ok_or("unknown EAB sponsor account")?;
+                let shortfall = gas_cost.saturating_sub(sa.total_gas());
+                let burn_uqtn = if shortfall > 0 {
+                    let new_win_minted = staged_gas_rate
+                        .window_gas_minted
+                        .checked_add(shortfall)
+                        .ok_or("window gas mint overflow")?;
+                    if new_win_minted > staged_gas_rate.max_mint_per_window() {
+                        return Err(format!(
+                            "GAS_WINDOW_MINT_CAP_EXCEEDED: sponsor '{}' needs {} Gas, remaining window capacity {} Gas",
+                            sid,
+                            shortfall,
+                            staged_gas_rate.remaining_mint_capacity()
+                        ));
+                    }
+                    let q = staged_gas_rate.quote_burn_uqtn(shortfall)?;
+                    if sa.liquid_uqtn < q {
+                        return Err(format!(
+                            "INSUFFICIENT_SPONSOR_QTN: sponsor '{}' needs {} uQTN to mint {} Gas (rate {} uQTN/Gas), has {}",
+                            sid, q, shortfall, active_rate, sa.liquid_uqtn
+                        ));
+                    }
+                    sa.liquid_uqtn -= q;
+                    let new_minted = sa
+                        .minted_gas
+                        .checked_add(shortfall)
+                        .ok_or("sponsor minted_gas overflow")?;
+                    new_minted
+                        .checked_add(sa.received_gas)
+                        .ok_or("sponsor total gas overflow")?;
+                    sa.minted_gas = new_minted;
+                    staged_total_gas_supply = staged_total_gas_supply
+                        .checked_add(shortfall)
+                        .ok_or("total gas supply overflow")?;
+                    staged_gas_rate.window_gas_minted = new_win_minted;
+                    q
+                } else {
+                    0
+                };
+                if gas_cost > 0 {
+                    sa.consume_gas(gas_cost)?;
+                    staged_total_gas_supply = staged_total_gas_supply
+                        .checked_sub(gas_cost)
+                        .ok_or("total gas supply underflow")?;
+                    staged_gas_rate.window_gas_consumed = staged_gas_rate
+                        .window_gas_consumed
+                        .checked_add(gas_cost)
+                        .ok_or("window gas consumed overflow")?;
+                }
+                (shortfall, burn_uqtn, true, Some(sid), sponsor_acct_id)
             } else {
-                burst_price
-                    .checked_add(floor_burn)
-                    .ok_or("fee overflow")?
+                let pa = staged_accounts
+                    .get_mut(&payer_account)
+                    .ok_or("unknown payer account (fund via faucet, burn QTN for Gas, or attach EAB sponsor)")?;
+                if gas_cost > 0 {
+                    if pa.total_gas() < gas_cost {
+                        return Err(format!(
+                            "INSUFFICIENT_GAS: need {} Gas, have {} Gas (burn QTN via BurnQtnForGas first; current rate {} uQTN/Gas)",
+                            gas_cost, pa.total_gas(), active_rate
+                        ));
+                    }
+                    pa.consume_gas(gas_cost)?;
+                    staged_total_gas_supply = staged_total_gas_supply
+                        .checked_sub(gas_cost)
+                        .ok_or("total gas supply underflow")?;
+                    staged_gas_rate.window_gas_consumed = staged_gas_rate
+                        .window_gas_consumed
+                        .checked_add(gas_cost)
+                        .ok_or("window gas consumed overflow")?;
+                }
+                (0, 0, false, None, payer_account)
             };
-            if pa.liquid_uqtn < fee_debit {
-                return Err(format!(
-                    "INSUFFICIENT_LIQUID_QTN: need {} uQTN (energy_covered={}), have {} uQTN",
-                    fee_debit, can_use_energy, pa.liquid_uqtn
-                ));
-            }
-            if can_use_energy {
-                let ok = pa.consume_energy(new_height, energy_cost);
-                debug_assert!(ok);
-            }
-            pa.liquid_uqtn -= fee_debit;
-            (
-                can_use_energy,
-                if can_use_energy { energy_cost } else { 0 },
-                if can_use_energy { 0 } else { burst_price },
-                floor_burn,
-                0,
-                false,
-                None,
-                payer_account,
-            )
-        };
 
-        let base_emission = block_base_emission_uqtn(new_height);
-        let burst_burned_uqtn = burst_fee_charged / 2;
-        let fee_to_pool = burst_fee_charged - burst_burned_uqtn;
-        let burned_uqtn = burst_burned_uqtn
-            .checked_add(floor_burn_charged)
-            .ok_or("burn overflow")?;
-        let distributable = base_emission
-            .checked_add(fee_to_pool)
-            .ok_or("pool overflow")?;
-        let validator_pool_uqtn = distributable * 40 / 100;
-        let signer_pool_uqtn = distributable * 45 / 100;
-        let archive_pool_uqtn = distributable - validator_pool_uqtn - signer_pool_uqtn;
-
-        let prop = staged_accounts
-            .entry(proposer_account)
-            .or_insert(PasskeyAccountState {
-                account_id: proposer_account,
-                credentials: BTreeMap::new(),
-                pq_lock: true,
-                key_epoch: 1,
-                tx_nonce: 0,
-                locked_bond_uqtn: 0,
-                delegated_uqtn: 0,
-                unbonding_uqtn: 0,
-                unbond_unlock_height: 0,
-                liquid_uqtn: 0,
-                last_energy_epoch: 0,
-                energy_spent_in_epoch: 0,
-                guardian_account: None,
-            });
-        prop.liquid_uqtn = prop
-            .liquid_uqtn
-            .checked_add(validator_pool_uqtn)
-            .ok_or("validator reward overflow")?;
-        staged_accounts
-            .get_mut(&self.signer_pool_account)
-            .unwrap()
-            .liquid_uqtn += signer_pool_uqtn;
-        staged_accounts
-            .get_mut(&self.archive_pool_account)
-            .unwrap()
-            .liquid_uqtn += archive_pool_uqtn;
-
-        let new_total_supply = self
-            .total_liquid_and_locked_supply_uqtn
-            .checked_add(base_emission)
-            .and_then(|s| s.checked_sub(burned_uqtn))
-            .ok_or("supply conservation error")?;
-        let new_cum_burned = self
-            .cumulative_burned_uqtn
-            .checked_add(burned_uqtn)
-            .ok_or("burn overflow")?;
+        // E-RoT five-pool PoS split (35 / 40 / 15 / 7 / 3) + 30d EMA burn recycling + 5% insurance cap auto-burn.
+        let (
+            base_emission,
+            burn_recycled_uqtn,
+            validator_pool_uqtn,
+            signer_pool_uqtn,
+            archive_pool_uqtn,
+            treasury_pool_uqtn,
+            insurance_pool_uqtn,
+            insurance_overflow_burned_uqtn,
+            burned_uqtn,
+            new_total_supply,
+            new_cum_burned,
+        ) = self.settle_five_pools_on(
+            &mut staged_accounts,
+            &mut staged_ema,
+            proposer_account,
+            new_height,
+            gas_mint_burned_uqtn,
+        )?;
+        let new_cum_gas_minted = self
+            .cumulative_gas_minted
+            .checked_add(gas_minted)
+            .ok_or("cumulative gas minted overflow")?;
+        let new_cum_gas_consumed = self
+            .cumulative_gas_consumed
+            .checked_add(gas_cost)
+            .ok_or("cumulative gas consumed overflow")?;
 
         self.accounts = staged_accounts;
+        self.gas_rate = staged_gas_rate;
+        self.emission_ema = staged_ema;
+        self.total_gas_supply = staged_total_gas_supply;
+        self.cumulative_gas_minted = new_cum_gas_minted;
+        self.cumulative_gas_consumed = new_cum_gas_consumed;
         self.total_liquid_and_locked_supply_uqtn = new_total_supply;
         self.cumulative_burned_uqtn = new_cum_burned;
-        self.cumulative_fiat_sponsor_burned_uqtn = self
-            .cumulative_fiat_sponsor_burned_uqtn
-            .saturating_add(sponsor_burn_added);
 
         let mut note_h = <Sha3_256 as sha3::Digest>::new();
         sha3::Digest::update(&mut note_h, b"QTN-GATEWAY-OP-V5|");
@@ -1925,6 +2841,9 @@ impl QuantumTrustChain {
             &receipts_root,
             new_total_supply,
             new_cum_burned,
+            staged_total_gas_supply,
+            active_rate,
+            active_reserve,
         );
         let consensus_quorum: Vec<u32> = (1..=self.fast_consensus.pk.threshold as u32).collect();
         let r1 = self
@@ -1936,7 +2855,7 @@ impl QuantumTrustChain {
 
         let pos_seal = ServiceStakedPosSeal {
             proposer_account,
-            epoch: new_height / QUOTA_EPOCH_BLOCKS,
+            epoch: new_height / EPOCH_BLOCKS,
             view_round: 0,
             total_active_stake_uqtn: self.total_active_stake_uqtn(),
             base_emission_uqtn: base_emission,
@@ -1953,15 +2872,20 @@ impl QuantumTrustChain {
             receipts_root,
             block_state_root,
             tx_count: 1,
-            energy_covered_txs: usize::from(used_energy),
-            paid_burst_txs: usize::from(!used_energy),
-            total_energy_consumed: energy_consumed,
-            floor_burned_uqtn: floor_burn_charged,
-            burst_burned_uqtn,
+            gas_minted,
+            gas_consumed: gas_cost,
+            gas_mint_rate_uqtn: active_rate,
+            reserve_rate_uqtn: active_reserve,
+            total_gas_supply: staged_total_gas_supply,
+            gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn,
             burned_uqtn,
+            burn_recycled_uqtn,
             validator_pool_uqtn,
             signer_pool_uqtn,
             archive_pool_uqtn,
+            treasury_pool_uqtn,
+            insurance_pool_uqtn,
             total_supply_uqtn: new_total_supply,
             cumulative_burned_uqtn: new_cum_burned,
             pos_seal,
@@ -1975,11 +2899,10 @@ impl QuantumTrustChain {
             payer_account: billed_acct,
             sponsored,
             sponsor_id,
-            used_energy,
-            energy_consumed,
-            burst_fee_uqtn: burst_fee_charged,
-            floor_burn_uqtn: floor_burn_charged,
-            total_burned_uqtn: burned_uqtn,
+            gas_consumed: gas_cost,
+            gas_minted,
+            gas_mint_rate_uqtn: active_rate,
+            total_burned_uqtn: gas_mint_burned_uqtn,
             block_height: new_height,
         };
         Ok((blk, receipt))
@@ -1992,7 +2915,6 @@ impl QuantumTrustChain {
             height: self.height,
             total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
             cumulative_burned_uqtn: self.cumulative_burned_uqtn,
-            cumulative_fiat_sponsor_burned_uqtn: self.cumulative_fiat_sponsor_burned_uqtn,
             cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
             accounts: self.accounts.values().cloned().collect(),
             delegations: self
@@ -2016,18 +2938,66 @@ impl QuantumTrustChain {
                 .map(|(id, r)| (*id, r.clone()))
                 .collect(),
             pending_syscalls: self.pending_syscalls.clone(),
+            total_gas_supply: self.total_gas_supply,
+            cumulative_gas_minted: self.cumulative_gas_minted,
+            cumulative_gas_consumed: self.cumulative_gas_consumed,
+            gas_rate: self.gas_rate.clone(),
+            emission_ema: self.emission_ema.clone(),
+            reserve_rate_votes: self
+                .reserve_rate_votes
+                .iter()
+                .map(|(a, r)| (*a, *r))
+                .collect(),
         }
     }
 
-    /// Restores ledger state from a persisted `ChainLedgerSnapshot` and verifies SMT-CT integrity.
+    /// Restores ledger state from a persisted `ChainLedgerSnapshot` and verifies SMT-CT & Gas invariants.
     pub fn restore_ledger_snapshot(&mut self, snap: ChainLedgerSnapshot) -> Result<(), String> {
+        if snap.gas_rate.target_gas_per_window == 0 {
+            return Err("corrupt snapshot: gas_rate.target_gas_per_window must be > 0".into());
+        }
+        if snap.gas_rate.reserve_rate_uqtn < MIN_GAS_MINT_RATE_UQTN
+            || snap.gas_rate.reserve_rate_uqtn > MAX_GAS_MINT_RATE_UQTN
+        {
+            return Err("corrupt snapshot: gas_rate.reserve_rate_uqtn out of bounds".into());
+        }
+        if snap.gas_rate.mint_rate_uqtn < snap.gas_rate.reserve_rate_uqtn
+            || snap.gas_rate.mint_rate_uqtn > MAX_GAS_MINT_RATE_UQTN
+        {
+            return Err("corrupt snapshot: gas_rate.mint_rate_uqtn out of bounds".into());
+        }
+        for (_, r) in &snap.reserve_rate_votes {
+            if *r < MIN_GAS_MINT_RATE_UQTN || *r > MAX_GAS_MINT_RATE_UQTN {
+                return Err("corrupt snapshot: reserve_rate_vote out of bounds".into());
+            }
+        }
+        let summed_gas = snap
+            .accounts
+            .iter()
+            .try_fold(0u64, |acc, a| {
+                a.minted_gas
+                    .checked_add(a.received_gas)
+                    .and_then(|t| acc.checked_add(t))
+            })
+            .ok_or("corrupt snapshot: gas balance sum overflow")?;
+        if summed_gas != snap.total_gas_supply {
+            return Err(format!(
+                "corrupt snapshot: sum(minted_gas + received_gas)={} != total_gas_supply={}",
+                summed_gas, snap.total_gas_supply
+            ));
+        }
         let smt = SparseMerklePkiTree::from_snapshot(snap.smt_snapshot)?;
         self.chain_id = snap.chain_id;
         self.height = snap.height;
         self.total_liquid_and_locked_supply_uqtn = snap.total_liquid_and_locked_supply_uqtn;
         self.cumulative_burned_uqtn = snap.cumulative_burned_uqtn;
-        self.cumulative_fiat_sponsor_burned_uqtn = snap.cumulative_fiat_sponsor_burned_uqtn;
         self.cumulative_slashed_uqtn = snap.cumulative_slashed_uqtn;
+        self.total_gas_supply = snap.total_gas_supply;
+        self.cumulative_gas_minted = snap.cumulative_gas_minted;
+        self.cumulative_gas_consumed = snap.cumulative_gas_consumed;
+        self.gas_rate = snap.gas_rate;
+        self.emission_ema = snap.emission_ema;
+        self.reserve_rate_votes = snap.reserve_rate_votes.into_iter().collect();
         self.accounts = snap
             .accounts
             .into_iter()
@@ -2077,26 +3047,6 @@ impl QuantumTrustChain {
         self.cumulative_burned_uqtn += burned;
         self.cumulative_slashed_uqtn += slash_uqtn;
         Ok((burned, to_insurance))
-    }
-
-    /// Models a Web2 fiat/USDC ACME sponsor settling user fees by buying & permanently burning `QTN`.
-    pub fn record_fiat_sponsor_burn(
-        &mut self,
-        sponsor_account: AccountId,
-        burn_uqtn: u64,
-    ) -> Result<(), String> {
-        let acct = self
-            .accounts
-            .get_mut(&sponsor_account)
-            .ok_or("unknown sponsor account")?;
-        if acct.liquid_uqtn < burn_uqtn {
-            return Err("insufficient sponsor liquid QTN for buyback-and-burn".into());
-        }
-        acct.liquid_uqtn -= burn_uqtn;
-        self.total_liquid_and_locked_supply_uqtn -= burn_uqtn;
-        self.cumulative_burned_uqtn += burn_uqtn;
-        self.cumulative_fiat_sponsor_burned_uqtn += burn_uqtn;
-        Ok(())
     }
 
     /// Total actively staked `QTN` (self-bonded + delegated) securing the PoS-BFT network.
@@ -2189,10 +3139,12 @@ impl QuantumTrustChain {
         Ok(cred.alg)
     }
 
-    /// Atomically validates & executes Block `h` transactions under proportional weighted `Quota`
-    /// energy + EIP-1559 50% burst burn + heavy syscall floor burn, dispatches post-finality `h - 1`
-    /// P2P MPC syscalls, distributes **40% Validators / 45% Signers / 15% Archive** PoS-BFT rewards,
-    /// and seals Block `h` with a `43-of-64` (128-bit+ PQ) consensus signature.
+    /// Atomically validates & executes Block `h` transactions under the E-RoT dual-layer pure-BME
+    /// `Gas` model (100% permanent `QTN` burn on `BurnQtnForGas`, fixed `Gas` weights per signing
+    /// primitive, 0-Gas prepaid revocation), dispatches post-finality `h - 1` P2P MPC syscalls,
+    /// distributes **35% Validators / 40% Signers / 15% Archive / 7% Treasury / 3% Insurance**
+    /// PoS-BFT rewards (`R_base(h) + 25% × 30d EMA burn recycle`, with `INSURANCE_POOL` 5% cap
+    /// auto-burn), and seals Block `h` with a `43-of-64` (128-bit+ PQ) consensus signature.
     ///
     /// **Atomicity Guarantee**: If ANY transaction in `candidate_txs` fails validation, ZERO state
     /// mutations occur and ZERO pre-signature bundles are consumed.
@@ -2216,53 +3168,76 @@ impl QuantumTrustChain {
         let mut staged_smt = self.smt_ct.clone();
         let mut staged_cert_owners = self.cert_owners.clone();
         let mut staged_next_call_id = self.next_call_id;
+        let mut staged_gas_rate = self.gas_rate.clone();
+        let mut staged_ema = self.emission_ema.clone();
+        let mut staged_reserve_votes = self.reserve_rate_votes.clone();
+        let mut staged_total_gas_supply = self.total_gas_supply;
+        let vote_median = Self::reserve_vote_median_on(
+            &staged_accounts,
+            &staged_delegations,
+            &staged_reserve_votes,
+        );
+        staged_gas_rate.advance_to_height_with_reserve(
+            new_height,
+            staged_total_gas_supply,
+            vote_median,
+        );
+        let active_rate = staged_gas_rate.mint_rate_uqtn;
+        let active_reserve = staged_gas_rate.reserve_rate_uqtn;
+
         let mut newly_queued_syscalls: Vec<QueuedThresholdSyscall> = Vec::new();
         let mut tx_digests: Vec<Hash256> = Vec::with_capacity(candidate_txs.len());
 
-        let mut energy_covered_txs = 0usize;
-        let mut paid_burst_txs = 0usize;
-        let mut total_energy_consumed = 0u64;
-        let mut total_burst_fees_uqtn = 0u64;
-        let mut total_floor_burns_uqtn = 0u64;
-        let mut total_sponsor_burns_uqtn = 0u64;
+        let mut block_gas_minted = 0u64;
+        let mut block_gas_consumed = 0u64;
+        let mut block_gas_mint_burned_uqtn = 0u64;
         let mut temp_rng = os_seeded_rng();
 
         for tx in candidate_txs {
             Self::verify_passkey_auth_on(&self.chain_id, &staged_accounts, &tx)?;
             tx_digests.push(tx.signing_digest());
 
-            let (energy_cost, burst_price, floor_burn) = match &tx.payload {
+            let gas_cost = match &tx.payload {
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
                 | SystemPrimitivePayload::RevokePasskey { .. }
                 | SystemPrimitivePayload::SetGuardianRecovery { .. }
                 | SystemPrimitivePayload::RegisterAccount { .. }
                 | SystemPrimitivePayload::TransferQtn { .. }
                 | SystemPrimitivePayload::BondStake { .. }
+                | SystemPrimitivePayload::BurnQtnForGas { .. }
+                | SystemPrimitivePayload::TransferGas { .. }
+                | SystemPrimitivePayload::SetReserveGasRateVote { .. }
                 | SystemPrimitivePayload::DelegateStake { .. }
                 | SystemPrimitivePayload::UndelegateStake { .. }
                 | SystemPrimitivePayload::InitiateUnbond { .. }
-                | SystemPrimitivePayload::ClaimUnbonded
-                | SystemPrimitivePayload::SponsorEabFeeBurn { .. } => {
-                    (ENERGY_COST_LIGHT_STATE, FEE_LIGHT_STATE_UQTN, 0)
+                | SystemPrimitivePayload::ClaimUnbonded => GAS_COST_LIGHT_STATE,
+                SystemPrimitivePayload::RegisterMtcCert { shortlived, .. } => {
+                    if *shortlived {
+                        GAS_COST_MTC_SHORTLIVED
+                    } else {
+                        GAS_COST_MTC_ENTRY
+                    }
                 }
-                SystemPrimitivePayload::RegisterMtcCert { .. } => {
-                    (ENERGY_COST_MTC_ENTRY, FEE_MTC_ENTRY_UQTN, 0)
-                }
-                SystemPrimitivePayload::RevokeCert { .. } => {
-                    (ENERGY_COST_REVOCATION, FEE_REVOCATION_UQTN, 0)
-                }
+                SystemPrimitivePayload::RevokeCert { .. } => GAS_COST_REVOCATION,
                 SystemPrimitivePayload::CallAppVaultDerive { .. }
-                | SystemPrimitivePayload::CallTimelockDerive { .. } => (
-                    ENERGY_COST_PQ_VETKD,
-                    FEE_PQ_VETKD_UQTN,
-                    FLOOR_BURN_VETKD_UQTN,
-                ),
-                SystemPrimitivePayload::RequestThresholdX509Cert { .. } => (
-                    ENERGY_COST_THRESHOLD_X509,
-                    FEE_THRESHOLD_X509_UQTN,
-                    FLOOR_BURN_X509_UQTN,
-                ),
+                | SystemPrimitivePayload::CallTimelockDerive { .. } => GAS_COST_PQ_VETKD,
+                SystemPrimitivePayload::RequestThresholdX509Cert { shortlived, .. } => {
+                    if *shortlived {
+                        GAS_COST_THRESHOLD_X509_SHORTLIVED
+                    } else {
+                        GAS_COST_THRESHOLD_X509
+                    }
+                }
             };
+            let next_block_gas = block_gas_consumed
+                .checked_add(gas_cost)
+                .ok_or("block gas overflow")?;
+            if next_block_gas > MAX_BLOCK_GAS {
+                return Err(format!(
+                    "BLOCK_GAS_LIMIT_EXCEEDED: block gas {} exceeds max {}",
+                    next_block_gas, MAX_BLOCK_GAS
+                ));
+            }
 
             // Pre-validate contract / business invariants before debiting energy/QTN
             let mut validated_x509_quorum: Vec<NodeId> = Vec::new();
@@ -2396,6 +3371,68 @@ impl QuantumTrustChain {
                         return Err("bond amount must be > 0".into());
                     }
                 }
+                SystemPrimitivePayload::BurnQtnForGas {
+                    recipient,
+                    gas_amount,
+                    ..
+                } => {
+                    if *gas_amount == 0 {
+                        return Err("INVALID_GAS_AMOUNT: gas_amount must be > 0".into());
+                    }
+                    if recipient.is_system_reserved() {
+                        return Err(
+                            "ACCOUNT_ID_SYSTEM_RESERVED: cannot mint Gas into a system reserved account"
+                                .into(),
+                        );
+                    }
+                    if !staged_accounts.contains_key(recipient) {
+                        return Err(
+                            "recipient account must be registered with a Passkey credential first"
+                                .into(),
+                        );
+                    }
+                }
+                SystemPrimitivePayload::TransferGas { to, amount } => {
+                    if *amount == 0 {
+                        return Err("INVALID_GAS_AMOUNT: transfer amount must be > 0".into());
+                    }
+                    if *to == tx.sender {
+                        return Err("INVALID_GAS_TRANSFER: cannot transfer Gas to self".into());
+                    }
+                    if to.is_system_reserved() {
+                        return Err(
+                            "ACCOUNT_ID_SYSTEM_RESERVED: cannot transfer Gas to a system reserved account"
+                                .into(),
+                        );
+                    }
+                    if !staged_accounts.contains_key(to) {
+                        return Err(
+                            "recipient account must be registered with a Passkey credential first"
+                                .into(),
+                        );
+                    }
+                }
+                SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_uqtn } => {
+                    if *reserve_rate_uqtn < MIN_GAS_MINT_RATE_UQTN
+                        || *reserve_rate_uqtn > MAX_GAS_MINT_RATE_UQTN
+                    {
+                        return Err(format!(
+                            "INVALID_RESERVE_RATE_VOTE: reserve_rate_uqtn {} outside [{}, {}]",
+                            reserve_rate_uqtn, MIN_GAS_MINT_RATE_UQTN, MAX_GAS_MINT_RATE_UQTN
+                        ));
+                    }
+                    let eff_stake = Self::effective_validator_stake_on(
+                        &staged_accounts,
+                        &staged_delegations,
+                        &tx.sender,
+                    );
+                    if eff_stake == 0 {
+                        return Err(
+                            "INSUFFICIENT_VALIDATOR_STAKE: sender must have self-bonded or delegated stake > 0 to vote on reserve gas rate"
+                                .into(),
+                        );
+                    }
+                }
                 SystemPrimitivePayload::DelegateStake {
                     validator_account,
                     amount_uqtn,
@@ -2426,14 +3463,6 @@ impl QuantumTrustChain {
                             "invalid undelegate amount: requested {}, delegated {}",
                             amount_uqtn, cur
                         ));
-                    }
-                }
-                SystemPrimitivePayload::SponsorEabFeeBurn {
-                    sponsor_ref,
-                    amount_uqtn,
-                } => {
-                    if *amount_uqtn == 0 || sponsor_ref.is_empty() || sponsor_ref.len() > 128 {
-                        return Err("invalid SponsorEabFeeBurn parameters".into());
                     }
                 }
                 SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
@@ -2467,6 +3496,7 @@ impl QuantumTrustChain {
                     dns_sans,
                     subject_pk,
                     dacme_attestations,
+                    ..
                 } => {
                     if dns_sans.is_empty() {
                         return Err("DACME_REJECTED: at least 1 DNS SAN required".into());
@@ -2543,15 +3573,89 @@ impl QuantumTrustChain {
                 }
             }
 
-            // Charge proportional weighted energy OR liquid QTN burst fee + mandatory floor burn!
+            // Pure BME one-hop `Gas` debit (`received_gas` is always spent before `minted_gas`;
+            // `BurnQtnForGas` auto-mints its 1 Gas tx fee inline if `sender.total_gas() == 0`
+            // so funded `QTN` accounts can never soft-lock).
+            if let SystemPrimitivePayload::BurnQtnForGas {
+                recipient,
+                gas_amount,
+                max_burn_uqtn,
+            } = &tx.payload
             {
+                let sender_total_gas = staged_accounts[&tx.sender].total_gas();
+                let sender_liquid = staged_accounts[&tx.sender].liquid_uqtn;
+                let fee_auto_mint = if sender_total_gas >= gas_cost { 0 } else { gas_cost };
+                let total_minted = gas_amount
+                    .checked_add(fee_auto_mint)
+                    .ok_or("gas mint amount overflow")?;
+                let new_win_minted = staged_gas_rate
+                    .window_gas_minted
+                    .checked_add(total_minted)
+                    .ok_or("window gas mint overflow")?;
+                if new_win_minted > staged_gas_rate.max_mint_per_window() {
+                    return Err(format!(
+                        "GAS_WINDOW_MINT_CAP_EXCEEDED: requested {} Gas (incl. {} auto-fee), remaining window capacity {} Gas",
+                        total_minted,
+                        fee_auto_mint,
+                        staged_gas_rate.remaining_mint_capacity()
+                    ));
+                }
+                let burn_uqtn = staged_gas_rate.quote_burn_uqtn(total_minted)?;
+                if burn_uqtn > *max_burn_uqtn {
+                    return Err(format!(
+                        "GAS_SLIPPAGE_EXCEEDED: required {} uQTN > max_burn_uqtn {} uQTN (rate {} uQTN/Gas)",
+                        burn_uqtn, max_burn_uqtn, active_rate
+                    ));
+                }
+                if sender_liquid < burn_uqtn {
+                    return Err(format!(
+                        "INSUFFICIENT_LIQUID_QTN: need {} uQTN to mint {} Gas (rate {} uQTN/Gas), have {}",
+                        burn_uqtn, total_minted, active_rate, sender_liquid
+                    ));
+                }
+                let new_win_consumed = staged_gas_rate
+                    .window_gas_consumed
+                    .checked_add(gas_cost)
+                    .ok_or("window gas consumed overflow")?;
+                let new_total_gas = staged_total_gas_supply
+                    .checked_add(total_minted)
+                    .and_then(|s| s.checked_sub(gas_cost))
+                    .ok_or("total gas supply arithmetic error")?;
+                let new_block_minted = block_gas_minted
+                    .checked_add(total_minted)
+                    .ok_or("block gas minted overflow")?;
+                let new_block_burn = block_gas_mint_burned_uqtn
+                    .checked_add(burn_uqtn)
+                    .ok_or("block gas burn overflow")?;
+
+                let sender_acct = staged_accounts.get_mut(&tx.sender).unwrap();
+                sender_acct.liquid_uqtn -= burn_uqtn;
+                if fee_auto_mint == 0 {
+                    sender_acct.consume_gas(gas_cost)?;
+                }
+                sender_acct.tx_nonce += 1;
+                let recip_acct = staged_accounts.get_mut(recipient).unwrap();
+                let new_recip_minted = recip_acct
+                    .minted_gas
+                    .checked_add(*gas_amount)
+                    .ok_or("recipient minted_gas overflow")?;
+                new_recip_minted
+                    .checked_add(recip_acct.received_gas)
+                    .ok_or("recipient total gas overflow")?;
+                recip_acct.minted_gas = new_recip_minted;
+
+                staged_gas_rate.window_gas_minted = new_win_minted;
+                staged_gas_rate.window_gas_consumed = new_win_consumed;
+                staged_total_gas_supply = new_total_gas;
+                block_gas_minted = new_block_minted;
+                block_gas_consumed = next_block_gas;
+                block_gas_mint_burned_uqtn = new_block_burn;
+            } else {
                 let acct = staged_accounts.get_mut(&tx.sender).unwrap();
-                let use_energy = acct.available_energy_at(new_height) >= energy_cost;
                 let extra_qtn_debit = match &tx.payload {
                     SystemPrimitivePayload::TransferQtn { amount_uqtn, .. }
                     | SystemPrimitivePayload::BondStake { amount_uqtn }
-                    | SystemPrimitivePayload::DelegateStake { amount_uqtn, .. }
-                    | SystemPrimitivePayload::SponsorEabFeeBurn { amount_uqtn, .. } => *amount_uqtn,
+                    | SystemPrimitivePayload::DelegateStake { amount_uqtn, .. } => *amount_uqtn,
                     SystemPrimitivePayload::RegisterAccount {
                         initial_bond_uqtn,
                         initial_liquid_uqtn,
@@ -2561,40 +3665,27 @@ impl QuantumTrustChain {
                         .ok_or("funding overflow")?,
                     _ => 0,
                 };
-                let fee_debit = if use_energy {
-                    floor_burn
-                } else {
-                    burst_price
-                        .checked_add(floor_burn)
-                        .ok_or("fee arithmetic overflow")?
-                };
-                let total_needed = extra_qtn_debit
-                    .checked_add(fee_debit)
-                    .ok_or("debit arithmetic overflow")?;
-                if acct.liquid_uqtn < total_needed {
+                if acct.total_gas() < gas_cost {
                     return Err(format!(
-                        "INSUFFICIENT_LIQUID_QTN: need {} uQTN (energy_covered={}), have {}",
-                        total_needed, use_energy, acct.liquid_uqtn
+                        "INSUFFICIENT_GAS: need {} Gas, have {} Gas (burn QTN via BurnQtnForGas first; current rate {} uQTN/Gas)",
+                        gas_cost, acct.total_gas(), active_rate
                     ));
                 }
-
-                if use_energy {
-                    let ok = acct.consume_energy(new_height, energy_cost);
-                    debug_assert!(ok);
-                    total_energy_consumed = total_energy_consumed
-                        .checked_add(energy_cost)
-                        .ok_or("energy overflow")?;
-                    energy_covered_txs += 1;
-                } else {
-                    total_burst_fees_uqtn = total_burst_fees_uqtn
-                        .checked_add(burst_price)
-                        .ok_or("burst fee overflow")?;
-                    paid_burst_txs += 1;
+                if acct.liquid_uqtn < extra_qtn_debit {
+                    return Err(format!(
+                        "INSUFFICIENT_LIQUID_QTN: need {} uQTN, have {}",
+                        extra_qtn_debit, acct.liquid_uqtn
+                    ));
                 }
-                acct.liquid_uqtn -= fee_debit;
-                total_floor_burns_uqtn = total_floor_burns_uqtn
-                    .checked_add(floor_burn)
-                    .ok_or("floor burn overflow")?;
+                staged_gas_rate.window_gas_consumed = staged_gas_rate
+                    .window_gas_consumed
+                    .checked_add(gas_cost)
+                    .ok_or("window gas consumed overflow")?;
+                staged_total_gas_supply = staged_total_gas_supply
+                    .checked_sub(gas_cost)
+                    .ok_or("total gas supply underflow")?;
+                acct.consume_gas(gas_cost)?;
+                block_gas_consumed = next_block_gas;
                 acct.tx_nonce += 1;
             }
 
@@ -2645,9 +3736,10 @@ impl QuantumTrustChain {
                             unbonding_uqtn: 0,
                             unbond_unlock_height: 0,
                             liquid_uqtn: initial_liquid_uqtn,
-                            last_energy_epoch: 0,
-                            energy_spent_in_epoch: 0,
+                            minted_gas: 0,
+                            received_gas: 0,
                             guardian_account: None,
+                            is_l2_signer: false,
                         },
                     );
                 }
@@ -2666,6 +3758,33 @@ impl QuantumTrustChain {
                         .locked_bond_uqtn
                         .checked_add(amount_uqtn)
                         .ok_or("bond overflow")?;
+                }
+                SystemPrimitivePayload::BurnQtnForGas { .. } => {
+                    // Already applied atomically in the pure-BME Gas accounting phase above.
+                }
+                SystemPrimitivePayload::TransferGas { to, amount } => {
+                    // Tx fee (1 Gas) was already consumed above (`received_gas` first).
+                    // Strictly debit transferable `minted_gas` and credit non-transferable `received_gas`!
+                    let sender_acct = staged_accounts.get_mut(&tx.sender).unwrap();
+                    if sender_acct.minted_gas < amount {
+                        return Err(format!(
+                            "INSUFFICIENT_MINTED_GAS: need {} transferable minted_gas (after {} Gas tx fee), have {} (received_gas={} cannot be re-transferred)",
+                            amount, gas_cost, sender_acct.minted_gas, sender_acct.received_gas
+                        ));
+                    }
+                    sender_acct.minted_gas -= amount;
+                    let dst = staged_accounts.get_mut(&to).unwrap();
+                    let new_recv = dst
+                        .received_gas
+                        .checked_add(amount)
+                        .ok_or("recipient received_gas overflow")?;
+                    new_recv
+                        .checked_add(dst.minted_gas)
+                        .ok_or("recipient total gas overflow")?;
+                    dst.received_gas = new_recv;
+                }
+                SystemPrimitivePayload::SetReserveGasRateVote { reserve_rate_uqtn } => {
+                    staged_reserve_votes.insert(tx.sender, reserve_rate_uqtn);
                 }
                 SystemPrimitivePayload::DelegateStake {
                     validator_account,
@@ -2701,18 +3820,10 @@ impl QuantumTrustChain {
                         .unbonding_uqtn
                         .checked_add(amount_uqtn)
                         .ok_or("unbonding overflow")?;
-                    acct.unbond_unlock_height = new_height
+                    let unlock = new_height
                         .checked_add(UNBOND_COOLDOWN_BLOCKS)
                         .ok_or("cooldown overflow")?;
-                }
-                SystemPrimitivePayload::SponsorEabFeeBurn { amount_uqtn, .. } => {
-                    staged_accounts.get_mut(&tx.sender).unwrap().liquid_uqtn -= amount_uqtn;
-                    total_floor_burns_uqtn = total_floor_burns_uqtn
-                        .checked_add(amount_uqtn)
-                        .ok_or("sponsor burn overflow")?;
-                    total_sponsor_burns_uqtn = total_sponsor_burns_uqtn
-                        .checked_add(amount_uqtn)
-                        .ok_or("sponsor burn tracking overflow")?;
+                    acct.unbond_unlock_height = acct.unbond_unlock_height.max(unlock);
                 }
                 SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
                     let acct = staged_accounts.get_mut(&tx.sender).unwrap();
@@ -2721,9 +3832,15 @@ impl QuantumTrustChain {
                         .unbonding_uqtn
                         .checked_add(amount_uqtn)
                         .ok_or("unbonding overflow")?;
-                    acct.unbond_unlock_height = new_height
-                        .checked_add(UNBOND_COOLDOWN_BLOCKS)
+                    let cooldown = if acct.is_l2_signer {
+                        L2_SIGNER_UNBOND_COOLDOWN_BLOCKS
+                    } else {
+                        UNBOND_COOLDOWN_BLOCKS
+                    };
+                    let unlock = new_height
+                        .checked_add(cooldown)
                         .ok_or("cooldown overflow")?;
+                    acct.unbond_unlock_height = acct.unbond_unlock_height.max(unlock);
                 }
                 SystemPrimitivePayload::ClaimUnbonded => {
                     let acct = staged_accounts.get_mut(&tx.sender).unwrap();
@@ -2776,8 +3893,14 @@ impl QuantumTrustChain {
                 SystemPrimitivePayload::RegisterMtcCert {
                     identity_uri,
                     spki_sha256,
+                    shortlived,
                     ..
                 } => {
+                    let validity_blocks = if shortlived {
+                        CHROME_CQRP_SHORTLIVED_BLOCKS
+                    } else {
+                        DEFAULT_LEAF_VALIDITY_BLOCKS
+                    };
                     let serial_be = generate_random_serial_16(&mut temp_rng);
                     let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
                     staged_smt.upsert_record(
@@ -2788,7 +3911,7 @@ impl QuantumTrustChain {
                             spki_sha256,
                             logged_at_height: new_height,
                             updated_at_height: new_height,
-                            expires_at_height: new_height + DEFAULT_LEAF_VALIDITY_BLOCKS,
+                            expires_at_height: new_height + validity_blocks,
                             status: CertLifecycleStatus::Active,
                         },
                         new_height,
@@ -2809,8 +3932,19 @@ impl QuantumTrustChain {
                     common_name,
                     dns_sans,
                     subject_pk,
+                    shortlived,
                     ..
                 } => {
+                    let validity_blocks = if shortlived {
+                        CHROME_CQRP_SHORTLIVED_BLOCKS
+                    } else {
+                        DEFAULT_LEAF_VALIDITY_BLOCKS
+                    };
+                    let validity_days = if shortlived {
+                        SHORTLIVED_LEAF_VALIDITY_DAYS
+                    } else {
+                        DEFAULT_LEAF_VALIDITY_DAYS
+                    };
                     let call_id = staged_next_call_id;
                     staged_next_call_id += 1;
                     let serial_be = generate_random_serial_16(&mut temp_rng);
@@ -2836,7 +3970,7 @@ impl QuantumTrustChain {
                             spki_sha256: ByteArray::new(spki_sha256),
                             logged_at_height: new_height,
                             updated_at_height: new_height,
-                            expires_at_height: new_height + DEFAULT_LEAF_VALIDITY_BLOCKS,
+                            expires_at_height: new_height + validity_blocks,
                             status: CertLifecycleStatus::Active,
                         },
                         new_height,
@@ -2844,7 +3978,7 @@ impl QuantumTrustChain {
                     staged_cert_owners.insert(serial_be.clone(), tx.sender);
                     let smt_proof = staged_smt.generate_proof(&smt_key);
                     let (_, _, not_before_utc, not_after_utc) =
-                        leaf_validity_window(DEFAULT_LEAF_VALIDITY_DAYS);
+                        leaf_validity_window(validity_days);
                     let tbs_der = build_tbs_certificate_der(&TbsCertParams {
                         serial_be: serial_be.clone(),
                         issuer: self.ica_dn.clone(),
@@ -2990,65 +4124,35 @@ impl QuantumTrustChain {
         }
 
         // =========================================================================
-        // STAGE 3: EIP-1559 50% Burst Burn + 100% Floor Burn + 40/45/15 PoS-BFT Split
+        // STAGE 3: E-RoT 5-Pool PoS Split (35/40/15/7/3) + 30d EMA Burn Recycling
         // =========================================================================
-        let base_emission = block_base_emission_uqtn(new_height);
-        let burst_burned_uqtn = total_burst_fees_uqtn / 2;
-        let fee_to_pool = total_burst_fees_uqtn - burst_burned_uqtn;
-        let burned_uqtn = burst_burned_uqtn
-            .checked_add(total_floor_burns_uqtn)
-            .ok_or("burn overflow")?;
-        let distributable_pool = base_emission
-            .checked_add(fee_to_pool)
-            .ok_or("distributable pool overflow")?;
-
-        let validator_pool_uqtn = distributable_pool * 40 / 100;
-        let signer_pool_uqtn = distributable_pool * 45 / 100;
-        let archive_pool_uqtn = distributable_pool - validator_pool_uqtn - signer_pool_uqtn;
-
-        let proposer_entry = staged_accounts
-            .entry(proposer_account)
-            .or_insert(PasskeyAccountState {
-                account_id: proposer_account,
-                credentials: BTreeMap::new(),
-                pq_lock: true,
-                key_epoch: 1,
-                tx_nonce: 0,
-                locked_bond_uqtn: 0,
-                delegated_uqtn: 0,
-                unbonding_uqtn: 0,
-                unbond_unlock_height: 0,
-                liquid_uqtn: 0,
-                last_energy_epoch: 0,
-                energy_spent_in_epoch: 0,
-                guardian_account: None,
-            });
-        proposer_entry.liquid_uqtn = proposer_entry
-            .liquid_uqtn
-            .checked_add(validator_pool_uqtn)
-            .ok_or("validator reward overflow")?;
-
-        let signer_acct = staged_accounts.get_mut(&self.signer_pool_account).unwrap();
-        signer_acct.liquid_uqtn = signer_acct
-            .liquid_uqtn
-            .checked_add(signer_pool_uqtn)
-            .ok_or("signer reward overflow")?;
-
-        let archive_acct = staged_accounts.get_mut(&self.archive_pool_account).unwrap();
-        archive_acct.liquid_uqtn = archive_acct
-            .liquid_uqtn
-            .checked_add(archive_pool_uqtn)
-            .ok_or("archive reward overflow")?;
-
-        let new_total_supply = self
-            .total_liquid_and_locked_supply_uqtn
-            .checked_add(base_emission)
-            .and_then(|s| s.checked_sub(burned_uqtn))
-            .ok_or("supply conservation arithmetic error")?;
-        let new_cum_burned = self
-            .cumulative_burned_uqtn
-            .checked_add(burned_uqtn)
-            .ok_or("cumulative burn overflow")?;
+        let (
+            base_emission,
+            burn_recycled_uqtn,
+            validator_pool_uqtn,
+            signer_pool_uqtn,
+            archive_pool_uqtn,
+            treasury_pool_uqtn,
+            insurance_pool_uqtn,
+            insurance_overflow_burned_uqtn,
+            burned_uqtn,
+            new_total_supply,
+            new_cum_burned,
+        ) = self.settle_five_pools_on(
+            &mut staged_accounts,
+            &mut staged_ema,
+            proposer_account,
+            new_height,
+            block_gas_mint_burned_uqtn,
+        )?;
+        let new_cum_gas_minted = self
+            .cumulative_gas_minted
+            .checked_add(block_gas_minted)
+            .ok_or("cumulative gas minted overflow")?;
+        let new_cum_gas_consumed = self
+            .cumulative_gas_consumed
+            .checked_add(block_gas_consumed)
+            .ok_or("cumulative gas consumed overflow")?;
 
         // Commit staged state atomically
         self.accounts = staged_accounts;
@@ -3056,12 +4160,15 @@ impl QuantumTrustChain {
         self.smt_ct = staged_smt;
         self.cert_owners = staged_cert_owners;
         self.next_call_id = staged_next_call_id;
+        self.gas_rate = staged_gas_rate;
+        self.emission_ema = staged_ema;
+        self.reserve_rate_votes = staged_reserve_votes;
+        self.total_gas_supply = staged_total_gas_supply;
+        self.cumulative_gas_minted = new_cum_gas_minted;
+        self.cumulative_gas_consumed = new_cum_gas_consumed;
         self.pending_syscalls = newly_queued_syscalls;
         self.total_liquid_and_locked_supply_uqtn = new_total_supply;
         self.cumulative_burned_uqtn = new_cum_burned;
-        self.cumulative_fiat_sponsor_burned_uqtn = self
-            .cumulative_fiat_sponsor_burned_uqtn
-            .saturating_add(total_sponsor_burns_uqtn);
         for rec in &delivered_receipts {
             let cid = match rec {
                 ThresholdSyscallReceipt::VetKdDerived { call_id, .. }
@@ -3102,6 +4209,9 @@ impl QuantumTrustChain {
             &receipts_root,
             new_total_supply,
             new_cum_burned,
+            staged_total_gas_supply,
+            active_rate,
+            active_reserve,
         );
 
         let consensus_quorum: Vec<u32> = (1..=self.fast_consensus.pk.threshold as u32).collect();
@@ -3114,7 +4224,7 @@ impl QuantumTrustChain {
 
         let pos_seal = ServiceStakedPosSeal {
             proposer_account,
-            epoch: new_height / QUOTA_EPOCH_BLOCKS,
+            epoch: new_height / EPOCH_BLOCKS,
             view_round: 0,
             total_active_stake_uqtn: self.total_active_stake_uqtn(),
             base_emission_uqtn: base_emission,
@@ -3132,15 +4242,20 @@ impl QuantumTrustChain {
             receipts_root,
             block_state_root,
             tx_count: tx_digests.len(),
-            energy_covered_txs,
-            paid_burst_txs,
-            total_energy_consumed,
-            floor_burned_uqtn: total_floor_burns_uqtn,
-            burst_burned_uqtn,
+            gas_minted: block_gas_minted,
+            gas_consumed: block_gas_consumed,
+            gas_mint_rate_uqtn: active_rate,
+            reserve_rate_uqtn: active_reserve,
+            total_gas_supply: staged_total_gas_supply,
+            gas_mint_burned_uqtn: block_gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn,
             burned_uqtn,
+            burn_recycled_uqtn,
             validator_pool_uqtn,
             signer_pool_uqtn,
             archive_pool_uqtn,
+            treasury_pool_uqtn,
+            insurance_pool_uqtn,
             total_supply_uqtn: new_total_supply,
             cumulative_burned_uqtn: new_cum_burned,
             pos_seal,

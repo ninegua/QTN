@@ -21,8 +21,8 @@ use crate::acme_server::{
     GatewayPersistentSnapshot,
 };
 use crate::chain_kernel::{
-    AccountState, ChainLedgerSnapshot, CosePasskeyAlg, FinalizedBlockSummary, PasskeyCredential,
-    QueuedThresholdSyscall, ThresholdSyscallReceipt,
+    AccountState, ChainLedgerSnapshot, CosePasskeyAlg, EmissionEmaState, FinalizedBlockSummary,
+    GasRateState, PasskeyCredential, QueuedThresholdSyscall, ThresholdSyscallReceipt,
 };
 use crate::fast_plane::Q_C;
 use crate::mtc_cqrp::{IndependentMirrorCosignature, MtcTlsHandshakeBundle, SignedMtcTreeHead};
@@ -424,13 +424,16 @@ pub struct AccountStateRepr {
     pub liquid_uqtn: u64,
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub last_energy_epoch: u64,
+    pub minted_gas: u64,
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub energy_spent_in_epoch: u64,
+    pub received_gas: u64,
     #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardian_account: Option<AccountId>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_l2_signer: bool,
 }
 
 impl AccountStateRepr {
@@ -450,9 +453,10 @@ impl AccountStateRepr {
             unbonding_uqtn: acct.unbonding_uqtn,
             unbond_unlock_height: acct.unbond_unlock_height,
             liquid_uqtn: acct.liquid_uqtn,
-            last_energy_epoch: acct.last_energy_epoch,
-            energy_spent_in_epoch: acct.energy_spent_in_epoch,
+            minted_gas: acct.minted_gas,
+            received_gas: acct.received_gas,
             guardian_account: acct.guardian_account,
+            is_l2_signer: acct.is_l2_signer,
         }
     }
 
@@ -473,9 +477,10 @@ impl AccountStateRepr {
             unbonding_uqtn: self.unbonding_uqtn,
             unbond_unlock_height: self.unbond_unlock_height,
             liquid_uqtn: self.liquid_uqtn,
-            last_energy_epoch: self.last_energy_epoch,
-            energy_spent_in_epoch: self.energy_spent_in_epoch,
+            minted_gas: self.minted_gas,
+            received_gas: self.received_gas,
             guardian_account: self.guardian_account,
+            is_l2_signer: self.is_l2_signer,
         })
     }
 }
@@ -654,42 +659,55 @@ pub struct FinalizedBlockSummaryRepr {
     pub tx_count: u64,
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub energy_covered_txs: u64,
+    pub gas_minted: u64,
     #[cbor(key = 10)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub paid_burst_txs: u64,
+    pub gas_consumed: u64,
     #[cbor(key = 11)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub total_energy_consumed: u64,
+    pub gas_mint_rate_uqtn: u64,
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub floor_burned_uqtn: u64,
+    pub total_gas_supply: u64,
     #[cbor(key = 13)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub burst_burned_uqtn: u64,
+    pub reserve_rate_uqtn: u64,
     #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub burned_uqtn: u64,
+    pub gas_mint_burned_uqtn: u64,
     #[cbor(key = 15)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub validator_pool_uqtn: u64,
+    pub insurance_overflow_burned_uqtn: u64,
     #[cbor(key = 16)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub signer_pool_uqtn: u64,
+    pub burned_uqtn: u64,
     #[cbor(key = 17)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub archive_pool_uqtn: u64,
+    pub burn_recycled_uqtn: u64,
     #[cbor(key = 18)]
-    pub total_supply_uqtn: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub validator_pool_uqtn: u64,
     #[cbor(key = 19)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub cumulative_burned_uqtn: u64,
+    pub signer_pool_uqtn: u64,
     #[cbor(key = 20)]
-    pub finality_c_tilde: Bytes32,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub archive_pool_uqtn: u64,
     #[cbor(key = 21)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub receipt_count: u64,
+    pub treasury_pool_uqtn: u64,
     #[cbor(key = 22)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub insurance_pool_uqtn: u64,
+    #[cbor(key = 23)]
+    pub total_supply_uqtn: u64,
+    #[cbor(key = 24)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cumulative_burned_uqtn: u64,
+    #[cbor(key = 25)]
+    pub finality_c_tilde: Bytes32,
+    #[cbor(key = 26)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub receipt_count: u64,
+    #[cbor(key = 27)]
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
 }
@@ -713,15 +731,20 @@ impl StableCodec for FinalizedBlockSummary {
                 "block_state_root_hex",
             )?,
             tx_count: self.tx_count as u64,
-            energy_covered_txs: self.energy_covered_txs as u64,
-            paid_burst_txs: self.paid_burst_txs as u64,
-            total_energy_consumed: self.total_energy_consumed,
-            floor_burned_uqtn: self.floor_burned_uqtn,
-            burst_burned_uqtn: self.burst_burned_uqtn,
+            gas_minted: self.gas_minted,
+            gas_consumed: self.gas_consumed,
+            gas_mint_rate_uqtn: self.gas_mint_rate_uqtn,
+            total_gas_supply: self.total_gas_supply,
+            reserve_rate_uqtn: self.reserve_rate_uqtn,
+            gas_mint_burned_uqtn: self.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: self.insurance_overflow_burned_uqtn,
             burned_uqtn: self.burned_uqtn,
+            burn_recycled_uqtn: self.burn_recycled_uqtn,
             validator_pool_uqtn: self.validator_pool_uqtn,
             signer_pool_uqtn: self.signer_pool_uqtn,
             archive_pool_uqtn: self.archive_pool_uqtn,
+            treasury_pool_uqtn: self.treasury_pool_uqtn,
+            insurance_pool_uqtn: self.insurance_pool_uqtn,
             total_supply_uqtn: self.total_supply_uqtn,
             cumulative_burned_uqtn: self.cumulative_burned_uqtn,
             finality_c_tilde: decode_hex_array::<32>(
@@ -743,15 +766,20 @@ impl StableCodec for FinalizedBlockSummary {
             accounts_root_hex: hex::encode(*repr.accounts_root),
             block_state_root_hex: hex::encode(*repr.block_state_root),
             tx_count: u64_to_usize(repr.tx_count, "tx_count")?,
-            energy_covered_txs: u64_to_usize(repr.energy_covered_txs, "energy_covered_txs")?,
-            paid_burst_txs: u64_to_usize(repr.paid_burst_txs, "paid_burst_txs")?,
-            total_energy_consumed: repr.total_energy_consumed,
-            floor_burned_uqtn: repr.floor_burned_uqtn,
-            burst_burned_uqtn: repr.burst_burned_uqtn,
+            gas_minted: repr.gas_minted,
+            gas_consumed: repr.gas_consumed,
+            gas_mint_rate_uqtn: repr.gas_mint_rate_uqtn,
+            total_gas_supply: repr.total_gas_supply,
+            reserve_rate_uqtn: repr.reserve_rate_uqtn,
+            gas_mint_burned_uqtn: repr.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: repr.insurance_overflow_burned_uqtn,
             burned_uqtn: repr.burned_uqtn,
+            burn_recycled_uqtn: repr.burn_recycled_uqtn,
             validator_pool_uqtn: repr.validator_pool_uqtn,
             signer_pool_uqtn: repr.signer_pool_uqtn,
             archive_pool_uqtn: repr.archive_pool_uqtn,
+            treasury_pool_uqtn: repr.treasury_pool_uqtn,
+            insurance_pool_uqtn: repr.insurance_pool_uqtn,
             total_supply_uqtn: repr.total_supply_uqtn,
             cumulative_burned_uqtn: repr.cumulative_burned_uqtn,
             finality_c_tilde_hex: hex::encode(*repr.finality_c_tilde),
@@ -1037,6 +1065,89 @@ impl StableCodec for ThresholdSyscallReceipt {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct GasRateStateRepr {
+    #[cbor(key = 1)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub window_index: u64,
+    #[cbor(key = 2)]
+    pub mint_rate_uqtn: u64,
+    #[cbor(key = 3)]
+    pub target_gas_per_window: u64,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub window_gas_minted: u64,
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub window_gas_consumed: u64,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reserve_epoch: u64,
+    #[cbor(key = 7)]
+    pub reserve_rate_uqtn: u64,
+}
+
+impl StableCodec for GasRateState {
+    type Repr = GasRateStateRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        Ok(GasRateStateRepr {
+            window_index: self.window_index,
+            mint_rate_uqtn: self.mint_rate_uqtn,
+            target_gas_per_window: self.target_gas_per_window,
+            window_gas_minted: self.window_gas_minted,
+            window_gas_consumed: self.window_gas_consumed,
+            reserve_epoch: self.reserve_epoch,
+            reserve_rate_uqtn: self.reserve_rate_uqtn,
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        Ok(Self {
+            window_index: repr.window_index,
+            mint_rate_uqtn: repr.mint_rate_uqtn,
+            target_gas_per_window: repr.target_gas_per_window,
+            window_gas_minted: repr.window_gas_minted,
+            window_gas_consumed: repr.window_gas_consumed,
+            reserve_epoch: repr.reserve_epoch,
+            reserve_rate_uqtn: repr.reserve_rate_uqtn,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct EmissionEmaStateRepr {
+    #[cbor(key = 1)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ema_epoch: u64,
+    #[cbor(key = 2)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub epoch_burned_uqtn: u64,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub ema_daily_burned_uqtn: u64,
+}
+
+impl StableCodec for EmissionEmaState {
+    type Repr = EmissionEmaStateRepr;
+
+    fn to_repr(&self) -> Result<Self::Repr, String> {
+        Ok(EmissionEmaStateRepr {
+            ema_epoch: self.ema_epoch,
+            epoch_burned_uqtn: self.epoch_burned_uqtn,
+            ema_daily_burned_uqtn: self.ema_daily_burned_uqtn,
+        })
+    }
+
+    fn from_repr(repr: Self::Repr) -> Result<Self, String> {
+        Ok(Self {
+            ema_epoch: repr.ema_epoch,
+            epoch_burned_uqtn: repr.epoch_burned_uqtn,
+            ema_daily_burned_uqtn: repr.ema_daily_burned_uqtn,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 1)]
     pub chain_id: String,
@@ -1049,36 +1160,49 @@ pub struct ChainLedgerSnapshotRepr {
     pub cumulative_burned_uqtn: u64,
     #[cbor(key = 5)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
-    pub cumulative_fiat_sponsor_burned_uqtn: u64,
-    #[cbor(key = 6)]
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub cumulative_slashed_uqtn: u64,
-    #[cbor(key = 7)]
+    #[cbor(key = 6)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub accounts: BTreeMap<AccountId, AccountStateRepr>,
-    #[cbor(key = 8)]
+    #[cbor(key = 7)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<(AccountId, AccountId, u64)>,
-    #[cbor(key = 9)]
+    #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub cert_owners: BTreeMap<ByteBuf, AccountId>,
-    #[cbor(key = 10)]
+    #[cbor(key = 9)]
     pub smt_snapshot: SmtTreeSnapshotRepr,
-    #[cbor(key = 11)]
+    #[cbor(key = 10)]
     pub next_call_id: u64,
-    #[cbor(key = 12)]
+    #[cbor(key = 11)]
     pub next_bundle_id: u64,
-    #[cbor(key = 13)]
+    #[cbor(key = 12)]
     pub last_block_header_hash: Bytes32,
-    #[cbor(key = 14)]
+    #[cbor(key = 13)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub block_summaries: Vec<FinalizedBlockSummaryRepr>,
-    #[cbor(key = 15)]
+    #[cbor(key = 14)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub completed_receipts: BTreeMap<u64, ThresholdSyscallReceiptRepr>,
-    #[cbor(key = 16)]
+    #[cbor(key = 15)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_syscalls: Vec<QueuedThresholdSyscallRepr>,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub total_gas_supply: u64,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cumulative_gas_minted: u64,
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cumulative_gas_consumed: u64,
+    #[cbor(key = 19)]
+    pub gas_rate: GasRateStateRepr,
+    #[cbor(key = 20)]
+    pub emission_ema: EmissionEmaStateRepr,
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reserve_rate_votes: BTreeMap<AccountId, u64>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1102,7 +1226,6 @@ impl StableCodec for ChainLedgerSnapshot {
             height: self.height,
             total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
             cumulative_burned_uqtn: self.cumulative_burned_uqtn,
-            cumulative_fiat_sponsor_burned_uqtn: self.cumulative_fiat_sponsor_burned_uqtn,
             cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
             accounts: self
                 .accounts
@@ -1118,6 +1241,12 @@ impl StableCodec for ChainLedgerSnapshot {
             block_summaries,
             completed_receipts,
             pending_syscalls,
+            total_gas_supply: self.total_gas_supply,
+            cumulative_gas_minted: self.cumulative_gas_minted,
+            cumulative_gas_consumed: self.cumulative_gas_consumed,
+            gas_rate: self.gas_rate.to_repr()?,
+            emission_ema: self.emission_ema.to_repr()?,
+            reserve_rate_votes: self.reserve_rate_votes.iter().cloned().collect(),
         })
     }
 
@@ -1143,7 +1272,6 @@ impl StableCodec for ChainLedgerSnapshot {
             height: repr.height,
             total_liquid_and_locked_supply_uqtn: repr.total_liquid_and_locked_supply_uqtn,
             cumulative_burned_uqtn: repr.cumulative_burned_uqtn,
-            cumulative_fiat_sponsor_burned_uqtn: repr.cumulative_fiat_sponsor_burned_uqtn,
             cumulative_slashed_uqtn: repr.cumulative_slashed_uqtn,
             accounts,
             delegations: repr.delegations,
@@ -1155,6 +1283,12 @@ impl StableCodec for ChainLedgerSnapshot {
             block_summaries,
             completed_receipts,
             pending_syscalls,
+            total_gas_supply: repr.total_gas_supply,
+            cumulative_gas_minted: repr.cumulative_gas_minted,
+            cumulative_gas_consumed: repr.cumulative_gas_consumed,
+            gas_rate: GasRateState::from_repr(repr.gas_rate)?,
+            emission_ema: EmissionEmaState::from_repr(repr.emission_ema)?,
+            reserve_rate_votes: repr.reserve_rate_votes.into_iter().collect(),
         })
     }
 }

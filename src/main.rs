@@ -241,8 +241,8 @@ fn run_quantumtrust_v4_simulation() {
             alice_init_cred,
             0,
             false,
-            25 * MICRO_QTN, // 50 weighted energy pts / 24h epoch
-            1 * MICRO_QTN,  // Covers mandatory 0.05 QTN vetKD floor burn
+            25 * MICRO_QTN, // Self-bonded PoS stake (does not mint free Gas under pure BME)
+            5 * MICRO_QTN,  // Liquid QTN to burn into prepaid Gas
         )
         .unwrap();
 
@@ -259,8 +259,8 @@ fn run_quantumtrust_v4_simulation() {
             },
             0,
             true,
-            50 * MICRO_QTN, // 100 weighted energy pts / 24h epoch (= 1 X.509 issuance)
-            10 * MICRO_QTN,
+            50 * MICRO_QTN, // Self-bonded PoS stake
+            10 * MICRO_QTN, // Liquid QTN to burn into prepaid Gas & transfers
         )
         .unwrap();
 
@@ -291,21 +291,49 @@ fn run_quantumtrust_v4_simulation() {
     );
     let (alice_tpk, alice_tsk) = generate_transport_keypair(&mut rng);
 
-    let mut b3_txs = vec![sign_passkey_tx(
-        alice_id,
-        "alice-iphone-es256",
-        1,
-        SystemPrimitivePayload::RotateOrAddPasskey {
-            new_cred: PasskeyCredential {
-                cred_id: "alice-passkey-cose49".into(),
-                alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                public_key_bytes: alice_pq_pk.into_bytes().to_vec().into(),
+    let mint_rate = chain.next_block_gas_mint_rate_uqtn();
+    let mut b3_txs = vec![
+        // Zero-soft-lock bootstrap: Alice has 0 Gas and auto-mints the 1 Gas tx fee inline!
+        sign_passkey_tx(
+            alice_id,
+            "alice-iphone-es256",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: alice_id,
+                gas_amount: 60,
+                max_burn_uqtn: 61 * mint_rate,
             },
-            enable_pq_lock: true,
-        },
-        None,
-        Some(&alice_p256_sk),
-    )];
+            None,
+            Some(&alice_p256_sk),
+        ),
+        sign_passkey_tx(
+            alice_id,
+            "alice-iphone-es256",
+            2,
+            SystemPrimitivePayload::RotateOrAddPasskey {
+                new_cred: PasskeyCredential {
+                    cred_id: "alice-passkey-cose49".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: alice_pq_pk.into_bytes().to_vec().into(),
+                },
+                enable_pq_lock: true,
+            },
+            None,
+            Some(&alice_p256_sk),
+        ),
+        sign_passkey_tx(
+            enterprise_id,
+            "cdn-hsm-cose49",
+            1,
+            SystemPrimitivePayload::BurnQtnForGas {
+                recipient: enterprise_id,
+                gas_amount: 370,
+                max_burn_uqtn: 371 * mint_rate,
+            },
+            Some(&ent_sk),
+            None,
+        ),
+    ];
     for k in 1..=3u64 {
         let dom = format!("node-{}.dmsg.net", k);
         let (sub_pk, _) = keygen_ml_dsa_65(&mut rng);
@@ -326,12 +354,13 @@ fn run_quantumtrust_v4_simulation() {
         b3_txs.push(sign_passkey_tx(
             enterprise_id,
             "cdn-hsm-cose49",
-            k,
+            k + 1,
             SystemPrimitivePayload::RequestThresholdX509Cert {
                 common_name: dom.clone(),
                 dns_sans: vec![dom],
                 subject_pk: sub_pk_bytes.into(),
                 dacme_attestations: atts,
+                shortlived: false,
             },
             Some(&ent_sk),
             None,
@@ -355,7 +384,7 @@ fn run_quantumtrust_v4_simulation() {
     let tx_unlock = sign_passkey_tx(
         alice_id,
         "alice-passkey-cose49",
-        2,
+        3,
         SystemPrimitivePayload::CallTimelockDerive {
             unlock_height: 5,
             ciphertext: sealed_ct.clone(),
@@ -374,7 +403,7 @@ fn run_quantumtrust_v4_simulation() {
     let tx_xfer = sign_passkey_tx(
         enterprise_id,
         "cdn-hsm-cose49",
-        4,
+        5,
         SystemPrimitivePayload::TransferQtn {
             to: alice_id,
             amount_uqtn: 2 * MICRO_QTN,
@@ -403,16 +432,17 @@ fn run_quantumtrust_v4_simulation() {
             ms
         );
         println!(
-            "  Txs: {} (Energy: {}, Burst: {}, {} pts) | Burned: {:.2} QTN (floor={:.2}, burst={:.2}) | Val: +{:.2} | Signers: +{:.2} | Receipts: {}",
+            "  Txs: {} | Gas: +{} minted / -{} used (rate={:.4}, floor={:.4} QTN/Gas) | Burned: {:.2} QTN | Val: +{:.2} | Signers: +{:.2} | Treas: +{:.2} | Ins: +{:.2} | Receipts: {}",
             blk.tx_count,
-            blk.energy_covered_txs,
-            blk.paid_burst_txs,
-            blk.total_energy_consumed,
+            blk.gas_minted,
+            blk.gas_consumed,
+            blk.gas_mint_rate_uqtn as f64 / 1e6,
+            blk.reserve_rate_uqtn as f64 / 1e6,
             blk.burned_uqtn as f64 / 1e6,
-            blk.floor_burned_uqtn as f64 / 1e6,
-            blk.burst_burned_uqtn as f64 / 1e6,
             blk.validator_pool_uqtn as f64 / 1e6,
             blk.signer_pool_uqtn as f64 / 1e6,
+            blk.treasury_pool_uqtn as f64 / 1e6,
+            blk.insurance_pool_uqtn as f64 / 1e6,
             blk.delivered_receipts.len()
         );
     }
@@ -430,7 +460,7 @@ fn run_quantumtrust_v4_simulation() {
             .unwrap();
 
     println!("\n------------------------------------------------------------------------------------------");
-    println!(" QuantumTrust v0.5.0 Sovereign PoS-BFT Ledger Audit (After Block #6)");
+    println!(" QuantumTrust v0.5.0 Sovereign PoS-BFT Ledger Audit (After Block #6 — Pure BME Gas)");
     println!("------------------------------------------------------------------------------------------");
     println!("  Alice ES256 COSE_Key CBOR     : {} B (RFC 9052 EC2 P-256)", alice_cose_key_len);
     println!("  Enforced System Syscall Scope : `{}` (ZK-proof verified)", enforced_scope);
@@ -439,10 +469,12 @@ fn run_quantumtrust_v4_simulation() {
         String::from_utf8_lossy(&decrypted_bid)
     );
     println!(
-        "  Alice (`pq_lock=true`)        : Bond = {:.2} QTN | Liquid = {:.2} QTN | RemEnergy = {} pts",
+        "  Alice (`pq_lock=true`)        : Bond = {:.2} QTN | Liquid = {:.2} QTN | Gas = {} (minted={}, received={})",
         chain.accounts[&alice_id].locked_bond_uqtn as f64 / 1e6,
         chain.accounts[&alice_id].liquid_uqtn as f64 / 1e6,
-        chain.accounts[&alice_id].available_energy_at(chain.height),
+        chain.accounts[&alice_id].total_gas(),
+        chain.accounts[&alice_id].minted_gas,
+        chain.accounts[&alice_id].received_gas,
     );
     println!(
         "  PoS L1 Validator Reward Pool  : {:.2} QTN (0% PoW electricity bleed)",
@@ -457,11 +489,27 @@ fn run_quantumtrust_v4_simulation() {
         chain.accounts[&chain.archive_pool_account].liquid_uqtn as f64 / 1e6
     );
     println!(
-        "  Cumulative QTN Burned         : {:.2} QTN (50% burst + 100% floor)",
+        "  WebTrust / Audit Treasury     : {:.2} QTN (7% pool, 10% hard cap)",
+        chain.accounts[&chain.treasury_pool_account].liquid_uqtn as f64 / 1e6
+    );
+    println!(
+        "  PKI Insurance Pool (5% cap)   : {:.2} QTN (cap {:.2} QTN)",
+        chain.accounts[&chain.insurance_pool_account].liquid_uqtn as f64 / 1e6,
+        chain.insurance_pool_cap_uqtn() as f64 / 1e6
+    );
+    println!(
+        "  Cumulative QTN Burned         : {:.2} QTN (100% pure-BME Gas mint burn + insurance overflow)",
         chain.cumulative_burned_uqtn as f64 / 1e6
     );
+    println!(
+        "  Gas Supply / Mint Rate        : {} unspent Gas | {:.4} QTN/Gas (r_reserve={:.4}, target={} Gas/window)",
+        chain.total_gas_supply,
+        chain.gas_rate.mint_rate_uqtn as f64 / 1e6,
+        chain.gas_rate.reserve_rate_uqtn as f64 / 1e6,
+        chain.gas_rate.target_gas_per_window,
+    );
     println!("  ZK-vetKD Ciphertext (packed)  : {} B | AggShare (packed): {} B", sealed_ct.compact_wire_bytes(), aggregated_share.compact_wire_bytes());
-    println!("  Min Bond Check Reference      : {:.0} QTN = 20 energy pts / 24h epoch", ACCOUNT_STAKE_BOND_UQTN as f64 / 1e6);
+    println!("  Min PoS Bond Reference        : {:.0} QTN (14-day cooldown; earns R_base, zero free Gas)", ACCOUNT_STAKE_BOND_UQTN as f64 / 1e6);
     println!("==========================================================================================");
 }
 

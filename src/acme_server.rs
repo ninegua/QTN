@@ -1,10 +1,10 @@
-//! QuantumTrust Network `v0.4.0` Unified Dual-Plane ACME v2 Gateway, Chain RPC & CBOR Persistence.
+//! QuantumTrust Network `v0.5.0` Unified Dual-Plane ACME v2 Gateway, Chain RPC & CBOR Persistence.
 //!
-//! ## Major `v0.4.0` Minimum-Usable-Loop Upgrades over `v0.3.0`
+//! ## Core Unified Devnet Loop Capabilities (`v0.5.0`)
 //! 1. **Single Source of Truth (`pub chain: QuantumTrustChain`)**: ACME issuance, revocation,
-//!    `PQ-ICCSA` lifecycle, and `PQ-vetKD` derivations directly settle proportional weighted `Quota`
-//!    energy, 50% burst burns, 100% mandatory floor burns, or **Web2 EAB Sponsor buyback-burns**
-//!    on the live PoS-BFT chain ledger — producing real `43-of-64` PQ-finalized blocks!
+//!    `PQ-ICCSA` lifecycle, and `PQ-vetKD` derivations directly settle pure-BME capacity-anchored
+//!    **`Gas`** (minted solely via 100% permanent `QTN` burns) or **Web2 EAB Sponsor on-demand
+//!    `QTN -> Gas` burns** on the live PoS-BFT chain ledger — producing real `43-of-64` PQ-finalized blocks!
 //! 2. **Dynamic Real UTC Clock (`time_util`)**: Eliminates all hardcoded certificate, CRL, and ARI
 //!    timestamps; computes dynamic **RFC 9773 ARI** renewal windows (with immediate renewal upon
 //!    revocation and `Retry-After: 21600`).
@@ -27,17 +27,21 @@
 //!    - Leaf X.509v3 **CDP** (`/pki/crl.pem`) and **AIA `caIssuers`** (`/pki/ica.pem`).
 //! 6. **Atomic Canonical CBOR Disk Persistence (`--data-dir`)**: Wires per-replica `fsync`ed WAL
 //!    tombstones (`wal/replica-{id}.wal`), `devnet_keys.cbor` (`0o600`), and `state.cbor` (`cbor2`).
-//! 7. **Chain Ledger RPC & Observability**: `/chain/status`, `/chain/account/{hex}`, `/chain/blocks`,
-//!    `/chain/block/{h}`, `/chain/receipt/{id}`, `/chain/audit/smt`, `POST /chain/tx` (CBOR & JSON),
+//! 7. **Chain Ledger RPC & Observability**: `/chain/status`, `/chain/reserve-votes`, `/chain/account/{id}`,
+//!    `/chain/blocks`, `/chain/block/{h}`, `/chain/receipt/{id}`, `/chain/audit/smt`, `POST /chain/tx` (CBOR & JSON),
 //!    `POST /chain/faucet` (devnet-only), `/pki/iccsa/revoke`, `/pki/iccsa/rotate`, `/metrics`.
 
 use crate::account_id::{canonicalize_public_key_bytes, parse_u128_nonce_str};
 use crate::chain_kernel::{
-    derive_account_id, AccountId, ChainLedgerSnapshot, CosePasskeyAlg, GatewayFeeReceipt,
-    PasskeyCredential, QuantumTrustChain, SignedPasskeyTx, ENERGY_COST_MTC_ENTRY,
-    ENERGY_COST_PQ_VETKD, ENERGY_COST_REVOCATION, ENERGY_COST_THRESHOLD_X509, FEE_MTC_ENTRY_UQTN,
-    FEE_PQ_VETKD_UQTN, FEE_REVOCATION_UQTN, FEE_THRESHOLD_X509_UQTN, FLOOR_BURN_VETKD_UQTN,
-    FLOOR_BURN_X509_UQTN, MICRO_QTN,
+    block_base_emission_uqtn, derive_account_id, AccountId, ChainLedgerSnapshot, CosePasskeyAlg,
+    GatewayFeeReceipt, PasskeyCredential, QuantumTrustChain, SignedPasskeyTx, BURN_RECYCLE_BPS,
+    EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
+    GAS_COST_MTC_SHORTLIVED, GAS_COST_PQ_VETKD, GAS_COST_REVOCATION, GAS_COST_THRESHOLD_X509,
+    GAS_COST_THRESHOLD_X509_SHORTLIVED, GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_UQTN,
+    INSURANCE_POOL_CAP_BPS, MAX_BLOCK_GAS, MAX_GAS_MINT_RATE_UQTN, MICRO_QTN,
+    MIN_GAS_MINT_RATE_UQTN, POOL_SHARE_ARCHIVE_BPS, POOL_SHARE_INSURANCE_BPS,
+    POOL_SHARE_SIGNER_BPS, POOL_SHARE_TREASURY_BPS, POOL_SHARE_VALIDATOR_BPS,
+    TAIL_BLOCK_REWARD_UQTN, TREASURY_POOL_MAX_BPS,
 };
 use crate::csr::{parse_and_verify_mldsa65_csr, verify_and_extract_x509_cert_serial_and_pk};
 use crate::fast_plane::{ConsensusBlockSignature, FastConsensusPlane, PqIccsaCredential};
@@ -119,9 +123,9 @@ pub struct GatewayConfig {
     /// Enables `POST /chain/faucet` on local devnets (disable on public/incentivized testnets!).
     pub devnet_faucet_enabled: bool,
     /// When `true` (default in devnet), newly created non-EAB ACME accounts receive a welcome
-    /// onboarding grant (`100 QTN` bond = `200 pt/24h` + `50 QTN` liquid) so Certbot/E2E still
-    /// exercise real `Quota` energy & `QTN` burns. Set `false` (`--strict-billing`) to require
-    /// manual funding via faucet/tx or valid EAB sponsor binding.
+    /// onboarding grant (`50 QTN` liquid + `1,000 Gas` minted by burning `QTN` at the active rate)
+    /// so Certbot/E2E exercise real pure-BME `Gas` consumption & `QTN` burns. Set `false`
+    /// (`--strict-billing`) to require manual funding via faucet/`burn-gas` or valid EAB sponsor binding.
     pub auto_fund_devnet_acme: bool,
     /// Registered Web2 Sponsor EAB HMAC-SHA256 keys (`kid -> raw secret bytes`).
     pub sponsor_eab_keys: BTreeMap<String, Vec<u8>>,
@@ -632,6 +636,8 @@ struct FaucetHttpRequest {
     add_bond_uqtn: u64,
     #[serde(default)]
     add_liquid_uqtn: u64,
+    #[serde(default)]
+    add_gas: u64,
 }
 
 /// Complete CBOR-serializable gateway + chain snapshot stored atomically at `<data_dir>/state.cbor`.
@@ -691,7 +697,7 @@ pub(crate) struct GatewayPersistentSnapshot {
 pub struct AcmeGatewayState {
     pub base_url: String,
     pub config: GatewayConfig,
-    /// **Single source of truth** for the PoS-BFT ledger, accounts, `Quota` energy, SMT-CT tree,
+    /// **Single source of truth** for the PoS-BFT ledger, accounts, pure-BME `Gas`, SMT-CT tree,
     /// `43-of-64` consensus plane, `13`-node P2P TCP cluster, `PQ-vetKD` MPK, and pre-sig stash!
     pub chain: QuantumTrustChain,
     /// Devnet Root CA committee kept in-process ONLY so `latest_mtc_tree_head` rolls automatically
@@ -1011,7 +1017,7 @@ pub fn start_networked_qtn_acme_cluster(
     (addr, st)
 }
 
-/// Launches the full `v0.4.0` Unified ACME v2 + 13-Node CBOR/`COSE_Sign1` P2P Cluster + Chain RPC.
+/// Launches the full `v0.5.0` Unified ACME v2 + 13-Node CBOR/`COSE_Sign1` P2P Cluster + Chain RPC.
 /// If `config.data_dir` is set, reloads keys, WAL tombstones, and canonical CBOR state snapshot!
 pub fn start_gateway_with_config(
     config: GatewayConfig,
@@ -1057,7 +1063,7 @@ pub fn start_gateway_with_config(
         if let Some(ref s) = loaded {
             if s.schema_version != STORAGE_SCHEMA_VERSION {
                 return Err(format!(
-                    "unsupported state.cbor schema_version {} (expected {}; clean --data-dir for v0.5.0 unified AccountId genesis)",
+                    "unsupported state.cbor schema_version {} (expected {}; clean --data-dir for pure-BME Gas genesis)",
                     s.schema_version, STORAGE_SCHEMA_VERSION
                 ));
             }
@@ -1731,7 +1737,9 @@ fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &QuantumTr
         "sponsorId": acct.sponsor_id,
         "chainLiquidUqtn": ledger.map(|a| a.liquid_uqtn).unwrap_or(0),
         "chainLockedBondUqtn": ledger.map(|a| a.locked_bond_uqtn).unwrap_or(0),
-        "chainAvailableEnergy": ledger.map(|a| a.available_energy_at(chain.height)).unwrap_or(0),
+        "chainMintedGas": ledger.map(|a| a.minted_gas).unwrap_or(0),
+        "chainReceivedGas": ledger.map(|a| a.received_gas).unwrap_or(0),
+        "chainTotalGas": ledger.map(|a| a.total_gas()).unwrap_or(0),
     })
 }
 
@@ -1764,6 +1772,7 @@ fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> 
         "isSystemReserved": a.account_id.is_system_reserved(),
         "systemId": a.account_id.as_system_u32(),
         "pqLock": a.pq_lock,
+        "isL2Signer": a.is_l2_signer,
         "keyEpoch": a.key_epoch,
         "txNonce": a.tx_nonce,
         "liquidUqtn": a.liquid_uqtn,
@@ -1772,11 +1781,11 @@ fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> 
         "delegatedInAsValidatorUqtn": chain.validator_delegated_stake_uqtn(acct_id),
         "unbondingUqtn": a.unbonding_uqtn,
         "unbondUnlockHeight": a.unbond_unlock_height,
-        "maxEpochEnergy": a.max_epoch_energy(),
-        "availableEnergy": a.available_energy_at(chain.height),
-        "lastEnergyEpoch": a.last_energy_epoch,
-        "energySpentInEpoch": a.energy_spent_in_epoch,
+        "mintedGas": a.minted_gas,
+        "receivedGas": a.received_gas,
+        "totalGas": a.total_gas(),
         "guardianAccount": a.guardian_account,
+        "reserveRateVoteUqtn": chain.reserve_rate_votes.get(acct_id),
         "credentials": creds,
         "delegations": dels,
     }))
@@ -1873,6 +1882,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 "vetKdPlane": "9-of-13 ZK-Bound Threshold MLWE-KEM (Q_C=2^52-4095, N=2560, JWS-authenticated)",
                 "cqrpMtcTreeHead": format!("{}/pki/mtc/tree-head", base_url),
                 "chainStatus": format!("{}/chain/status", base_url),
+                "reserveVotes": format!("{}/chain/reserve-votes", base_url),
             }
         }))
         .unwrap();
@@ -2172,9 +2182,30 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
              # HELP qtn_cumulative_burned_uqtn Total permanently burned micro-QTN\n\
              # TYPE qtn_cumulative_burned_uqtn counter\n\
              qtn_cumulative_burned_uqtn {}\n\
-             # HELP qtn_sponsor_burned_uqtn Web2 EAB sponsor buyback-burned micro-QTN\n\
-             # TYPE qtn_sponsor_burned_uqtn counter\n\
-             qtn_sponsor_burned_uqtn {}\n\
+             # HELP qtn_gas_mint_rate_uqtn Active pure-BME QTN-to-Gas burn rate (uQTN per 1 Gas)\n\
+             # TYPE qtn_gas_mint_rate_uqtn gauge\n\
+             qtn_gas_mint_rate_uqtn {}\n\
+             # HELP qtn_gas_reserve_rate_uqtn Active BFT validator-median reserve floor rate (uQTN per 1 Gas)\n\
+             # TYPE qtn_gas_reserve_rate_uqtn gauge\n\
+             qtn_gas_reserve_rate_uqtn {}\n\
+             # HELP qtn_base_block_reward_uqtn Current smooth exponential base block reward (uQTN)\n\
+             # TYPE qtn_base_block_reward_uqtn gauge\n\
+             qtn_base_block_reward_uqtn {}\n\
+             # HELP qtn_burn_recycled_per_block_uqtn Additional per-block reward from 30d EMA burn recycling (uQTN)\n\
+             # TYPE qtn_burn_recycled_per_block_uqtn gauge\n\
+             qtn_burn_recycled_per_block_uqtn {}\n\
+             # HELP qtn_ema_daily_burned_uqtn Smoothed 30-day EMA daily Gas-mint burned uQTN\n\
+             # TYPE qtn_ema_daily_burned_uqtn gauge\n\
+             qtn_ema_daily_burned_uqtn {}\n\
+             # HELP qtn_gas_supply_total Total unspent Gas supply (minted_gas + received_gas)\n\
+             # TYPE qtn_gas_supply_total gauge\n\
+             qtn_gas_supply_total {}\n\
+             # HELP qtn_gas_minted_total Cumulative Gas minted via QTN burn or devnet faucet\n\
+             # TYPE qtn_gas_minted_total counter\n\
+             qtn_gas_minted_total {}\n\
+             # HELP qtn_gas_consumed_total Cumulative Gas consumed across finalized blocks\n\
+             # TYPE qtn_gas_consumed_total counter\n\
+             qtn_gas_consumed_total {}\n\
              # HELP qtn_active_stake_uqtn Total actively bonded and delegated micro-QTN\n\
              # TYPE qtn_active_stake_uqtn gauge\n\
              qtn_active_stake_uqtn {}\n\
@@ -2201,7 +2232,14 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             st.metrics_presig_refills,
             st.chain.total_liquid_and_locked_supply_uqtn,
             st.chain.cumulative_burned_uqtn,
-            st.chain.cumulative_fiat_sponsor_burned_uqtn,
+            st.chain.gas_rate.mint_rate_uqtn,
+            st.chain.gas_rate.reserve_rate_uqtn,
+            block_base_emission_uqtn(st.chain.height.saturating_add(1)),
+            st.chain.emission_ema.per_block_recycle_uqtn(),
+            st.chain.emission_ema.ema_daily_burned_uqtn,
+            st.chain.total_gas_supply,
+            st.chain.cumulative_gas_minted,
+            st.chain.cumulative_gas_consumed,
             st.chain.total_active_stake_uqtn(),
             st.chain.accounts.len(),
             st.metrics_http_requests,
@@ -2226,6 +2264,77 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
     if req.method == "GET" && req.path == "/chain/status" {
         let st = shared_state.lock().unwrap();
         let c = &st.chain;
+        let vote_median = c.current_reserve_vote_median_uqtn();
+        let next_reserve = c.gas_rate.next_epoch_reserve_rate(vote_median);
+        let gas_json = json!({
+            "mintRateUqtn": c.gas_rate.mint_rate_uqtn,
+            "nextBlockMintRateUqtn": c.next_block_gas_mint_rate_uqtn(),
+            "projectedNextWindowRateUqtn": c.gas_rate.next_window_rate(c.total_gas_supply),
+            "reserveRateUqtn": c.gas_rate.reserve_rate_uqtn,
+            "currentVoteMedianUqtn": vote_median,
+            "projectedNextReserveRateUqtn": next_reserve,
+            "reserveEpoch": c.gas_rate.reserve_epoch,
+            "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
+            "reserveVoteCount": c.reserve_rate_votes.len(),
+            "minMintRateUqtn": MIN_GAS_MINT_RATE_UQTN,
+            "maxMintRateUqtn": MAX_GAS_MINT_RATE_UQTN,
+            "windowIndex": c.gas_rate.window_index,
+            "windowBlocks": GAS_RATE_WINDOW_BLOCKS,
+            "nextWindowHeight": (c.gas_rate.window_index + 1).saturating_mul(GAS_RATE_WINDOW_BLOCKS),
+            "targetGasPerWindow": c.gas_rate.target_gas_per_window,
+            "maxMintPerWindow": c.gas_rate.max_mint_per_window(),
+            "remainingMintCapacity": c.gas_rate.remaining_mint_capacity(),
+            "windowGasMinted": c.gas_rate.window_gas_minted,
+            "windowGasConsumed": c.gas_rate.window_gas_consumed,
+            "overhangBufferGas": c.gas_rate.overhang_buffer_gas(),
+            "overhangPressureGas": c.gas_rate.overhang_pressure_gas(c.total_gas_supply),
+            "overhangBrakeActive": c.total_gas_supply > c.gas_rate.overhang_buffer_gas(),
+            "totalGasSupply": c.total_gas_supply,
+            "cumulativeGasMinted": c.cumulative_gas_minted,
+            "cumulativeGasConsumed": c.cumulative_gas_consumed,
+            "maxBlockGas": MAX_BLOCK_GAS,
+            "costs": {
+                "lightState": GAS_COST_LIGHT_STATE,
+                "mtcShortlived": GAS_COST_MTC_SHORTLIVED,
+                "mtcEntry": GAS_COST_MTC_ENTRY,
+                "revocation": GAS_COST_REVOCATION,
+                "pqVetkd": GAS_COST_PQ_VETKD,
+                "thresholdX509Shortlived": GAS_COST_THRESHOLD_X509_SHORTLIVED,
+                "thresholdX509": GAS_COST_THRESHOLD_X509,
+            },
+        });
+        let emission_json = json!({
+            "baseBlockRewardUqtn": block_base_emission_uqtn(c.height.saturating_add(1)),
+            "burnRecycledPerBlockUqtn": c.emission_ema.per_block_recycle_uqtn(),
+            "initialBlockRewardUqtn": INITIAL_BLOCK_REWARD_UQTN,
+            "tailBlockRewardUqtn": TAIL_BLOCK_REWARD_UQTN,
+            "decayStepBlocks": EMISSION_DECAY_STEP_BLOCKS,
+            "burnRecycleBps": BURN_RECYCLE_BPS,
+            "emaDailyBurnedUqtn": c.emission_ema.ema_daily_burned_uqtn,
+            "epochBurnedUqtn": c.emission_ema.epoch_burned_uqtn,
+            "poolSharesBps": {
+                "validator": POOL_SHARE_VALIDATOR_BPS,
+                "signer": POOL_SHARE_SIGNER_BPS,
+                "archive": POOL_SHARE_ARCHIVE_BPS,
+                "treasury": POOL_SHARE_TREASURY_BPS,
+                "insurance": POOL_SHARE_INSURANCE_BPS,
+            },
+            "treasuryMaxBps": TREASURY_POOL_MAX_BPS,
+            "insuranceCapBps": INSURANCE_POOL_CAP_BPS,
+        });
+        let pools_json = json!({
+            "validatorProposerAccount": GATEWAY_PROPOSER_ACCOUNT,
+            "validatorProposerUqtn": c.accounts.get(&GATEWAY_PROPOSER_ACCOUNT).map(|a| a.liquid_uqtn).unwrap_or(0),
+            "signerPoolAccount": c.signer_pool_account,
+            "signerPoolUqtn": c.accounts.get(&c.signer_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+            "archivePoolAccount": c.archive_pool_account,
+            "archivePoolUqtn": c.accounts.get(&c.archive_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+            "insurancePoolAccount": c.insurance_pool_account,
+            "insurancePoolUqtn": c.accounts.get(&c.insurance_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+            "insurancePoolCapUqtn": c.insurance_pool_cap_uqtn(),
+            "treasuryPoolAccount": c.treasury_pool_account,
+            "treasuryPoolUqtn": c.accounts.get(&c.treasury_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+        });
         let body = serde_json::to_vec_pretty(&json!({
             "version": "0.5.0-devnet-prototype",
             "chainId": c.chain_id,
@@ -2235,27 +2344,17 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             "mtcWindowId": st.mtc_window_id,
             "totalSupplyUqtn": c.total_liquid_and_locked_supply_uqtn,
             "cumulativeBurnedUqtn": c.cumulative_burned_uqtn,
-            "cumulativeFiatSponsorBurnedUqtn": c.cumulative_fiat_sponsor_burned_uqtn,
             "cumulativeSlashedUqtn": c.cumulative_slashed_uqtn,
             "totalActiveStakeUqtn": c.total_active_stake_uqtn(),
+            "gas": gas_json,
+            "emission": emission_json,
             "accountCount": c.accounts.len(),
             "acmeAccountCount": st.accounts.len(),
             "availablePreSigBundles": c.public_bundle_queue.len(),
             "nextBundleId": c.next_bundle_id,
             "pendingSyscalls": c.pending_syscalls.len(),
             "completedReceipts": c.completed_receipts.len(),
-            "pools": {
-                "validatorProposerAccount": GATEWAY_PROPOSER_ACCOUNT,
-                "validatorProposerUqtn": c.accounts.get(&GATEWAY_PROPOSER_ACCOUNT).map(|a| a.liquid_uqtn).unwrap_or(0),
-                "signerPoolAccount": c.signer_pool_account,
-                "signerPoolUqtn": c.accounts.get(&c.signer_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
-                "archivePoolAccount": c.archive_pool_account,
-                "archivePoolUqtn": c.accounts.get(&c.archive_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
-                "insurancePoolAccount": c.insurance_pool_account,
-                "insurancePoolUqtn": c.accounts.get(&c.insurance_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
-                "treasuryPoolAccount": AccountId::TREASURY_POOL,
-                "treasuryPoolUqtn": c.accounts.get(&AccountId::TREASURY_POOL).map(|a| a.liquid_uqtn).unwrap_or(0),
-            },
+            "pools": pools_json,
             "sponsorAccounts": st.sponsor_accounts,
             "config": {
                 "persistentDataDir": st.config.data_dir.is_some(),
@@ -2264,6 +2363,38 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 "allowLoopbackHttp01": st.config.allow_loopback_http01,
                 "dns01Enabled": st.config.dns_resolver.is_some(),
             }
+        }))
+        .unwrap();
+        write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/chain/reserve-votes" {
+        let st = shared_state.lock().unwrap();
+        let c = &st.chain;
+        let vote_median = c.current_reserve_vote_median_uqtn();
+        let next_reserve = c.gas_rate.next_epoch_reserve_rate(vote_median);
+        let votes: Vec<Value> = c
+            .reserve_rate_votes
+            .iter()
+            .map(|(validator, &vote_uqtn)| {
+                json!({
+                    "validator": validator,
+                    "voteUqtn": vote_uqtn,
+                    "effectiveStakeUqtn": c.effective_validator_stake_uqtn(validator),
+                })
+            })
+            .collect();
+        let body = serde_json::to_vec_pretty(&json!({
+            "reserveRateUqtn": c.gas_rate.reserve_rate_uqtn,
+            "reserveEpoch": c.gas_rate.reserve_epoch,
+            "nextReserveEpochHeight": (c.gas_rate.reserve_epoch + 1).saturating_mul(EPOCH_BLOCKS),
+            "currentVoteMedianUqtn": vote_median,
+            "projectedNextReserveRateUqtn": next_reserve,
+            "minMintRateUqtn": MIN_GAS_MINT_RATE_UQTN,
+            "maxMintRateUqtn": MAX_GAS_MINT_RATE_UQTN,
+            "voteCount": votes.len(),
+            "votes": votes,
         }))
         .unwrap();
         write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
@@ -2486,6 +2617,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             freq.pq_lock,
             freq.add_bond_uqtn,
             freq.add_liquid_uqtn,
+            freq.add_gas,
         ) {
             Ok(_) => {
                 st.persist_snapshot();
@@ -2661,9 +2793,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             GATEWAY_PROPOSER_ACCOUNT,
             acct.account_id,
             sponsor,
-            ENERGY_COST_MTC_ENTRY,
-            FEE_MTC_ENTRY_UQTN,
-            0,
+            GAS_COST_MTC_ENTRY,
             &note,
         );
         if let Err(e) = fee_res {
@@ -2755,9 +2885,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             GATEWAY_PROPOSER_ACCOUNT,
             acct.account_id,
             sponsor,
-            ENERGY_COST_REVOCATION,
-            FEE_REVOCATION_UQTN,
-            0,
+            GAS_COST_REVOCATION,
             &format!("iccsa-revoke:{}", rreq.identity_uri),
         ) {
             Ok(v) => v,
@@ -2845,9 +2973,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     GATEWAY_PROPOSER_ACCOUNT,
                     acct.account_id,
                     sponsor,
-                    ENERGY_COST_PQ_VETKD,
-                    FEE_PQ_VETKD_UQTN,
-                    FLOOR_BURN_VETKD_UQTN,
+                    GAS_COST_PQ_VETKD,
                     &format!("vetkd-derive:{}", vreq.identity_suffix),
                 ) {
                     send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
@@ -3102,10 +3228,20 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 return;
             }
         } else {
-            let (init_bond, init_liquid) = if sponsor_id.is_none() && st.config.auto_fund_devnet_acme {
-                (100 * MICRO_QTN, 50 * MICRO_QTN) // 200 energy pt/24h + 50 QTN liquid for devnet UX
+            let auto_fund = sponsor_id.is_none() && st.config.auto_fund_devnet_acme;
+            let welcome_gas = 1_000u64;
+            let gas_burn_seed = if auto_fund {
+                st.chain
+                    .gas_rate
+                    .quote_burn_uqtn(welcome_gas)
+                    .unwrap_or(0)
             } else {
-                (0, 0)
+                0
+            };
+            let init_liquid = if auto_fund {
+                (50 * MICRO_QTN).saturating_add(gas_burn_seed)
+            } else {
+                0
             };
             let cid = "acme-1".to_string();
             if let Err(e) = st.chain.register_derived_account(
@@ -3117,7 +3253,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 },
                 derivation_nonce,
                 false,
-                init_bond,
+                0,
                 init_liquid,
             ) {
                 send_acme_problem(
@@ -3128,6 +3264,12 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     &e,
                 );
                 return;
+            }
+            if auto_fund {
+                // Mint 1,000 prepaid Gas via a real 100%-burn BME conversion for seamless devnet ACME UX.
+                let _ = st
+                    .chain
+                    .mint_gas_by_burning_qtn(acct_id, acct_id, welcome_gas, gas_burn_seed);
             }
             cid
         };
@@ -4038,13 +4180,16 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
 
         // Pre-check billing & settle block BEFORE consuming a pre-signature bundle!
         let sponsor = st.resolve_sponsor(&acct);
+        let finalize_gas = if order.profile_name == "shortlived" {
+            GAS_COST_THRESHOLD_X509_SHORTLIVED
+        } else {
+            GAS_COST_THRESHOLD_X509
+        };
         let fee_rcpt: GatewayFeeReceipt = match st.chain.settle_gateway_operation(
             GATEWAY_PROPOSER_ACCOUNT,
             acct.account_id,
             sponsor,
-            ENERGY_COST_THRESHOLD_X509,
-            FEE_THRESHOLD_X509_UQTN,
-            FLOOR_BURN_X509_UQTN,
+            finalize_gas,
             &format!("acme-finalize:{}:{}", order.profile_name, ord_domains.join(",")),
         ) {
             Ok((_, r)) => r,
@@ -4294,9 +4439,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 GATEWAY_PROPOSER_ACCOUNT,
                 owner_id,
                 sponsor,
-                ENERGY_COST_REVOCATION,
-                FEE_REVOCATION_UQTN,
-                0,
+                GAS_COST_REVOCATION,
                 &format!("acme-revoke:{}", hex::encode(&serial_be)),
             );
             if res.is_err() {
@@ -4305,8 +4448,6 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     GATEWAY_PROPOSER_ACCOUNT,
                     owner_id,
                     None,
-                    0,
-                    0,
                     0,
                     &format!("acme-emergency-revoke:{}", hex::encode(&serial_be)),
                 );

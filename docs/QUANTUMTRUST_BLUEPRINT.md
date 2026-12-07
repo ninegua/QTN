@@ -1,14 +1,14 @@
-# QuantumTrust Network Protocol, Cryptography & Tokenomics Specification (`v0.4.0`)
+# QuantumTrust Network Protocol, Cryptography & Tokenomics Specification (`v0.5.0`)
 
 **[English](QUANTUMTRUST_BLUEPRINT.md) | [简体中文](QUANTUMTRUST_BLUEPRINT.zh-CN.md)** · [User Guide](USER_GUIDE.md) · [API Reference](API_REFERENCE.md)
 
-> **Maturity Status**: `qtn-core v0.4.0` is a **persistent single-host Devnet prototype**, NOT production mainnet software. Sections below explicitly distinguish between *(i) implemented in v0.4.0*, *(ii) simulated ideal-functionality boundaries*, and *(iii) mainnet launch prerequisites*.
+> **Maturity Status**: `qtn-core v0.5.0` is a **persistent single-host Devnet prototype**, NOT production mainnet software. Sections below explicitly distinguish between *(i) implemented in v0.5.0*, *(ii) simulated ideal-functionality boundaries*, and *(iii) mainnet launch prerequisites*.
 
 - **Canonical Domain & DNS `CAA` Identity**: `quantumtrust.network` (`0 issue "quantumtrust.network"`)
 - **Official Repository**: `https://github.com/quantumtrust-network/qtn-core`
 - **Authority Distinguished Names**: `O=QuantumTrust Authority, CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`
 - **Core Standards**: NIST **FIPS 204** (`ML-DSA-65`), IETF **RFC 9881** (X.509 ML-DSA), IETF **RFC 9964** (ML-DSA for JOSE/COSE, `COSE -49`, `kty: AKP`), IETF **RFC 9052 / 9053** (`COSE_Sign1` / `COSE_Key`), IETF **RFC 8949** (CBOR), IETF **RFC 8555** (ACME v2), IETF **RFC 9773** (ARI)
-- **Native Assets**: Sovereign Token **`QTN`** + **Sybil-Invariant Proportional Weighted `Quota` Energy**
+- **Native Assets**: Sovereign Token **`QTN`** + **Pure-BME Capacity-Anchored One-Hop `Gas`** (`minted_gas` + `received_gas`, unidirectional `QTN` burn-and-mint, non-redeemable, symmetric across all accounts)
 
 ---
 
@@ -44,55 +44,120 @@ Following Chrome's December 2026 announcement distrusting ECDSA `P-256` CA keys 
 
 ---
 
-## 2. Self-Sustaining PoS-BFT Tokenomics (`QTN` + Proportional `Quota`)
+## 2. E-RoT (Equilibrium Root-of-Trust) PoS-BFT Tokenomics (`QTN` + Pure-BME `Gas`)
 
 ### 2.1 Core Self-Sustainability Principle
 
 Token inflation is **subsidy, not revenue**. Long-term self-sustainability requires:
 
-$$\text{External Paid Demand (Fiat / USDC} \rightarrow \text{QTN Buyback \& Burn)} > \text{Validator / HSM / Bandwidth / Audit Opex}$$
+$$\text{External Paid Demand (Fiat / USDC} \rightarrow \text{QTN Buyback \& Burn for Gas)} > \text{Validator / HSM / Bandwidth / Audit Opex}$$
 
 Ordinary public DV TLS certificates are commoditized to zero price by Let's Encrypt. QuantumTrust's external revenue therefore comes from **three layered sources** plus a frictionless Web2 billing gateway:
 
 1. **High-Frequency Machine Identity & Anti-Censorship PKI**: AI Agent credentials (`PQ-ICCSA`), multi-cloud mTLS, code signing, S/MIME, IoT, Web3 infrastructure.
 2. **Universal On-Chain Post-Quantum Confidentiality (`sys::pq_vetkd`)**: Seedless Passkey vault recovery, timelock / MEV-resistant mempools, sealed-bid auctions, confidential AI weights & data marketplaces — workloads a centralized CA/KMS **cannot** credibly serve due to single-point decryption risk.
 3. **CQRP Witness / Cosigning-as-a-Service**: Providing independent decentralized post-quantum MTC transparency mirroring and cosigning for external CAs.
-4. **Web2 Sponsor / Relayer UX**: Standard `certbot`/`caddy` clients pay via fiat/card/USDC (or developer gas sponsorship) with **zero manual crypto UX**; sponsors settle on-chain by buying and permanently burning `QTN` (`record_fiat_sponsor_burn`).
+4. **Protocol-Level Fiat / USDC Decoupling**: The on-chain protocol has **no fiat/USDC logic and no privileged `Sponsor` role**. External demand enters via two clean paths:
+   - **Self-Serve (Crypto-Native)**: Users buy `QTN` with USDC on exchanges/DEXs and call `BurnQtnForGas` on-chain to mint `minted_gas`.
+   - **Web2 Sponsor / Reseller (Off-Chain Billing)**: Any permissionless account may accept fiat/card/invoice off-chain, purchase `QTN`, and immediately call `BurnQtnForGas` for a customer (locking both `QTN` price and `mint_rate_uqtn` at order time) or sponsor ACME gateway calls via RFC 8555 EAB (`HS256`). Order cancellations, refunds, and chargeback controls live off-chain; for voluntary refunds, a user can send unused `minted_gas` back via one-hop `TransferGas` (landing in `sponsor.received_gas`, which the Sponsor consumes directly on its own transactions or EAB gateway orders).
 
-### 2.2 Removing PoW Bleed → Service-Staked PoS-BFT
+### 2.2 Genesis Allocation, Smooth Exponential Emission & Five-Pool Split
 
-In `v0.2.1`, a PoW seal siphoned **40%** of block rewards to miners who neither ran HSMs, performed dACME domain validation, nor archived the MTC tree — creating pure structural sell pressure. `v0.3.0` removes PoW completely in favor of **Service-Staked PoS-BFT**:
+In `v0.2.1`, a PoW seal siphoned **40%** of block rewards to miners who neither ran HSMs, performed dACME domain validation, nor archived the MTC tree — creating pure structural sell pressure. `v0.5.0` implements the **E-RoT (Equilibrium Root-of-Trust)** Service-Staked PoS-BFT model, removing direct fee splits so validators have zero incentive to self-spam or fabricate congestion:
 
-- **Base Emission Schedule**: `R_base(0) = 8.0 QTN/block`, halving every `31,536,000` blocks (~2 years at 2s/block) down to a perpetual tail floor of **`1.0 QTN/block`**.
-- **Fee Burn**:
-  - **50%** of all paid burst fees (`F_burst`) are permanently burned (EIP-1559 anti-self-dealing).
-  - **100%** of mandatory heavy-syscall floor burns (`F_floor`) are permanently burned.
-  - Conservation invariant per block: `Supply(h) = Supply(h - 1) + R_base(h) - (0.5 * F_burst(h) + F_floor(h))`.
-- **Distributable Pool Split** (`R_base(h) + 0.5 * F_burst(h)`):
-  - **40% — L1 PoS Validators & Multi-Vantage dACME Attestors** (block finality + global multi-ASN HTTP-01/DNS-01/CAA verification).
-  - **45% — L2 Threshold / HSM Signer Pool** (Root/Issuing CA signing + `PQ-vetKD` share derivation).
+- **Mainnet Reference Genesis Supply** (`MAINNET_GENESIS_SUPPLY_UQTN = 100,000,000 QTN`; devnet `QuantumTrustChain::new()` still starts at `0` for clean tests):
+
+| Allocation | Share | Amount (`QTN`) | Constant & Vesting Notes |
+| :--- | :---: | :---: | :--- |
+| Ecosystem, dev grants & mirror cold-start | **35%** | `35,000,000` | `GENESIS_ALLOC_ECOSYSTEM_BPS = 3_500` |
+| Non-profit `QuantumTrust Authority` | **20%** | `20,000,000` | `GENESIS_ALLOC_FOUNDATION_BPS = 2_000` (Track A WebTrust/ETSI/CCADB governance) |
+| Core contributors | **18%** | `18,000,000` | `GENESIS_ALLOC_TEAM_BPS = 1_800` (1y cliff + 4y linear) |
+| Early infrastructure & strategic supporters | **15%** | `15,000,000` | `GENESIS_ALLOC_SUPPORTERS_BPS = 1_500` (1y cliff + 3y linear) |
+| Initial liquidity | **7%** | `7,000,000` | `GENESIS_ALLOC_LIQUIDITY_BPS = 700` |
+| `INSURANCE_POOL` day-one seed | **5%** | `5,000,000` | `GENESIS_ALLOC_INSURANCE_SEED_BPS = 500` (hits 5% reserve cap from day one) |
+
+- **Smooth Exponential Emission (Zero Cliff Halvings, No Hard Cap — Dynamic "Burn vs Low Tail")**:
+  - Replaces 2-year cliff halvings with deterministic pure-integer 30-day exponential decay (`2s/block`, `15,768,000` blocks/yr, `EMISSION_DECAY_STEP_BLOCKS = 1,296,000` blocks, `EMISSION_DECAY_STEP_MUL = 977_469_294 / 10^9`, half-life $T_{1/2} \approx 2.5$ years):
+    $$R_{\text{base}}(h) = R_{\text{tail}} + \left\lfloor (R_{\text{init}} - R_{\text{tail}}) \cdot \left(\frac{977{,}469{,}294}{10^9}\right)^{\lfloor h / 1{,}296{,}000 \rfloor} \right\rfloor$$
+  - `R_init = 1.50 QTN/block` (`1_500_000 uQTN`), perpetual tail floor **`R_tail = 0.25 QTN/block`** (`250_000 uQTN` = **`3.942M QTN/yr`**).
+  - Exact block-level zero-burn baseline supply schedule (`S₀ = 100M QTN`):
+
+| Year | Annual Base Emission | Year-End Total Supply (0 Burn) | Annual Inflation |
+| :---: | :---: | :---: | :---: |
+| Y1 | `+21.35M` | `121.35M` | `21.35%` |
+| Y2 | `+17.14M` | `138.49M` | `14.12%` |
+| Y3 | `+13.94M` | `152.43M` | `10.07%` |
+| Y4 | `+11.52M` | `163.95M` | `7.56%` |
+| Y5 | `+9.69M` | `173.64M` | `5.91%` |
+| Y6 | `+8.30M` | `181.93M` | `4.78%` |
+| Y8 | `+6.44M` | `195.61M` | `3.41%` |
+| Y10 | `+5.38M` | `206.83M` | `2.67%` |
+| Y15 | `+4.30M` | `229.91M` | `1.91%` |
+| Y20 | `+4.03M` | `250.46M` | `1.64%` |
+
+  - No artificial hard cap (preventing long-run security budget collapse); supply is dynamically bounded by **"burn vs low tail"**. Under high demand (`50M QTN/yr` burned, `α = 25%` recycling `12.50M` + `3.942M` tail = `16.442M` total operator payout), net supply change is **`-33.558M QTN/yr`** (strongly deflationary).
+
+- **Demand-Elastic Burn Recycling (30-Day EMA, `α = 25%`)**:
+  - `EmissionEmaState` updates once per 24h epoch (`EPOCH_BLOCKS = 43,200` blocks): $\text{EMA}_t = \lfloor (29 \cdot \text{EMA}_{t-1} + B_{\text{epoch}}) / 30 \rfloor$, where $B_{\text{epoch}}$ counts **only `gas_mint_burned_uqtn`** (excluding insurance overflow auto-burns).
+  - Each block releases `burn_recycled_uqtn = floor(ema_daily_burned_uqtn × 2_500 / (10_000 × 43_200))` (`BURN_RECYCLE_BPS = 2_500`). Because **75% is permanently net-burned** and the remaining 25% is smoothed over 30 days across all five pools, self-dealing wash burns are strictly unprofitable.
+
+- **Dual Conservation Invariants**:
+  - `gas_mint_burned_uqtn = gas_minted × gas_mint_rate_uqtn` is **100% permanently burned**, with **zero reverse `Gas → QTN` redemption**.
+  - `burned_uqtn = gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`.
+  - `QTN` supply conservation: `Supply(h) = Supply(h - 1) + R_base(h) + burn_recycled_uqtn(h) - burned_uqtn(h)` (plus 50% of any slashing event).
+  - `Gas` supply conservation: `TotalGas(h) = TotalGas(h - 1) + gas_minted(h) - gas_consumed(h) = Σ (a.minted_gas + a.received_gas)`.
+
+- **Five-Pool Proof-of-Service Split (`35 / 40 / 15 / 7 / 3`)** (distributing `R_base(h) + burn_recycled_uqtn(h)`):
+  - **35% — L1 PoS Validators & Multi-Vantage dACME Attestors** (block finality + global multi-ASN HTTP-01/DNS-01/CAA verification).
+  - **40% — L2 Threshold / HSM Signer Pool** (Root/Issuing CA signing + `PQ-vetKD` share derivation).
   - **15% — MTC-CT Archive & Independent Mirror Cosigner Pool** (state availability, proofs, cosignatures).
-- **Crypto-Economic Slashing & Insurance Pool**: Equivocation, unauthorized issuance, or malicious threshold shares slash bonded `QTN`: **50% permanently burned**, **50% credited to the on-chain PKI Misissuance Insurance Pool**.
+  - **7% — Compliance & Audit Treasury (`TREASURY_POOL`)** (hard-capped at `TREASURY_POOL_MAX_BPS = 1_000` = `10%`; funds Track A WebTrust/ETSI audits and HSM operations).
+  - **3% — PKI Misissuance Insurance Pool (`INSURANCE_POOL`)** (capped at `INSURANCE_POOL_CAP_BPS = 500` = **`5%` of total supply**; **excess is automatically permanently burned** as `insurance_overflow_burned_uqtn` and excluded from EMA recycling).
 
-### 2.3 Sybil-Invariant Proportional Weighted `Quota` Energy
+- **Risk-Symmetric Tiered Staking (No veToken Bribery)**:
+  - Self-bonded (`locked_bond_uqtn`) and delegated (`delegated_uqtn`) stake secure consensus, Proof-of-Service payouts, and slashing collateral — **they do NOT mint free `Gas`**.
+  - **L1 Validator / Delegation unbonding**: **14-day cooldown** (`UNBOND_COOLDOWN_BLOCKS = 604,800` blocks).
+  - **L2 Threshold-HSM Signer unbonding**: accounts with `AccountState.is_l2_signer = true` (reference minimum bond `MIN_L2_SIGNER_BOND_UQTN = 100 QTN`) enforce a **28-day cooldown** (`L2_SIGNER_UNBOND_COOLDOWN_BLOCKS = 1,209,600` blocks) to cover misissuance detection and forensic audits; subsequent undelegations use `max()` so an active 28-day lock can never be shortened.
+  - **Operator Soft Cap & Anti-Bribery**: `OPERATOR_REWARD_CAP_BPS = 1_500` (`15%` soft per-operator cap); **veToken vote-escrow bribery is explicitly rejected** so public root-of-trust governance cannot be captured by mercenary liquidity.
+  - **Slashing**: equivocation, unauthorized issuance, or malicious threshold shares slash bonded `QTN`: **50% permanently burned**, **50% credited to `INSURANCE_POOL`**.
 
-`v0.2.1`'s fixed `1 Quota / block` per `10 QTN` bond was exploitable (splitting `1,000 QTN` into `100` accounts yielded `100` free `ML-DSA-65` X.509 signatures *every 2 seconds*, driving `QTN` fee burns to zero). `v0.3.0` replaces it with a **strictly linear, resource-weighted energy pool**:
+### 2.3 Dual-Layer Zero-Oracle Pure-BME `Gas` & One-Hop Transfer
 
-$$E_{\max}(u) = \left\lfloor \frac{B_{\text{bond}}(u)}{1\text{ QTN}} \right\rfloor \times 2 \quad \text{points per 24h epoch } (43{,}200 \text{ blocks})$$
+> **Semantic Definition**: QuantumTrust **`Gas`** is neither an Ethereum auctioned compute counter (`gas × gasPrice`) nor a fiat-pegged stablecoin. It is an **in-protocol prepaid, non-redeemable fuel balance** where **`1 Gas`** is strictly anchored to **1 unit of standard lightweight state / signing capacity**, avoiding both external fiat oracles and stablecoin regulatory exposure.
 
-- **1× Sybil Invariance**: Splitting `100 QTN` into `10 × 10 QTN` accounts produces `10 × 20 = 200` points — identical to a single `100 QTN` account (`200` points).
-- **14-Day Unbonding Cooldown** (`604,800` blocks): Initiating unbond immediately stops energy accrual; funds remain locked for 14 days so "free" energy reflects real capital opportunity cost.
-- **Weighted Cost Matrix**:
+- **No Free Renewable Quotas**: Every on-chain transaction and gateway operation consumes prepaid `Gas`, giving strict Sybil neutrality automatically.
+- **Unidirectional Burn + Symmetric One-Hop Transfer (`minted_gas` + `received_gas`)**:
+  - `BurnQtnForGas { recipient, gas_amount, max_burn_uqtn }` permanently burns `QTN` into `recipient.minted_gas`; **reverse `Gas → QTN` conversion does not exist** (eliminating algorithmic-stablecoin death spirals).
+  - Every `AccountId` shares identical rights (**zero privileged `Sponsor` role**) via two `u64` balances:
+    - **`minted_gas`** (1-hop transferable): Credited directly by `BurnQtnForGas` (self or third-party). Spendable, or transferable **once** via `TransferGas { to, amount }`.
+    - **`received_gas`** (0-hop, consume-only): Credited by `TransferGas`. **Cannot be re-transferred** (blocking AMM / DEX / CEX multi-hop secondary markets), while supporting voluntary **order refunds back to a Sponsor** and **account migrations**.
+  - **Spend Priority**: All transactions and gateway settlements **consume `received_gas` first**, then `minted_gas`.
+  - **Zero-Soft-Lock Bootstrap**: When `sender.total_gas() == 0`, `BurnQtnForGas` automatically mints and consumes the `1 Gas` execution fee inline (included in `max_burn_uqtn`), ensuring `QTN`-funded accounts can never get stuck at `0 Gas`.
+- **Security-Aligned Signing-Capacity Cost Matrix** (per-block cap `MAX_BLOCK_GAS = 10,000 Gas`; incentivizes 7d short-lived certs and makes **revocation free**):
 
-| Operation | Energy Cost (`pt`) | Burst Fee (`QTN`, 50% burn) | Mandatory Floor Burn (`QTN`, 100% burn) |
-| :--- | :---: | :---: | :---: |
-| Light state (`TransferQtn`, Passkey rotation, unbond) | `1` | `0.05` | `0.00` |
-| MTC leaf registration (`RegisterMtcCert`) | `5` | `0.10` | `0.00` |
-| Emergency revocation (`RevokeCert`) | `10` | `0.20` | `0.00` |
-| `sys::pq_vetkd_derive` (`CallAppVaultDerive` / `CallTimelockDerive`) | `50` | `0.50` | **`0.05`** |
-| `9-of-13` Threshold X.509 issuance (`RequestThresholdX509Cert`) | `100` | `1.00` | **`0.10`** |
+| Operation | `Gas` Cost | Notes |
+| :--- | :---: | :--- |
+| Light state (`TransferQtn`, `TransferGas`, `SetReserveGasRateVote`, Passkey rotate/revoke, register account, bond/delegate/unbond, `BurnQtnForGas`) | **`1`** | `BurnQtnForGas` inline-mints `1 Gas` fee when `sender.total_gas() == 0` |
+| MTC 7-day short-lived registration (`RegisterMtcCert { shortlived: true }`) | **`2`** | Encourages Chrome CQRP short-lived automated rotation |
+| MTC 90-day / `PQ-ICCSA` register or rotate (`RegisterMtcCert { shortlived: false }`) | **`5`** | Compact Merkle transparency log write |
+| **Certificate / ACME / `PQ-ICCSA` revocation (`RevokeCert`)** | **`0`** | **Prepaid at issuance — never blocks emergency revocation even at `0 Gas`!** |
+| `sys::pq_vetkd_derive` (`CallAppVaultDerive` / `CallTimelockDerive`) | **`50`** | `9-of-13` ZK-bound threshold MLWE-KEM derivation |
+| `9-of-13` Threshold X.509 7-day short-lived (`shortlived: true`) | **`80`** | `shortlived` ACME profile / on-chain issuance (`33%` discount vs 90d) |
+| `9-of-13` Threshold X.509 90-day (`shortlived: false`) | **`120`** | Multi-vantage dACME quorum + `9-of-13` `ML-DSA-65` signature + prepaid revoke |
 
-*(Note: Production mainnet may further scale `E_max(u)` dynamically against a capped global epoch budget `E_global * B(u) / sum(B)` tied to actual HSM pre-signature throughput.)*
+- **Dual-Layer Zero-Oracle Dynamic Rate Controller (`GasRateState`)** (100% deterministic integer arithmetic, zero floats, zero external fiat oracles):
+  1. **Lower Floor `r_reserve` (`reserve_rate_uqtn`, prevents 35h cold-start floor collapse)**:
+     - Genesis default `10,000 uQTN/Gas` (`0.01 QTN/Gas`), hard bounds `[100, 10_000_000] uQTN`.
+     - Active validators (`effective_stake = locked_bond + delegated_in > 0`) submit **Passkey-signed `SetReserveGasRateVote { reserve_rate_uqtn }`** on-chain transactions. Votes aggregate via a **BFT stake-weighted 50% median** (resisting `< 1/3` Byzantine extreme outlier votes), applied once per 24h epoch (`43,200` blocks) clamped to **`±12.5%`**.
+     - **Mobile Operator App Ready**: Operators never need SSH access or daemon restarts — a mobile client with FaceID/TouchID Passkey signing reads `GET /chain/status` and `GET /chain/reserve-votes` and submits `SetReserveGasRateVote` directly (CLI equivalent: `qtn-cli tx set-reserve-rate --rate <QTN>`).
+  2. **Upper Stock-Flow Dual-Pressure Layer (defeats exact-target silent hoarding)**:
+     - Settles every `GAS_RATE_WINDOW_BLOCKS = 1,800` blocks (~1 hour); genesis `DEFAULT_TARGET_GAS_PER_WINDOW = 10,000 Gas/h` (`2×` per-window mint cap = `20,000 Gas`).
+     - Adds an **unspent stock-pressure term** above overhang buffer `24 × C_target`:
+       $$P_{\text{stock}} = \begin{cases} 0 & \text{if } \text{TotalGas} \le 24 \cdot C_{\text{target}} \\ \max\left(1, \left\lfloor \dfrac{\text{TotalGas} - 24 \cdot C_{\text{target}}}{8} \right\rfloor\right) & \text{if } \text{TotalGas} > 24 \cdot C_{\text{target}} \end{cases}$$
+       $$D_{\text{eff}} = \max(G_{\text{mint}}, G_{\text{used}}) + P_{\text{stock}}$$
+     - **$D_{\text{eff}} > C_{\text{target}}$**: raises `mint_rate_uqtn` by up to **`+12.5%`** per window. Even silent hoarding at exactly `G_mint == C_target` with zero consumption over 7 days drives `mint_rate_uqtn` up to `MAX_GAS_MINT_RATE_UQTN` (`10.0 QTN/Gas`, >30,000× cost amplification).
+     - **$D_{\text{eff}} < C_{\text{target}}$**: lowers `mint_rate_uqtn` by up to **`-12.5%`** per window **only if** $\text{TotalGas} \le 24 \cdot C_{\text{target}}$, and **never below `reserve_rate_uqtn`**.
+  3. **State-Root Commitment**: `block_state_root` (`QTN-BLOCK-STATE-ROOT-V6|`) commits to `total_gas_supply`, `gas_mint_rate_uqtn`, and `reserve_rate_uqtn`; `verify_finalized_block()` verifies `gas_mint_burned_uqtn == gas_minted × gas_mint_rate_uqtn`, `burned_uqtn == gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`, `gas_mint_rate_uqtn >= reserve_rate_uqtn`, and exact five-pool conservation.
 
 ---
 
@@ -119,7 +184,7 @@ Estimates below use the standard core-SVP BKZ primal uSVP / SIS methodology (`0.
 
 ## 5. Honest Prototype Boundaries & Mainnet Roadmap
 
-| Component | `v0.4.0` Prototype State | Mainnet Prerequisite |
+| Component | `v0.5.0` Prototype State | Mainnet Prerequisite |
 | :--- | :--- | :--- |
 | **BFT Consensus Engine** | In-process `FastConsensusPlane` (43-of-64, unified with ACME gateway & `/chain/*` RPC) | Integrate Malachite / CometBFT / Commonware with independent validator processes & gossip |
 | **DKG & Nonce Truncation** | Single-process ideal-functionality mod-9 / `mpc_extract_w1_only` with automatic pool refill | Interactive distributed MPC (RSS/garbled circuits + SPDZ MACs / ZK range proofs) |

@@ -216,7 +216,7 @@ Reference throughput: 16-core modern desktop CPU running parallel single-block `
 ```mermaid
 flowchart LR
     ID["AccountId\n16B / u128 / 22-char Base64URL"]
-    L1["AccountState (On-Chain Source of Truth)\ncredentials + pq_lock + key_epoch + tx_nonce\nbalances / stake / unbonding / energy / guardian"]
+    L1["AccountState (On-Chain Source of Truth)\ncredentials + pq_lock + key_epoch + tx_nonce\nbalances / stake / unbonding / gas (minted+received) / guardian"]
     ACME["AcmeAccountMeta (Gateway Protocol View)\nactive_cred_id / thumbprint\ncontacts (off-chain PII) / status / sponsor_id"]
     OWN["Ownership Indexes (value = AccountId)\nchain.cert_owners · cert_id_to_account\niccsa_uri_owners · orders · authzs"]
 
@@ -231,8 +231,8 @@ flowchart LR
 Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed into `accounts_root`:
 
 - **Identity & Auth**: `account_id` (`AccountId`), `credentials` (`BTreeMap<cred_id, PasskeyCredential>`), `pq_lock` (`bool`, irreversible quantum ratchet blocking `ES256` across **both** L1 transactions and ACME requests), `key_epoch` (`u64`), `tx_nonce` (`u64`), `guardian_account` (`Option<AccountId>`, non-self, non-reserved).
-- **Four-State Balances (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_height` (14-day cooldown).
-- **Proportional Quota Energy**: `last_energy_epoch` (`height / 43_200`), `energy_spent_in_epoch` (cap = `floor(locked_bond_uqtn / 1_000_000) * 2` points per 24h epoch).
+- **Four-State Balances & Tiered Staking (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_height`, plus `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers).
+- **Pure-BME One-Hop `Gas`**: `minted_gas: u64` (1-hop transferable, minted via 100% permanent `QTN` burns in `BurnQtnForGas`) and `received_gas: u64` (0-hop consume-only, credited by `TransferGas`; spent **before** `minted_gas`). All accounts have identical rights; bonded stake does **not** mint free `Gas`.
 - `derivation_nonce` is verified once at account creation and is not stored in hot `AccountState`.
 
 ### 5.2 Gateway `AcmeAccountMeta` (Off-Chain Protocol View)
