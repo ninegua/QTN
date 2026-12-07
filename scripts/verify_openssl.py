@@ -7,6 +7,7 @@ full RFC 5280 TLS Server X.509v3 Chain Path Validation, X.509v2 CRL Verification
 and Embedded QuantumTrust Network Sparse Merkle CT Extension extraction.
 """
 import datetime
+import os
 import struct
 
 import cryptography
@@ -15,21 +16,23 @@ from cryptography.hazmat.backends.openssl.backend import backend
 from cryptography.x509.oid import ExtendedKeyUsageOID
 from cryptography.x509.verification import PolicyBuilder, Store
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CERTS_OUT_DIR = os.path.join(REPO_ROOT, "certs_out")
 OID_ML_DSA_65 = "2.16.840.1.101.3.4.3.18"
 OID_QTN_SMT_EXT = x509.ObjectIdentifier("1.3.6.1.4.1.56555.1.1")
 
 
 def main():
     print("==========================================================================================")
-    print(f" Independent External X.509v3 + CRL Validator (v0.4.0) | cryptography {cryptography.__version__}")
+    print(f" Independent External X.509v3 + CRL Validator (v0.5.0) | cryptography {cryptography.__version__}")
     print(f" Underlying Crypto Backend                             | {backend.openssl_version_text()}")
     print("==========================================================================================\n")
 
-    root = x509.load_pem_x509_certificate(open("certs_out/root_ca.pem", "rb").read())
-    ica = x509.load_pem_x509_certificate(open("certs_out/ica_apac.pem", "rb").read())
-    leaf_active = x509.load_pem_x509_certificate(open("certs_out/leaf_dmsg.pem", "rb").read())
-    leaf_revoked = x509.load_pem_x509_certificate(open("certs_out/leaf_revoked.pem", "rb").read())
-    crl = x509.load_pem_x509_crl(open("certs_out/ica_apac.crl.pem", "rb").read())
+    root = x509.load_pem_x509_certificate(open(os.path.join(CERTS_OUT_DIR, "root_ca.pem"), "rb").read())
+    ica = x509.load_pem_x509_certificate(open(os.path.join(CERTS_OUT_DIR, "ica_apac.pem"), "rb").read())
+    leaf_active = x509.load_pem_x509_certificate(open(os.path.join(CERTS_OUT_DIR, "leaf_dmsg.pem"), "rb").read())
+    leaf_revoked = x509.load_pem_x509_certificate(open(os.path.join(CERTS_OUT_DIR, "leaf_revoked.pem"), "rb").read())
+    crl = x509.load_pem_x509_crl(open(os.path.join(CERTS_OUT_DIR, "ica_apac.crl.pem"), "rb").read())
 
     # 1. Verify RFC 9881 AlgorithmIdentifier OID & Mandatory Absent Parameters
     for label, cert in [("Root CA", root), ("APAC ICA", ica), ("Leaf (mail.dmsg.net)", leaf_active)]:

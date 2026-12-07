@@ -197,7 +197,7 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
 fn run_quantumtrust_v4_simulation() {
     println!("==========================================================================================");
     println!(" QuantumTrust Network (qtn-core v0.5.0 — Devnet Prototype, NOT for production)");
-    println!(" Domain: quantumtrust.network · GitHub: github.com/quantumtrust-network/qtn-core");
+    println!(" Domain: quantumtrust.network · GitHub: github.com/quantumtrust-network/qtn");
     println!(" Features: PoS-BFT · CBOR/COSE (RFC 8949/9052/9964) · >=128b PQ · ZK-vetKD · Dynamic UTC");
     println!("==========================================================================================\n");
 

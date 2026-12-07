@@ -1,13 +1,19 @@
-[package]
-name = "qtn-core"
+[workspace]
+resolver = "2"
+members = [
+    "crates/qtn-core",
+    "crates/qtn-cli",
+]
+
+[workspace.package]
 version = "0.5.0"
 edition = "2021"
 homepage = "https://quantumtrust.network"
-repository = "https://github.com/quantumtrust-network/qtn-core"
+repository = "https://github.com/quantumtrust-network/qtn"
 license = "Apache-2.0"
-description = "QuantumTrust Network (qtn-core) Devnet Prototype: Self-Sustaining PoS-BFT Post-Quantum PKI Public Blockchain, Dual-Root CQRP MTC, Threshold ML-DSA-65 CA, ZK-Bound PQ-vetKD, ACME v2 (ML-DSA-65 + ES256), CBOR/COSE Persistence, and qtn-cli"
 
-[dependencies]
+[workspace.dependencies]
+qtn-core = { path = "crates/qtn-core", version = "0.5.0" }
 fips204 = "0.5"
 p256 = { version = "0.13", features = ["ecdsa"] }
 cbor2 = { version = "1.2", features = ["derive"] }

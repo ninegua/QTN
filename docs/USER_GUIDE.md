@@ -30,22 +30,22 @@
 ### 1.2 Build & Verify
 
 ```bash
-git clone https://github.com/quantumtrust-network/qtn-core.git
-cd qtn-core
+git clone https://github.com/quantumtrust-network/qtn.git
+cd qtn
 
 # 1. Run all 27 cryptography, tokenomics, DNS-01, and persistence unit tests
-cargo test --release
+cargo test --release --workspace
 
 # 2. Build both binaries: `qtn-core` (node) and `qtn-cli` (user CLI)
-cargo build --release --bins
+cargo build --release --workspace --bins
 
 # 3. (Optional) Run local PoS-BFT simulation and export certs_out/*
 ./target/release/qtn-core
 
 # 4. (Optional) Run external OpenSSL 4.1+ validator & 16-stage live E2E suite
 pip install "cryptography>=50.0"
-python3 verify_openssl.py
-python3 e2e_acme_client.py
+python3 -B scripts/verify_openssl.py
+python3 -B scripts/e2e_acme_client.py
 ```
 
 Outputs:
@@ -195,11 +195,11 @@ acme.example.org {
 ### 4.3 Dynamic RFC 9773 ARI & Verification
 
 - Query `GET /acme/renewal-info/{qtnAriCertId}` (or serial hex). Active certs return a window centered at 2/3 lifetime with `Retry-After: 21600`. **Once revoked, the window shifts immediately to `[now, now + 1h]`.**
-- See [`e2e_acme_client.py`](../e2e_acme_client.py) for a complete end-to-end client covering `ML-DSA-65`, `ES256`, `EAB`, `DNS-01` wildcards, `keyChange`, `mtls`, ARI, and revocation.
+- See [`scripts/e2e_acme_client.py`](../scripts/e2e_acme_client.py) for a complete end-to-end client covering `ML-DSA-65`, `ES256`, `EAB`, `DNS-01` wildcards, `keyChange`, `mtls`, ARI, and revocation.
 
 ```bash
 ./target/release/qtn-cli verify cert --cert certs_out/leaf_dmsg.pem --issuer certs_out/ica_apac.pem
-python3 verify_openssl.py
+python3 -B scripts/verify_openssl.py
 ```
 
 ---
@@ -247,9 +247,9 @@ Global option: `--url <URL>` (default `http://127.0.0.1:18880`). Generated key f
   - `set-reserve-rate --rate <QTN>` *(validator Passkey vote on next 24h epoch `r_reserve` floor; mobile-app friendly, zero SSH/restart)*
   - `transfer --to <22-b64url> --amount <QTN>`
   - `bond --amount <QTN>` / `unbond --amount <QTN>` *(14d L1 / 28d L2 signer)* / `claim`
-  - `delegate --validator <hex> --amount <QTN>` / `undelegate --validator <hex> --amount <QTN>`
+  - `delegate --validator <22-b64url> --amount <QTN>` / `undelegate --validator <22-b64url> --amount <QTN>`
   - `add-key --new-key <file> [--enable-pq-lock]` / `revoke-key --cred-id <id>`
-  - `set-guardian --guardian <hex|none>`
+  - `set-guardian --guardian <22-b64url|none>`
   - `register-account --new-key <file> [--bond <QTN>] [--liquid <QTN>] [--pq-lock]`
 - **PKI & Confidential Primitives**: `iccsa`, `mtc`, `vetkd`, `verify`
 

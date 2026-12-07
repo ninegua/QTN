@@ -2,7 +2,7 @@
 
 **[English](ACCOUNT_ID_DESIGN.md) | [简体中文](ACCOUNT_ID_DESIGN.zh-CN.md)** · [API Reference](API_REFERENCE.md) · [User Guide](USER_GUIDE.md) · [Protocol Blueprint](QUANTUMTRUST_BLUEPRINT.md)
 
-This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 5`).
+This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 6`).
 
 ---
 
@@ -114,10 +114,10 @@ A canonical `AccountId` string MUST satisfy all of the following:
 | Constant | `u32` Value | 16-Byte Hex | 22-Char Base64URL | Purpose |
 | :--- | :---: | :--- | :--- | :--- |
 | `ZERO` | `0` | `00000000000000000000000000000000` | `AAAAAAAAAAAAAAAAAAAAAA` | Null / zero sentinel |
-| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 45% L2 threshold HSM signer reward pool |
+| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 40% L2 threshold HSM signer & `PQ-vetKD` reward pool |
 | `ARCHIVE_POOL` | `2` | `00000000000000000000000000000002` | `AAAAAAAAAAAAAAAAAAAAAg` | 15% MTC-CT archive & witness pool |
-| `INSURANCE_POOL` | `3` | `00000000000000000000000000000003` | `AAAAAAAAAAAAAAAAAAAAAw` | PKI misissuance insurance pool (50% of slashing) |
-| `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | Protocol governance treasury |
+| `INSURANCE_POOL` | `3` | `00000000000000000000000000000003` | `AAAAAAAAAAAAAAAAAAAAAw` | 3% PKI misissuance insurance pool (5% supply cap, excess auto-burned; +50% of slashing) |
+| `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | 7% compliance & audit treasury pool (10% hard cap) |
 | `GATEWAY_PROPOSER` | `5` | `00000000000000000000000000000005` | `AAAAAAAAAAAAAAAAAAAABQ` | Default single-host devnet block proposer |
 | `SYS_QTN` | `256` (`0x100`) | `00000000000000000000000000000100` | `AAAAAAAAAAAAAAAAAAABAA` | `sys::qtn` module identifier |
 | `SYS_PQ_VETKD` | `257` (`0x101`) | `00000000000000000000000000000101` | `AAAAAAAAAAAAAAAAAAABAQ` | `sys::pq_vetkd` module identifier |
@@ -137,7 +137,7 @@ System accounts are initialized with empty `credentials` and `pq_lock = true`. O
 | :--- | :---: | :---: | :--- |
 | `RegisterAccount` / `/acme/new-account` / `/chain/faucet` | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | Transaction `sender` | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
-| `TransferQtn` (`to`) | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
+| `TransferQtn` (`to`) / `BurnQtnForGas` (`recipient`) / `TransferGas` (`to`) | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | `SetGuardianRecovery` (`guardian_account`) | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | `DelegateStake` (`validator_account`) | Rejected | Rejected | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | Block reward split / slashing credit (kernel-internal) | Rejected | Allowed | — |
@@ -321,12 +321,12 @@ sequenceDiagram
 | `QTN-ADDR-CHK\|` | Optional 4-char Base64URL UX checksum |
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP payload digest |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
-| `QTN-ACCT-V5\|` | `AccountState::canonical_hash()` |
+| `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
 | `QTN-ACCOUNTS-ROOT-V5\|` | `compute_accounts_root()` |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
 | `QTN-GATEWAY-OP-V5\|` | Unified gateway fee settlement digest |
-| `QTN-BLOCK-STATE-ROOT-V5\|` | `FinalizedPublicBlock::compute_state_root()` |
+| `QTN-BLOCK-STATE-ROOT-V6\|` | `FinalizedPublicBlock::compute_state_root()` |
 | `QTN-BLOCK-HEADER-V5\|` | `FinalizedPublicBlock::header_hash()` |
 
 ---

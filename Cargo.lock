@@ -465,6 +465,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "qtn-cli"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "cbor2",
+ "fips204",
+ "hex",
+ "p256",
+ "qtn-core",
+ "rand",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "qtn-core"
 version = "0.5.0"
 dependencies = [

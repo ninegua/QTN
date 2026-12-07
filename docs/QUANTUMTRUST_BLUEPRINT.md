@@ -5,7 +5,7 @@
 > **Maturity Status**: `qtn-core v0.5.0` is a **persistent single-host Devnet prototype**, NOT production mainnet software. Sections below explicitly distinguish between *(i) implemented in v0.5.0*, *(ii) simulated ideal-functionality boundaries*, and *(iii) mainnet launch prerequisites*.
 
 - **Canonical Domain & DNS `CAA` Identity**: `quantumtrust.network` (`0 issue "quantumtrust.network"`)
-- **Official Repository**: `https://github.com/quantumtrust-network/qtn-core`
+- **Official Repository**: `https://github.com/quantumtrust-network/qtn`
 - **Authority Distinguished Names**: `O=QuantumTrust Authority, CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`
 - **Core Standards**: NIST **FIPS 204** (`ML-DSA-65`), IETF **RFC 9881** (X.509 ML-DSA), IETF **RFC 9964** (ML-DSA for JOSE/COSE, `COSE -49`, `kty: AKP`), IETF **RFC 9052 / 9053** (`COSE_Sign1` / `COSE_Key`), IETF **RFC 8949** (CBOR), IETF **RFC 8555** (ACME v2), IETF **RFC 9773** (ARI)
 - **Native Assets**: Sovereign Token **`QTN`** + **Pure-BME Capacity-Anchored One-Hop `Gas`** (`minted_gas` + `received_gas`, unidirectional `QTN` burn-and-mint, non-redeemable, symmetric across all accounts)
@@ -176,9 +176,9 @@ Estimates below use the standard core-SVP BKZ primal uSVP / SIS methodology (`0.
 
 ## 4. Wire Formats: CBOR (`cbor2`) & COSE (`cose2`)
 
-- **P2P Replica TCP RPC (`src/p2p_node.rs`)**: Encoded as compact **RFC 8949 binary CBOR** (`cbor2::to_vec`) wrapped in **RFC 9052 / RFC 9964 `COSE_Sign1`** (`alg = -49` `ML-DSA-65`, `external_aad = "QTN-P2P-COSE-V3|" || rpc_nonce`). Replayed `rpc_nonce`s and unauthenticated callers are rejected.
-- **Passkey Credentials & Transactions (`src/chain_kernel.rs`)**: Credentials export/import canonical **`COSE_Key`** CBOR (`kty = 2 / EC2 / P-256` for `-7`; `kty = 7 / AKP` for `-49` per RFC 9964). Every transaction signature is a verified **`COSE_Sign1`** covering the complete, length-prefixed transaction digest and `external_aad = (chain_id, sender, nonce)`.
-- **MTC Tree Heads (`src/mtc_cqrp.rs`)**: Support deterministic RFC 8949 canonical CBOR (`to_cbor_bytes` / `from_cbor_bytes`) alongside JSON gateway output.
+- **P2P Replica TCP RPC (`crates/qtn-core/src/p2p_node.rs`)**: Encoded as compact **RFC 8949 binary CBOR** (`cbor2::to_vec`) wrapped in **RFC 9052 / RFC 9964 `COSE_Sign1`** (`alg = -49` `ML-DSA-65`, `external_aad = "QTN-P2P-COSE-V3|" || rpc_nonce`). Replayed `rpc_nonce`s and unauthenticated callers are rejected.
+- **Passkey Credentials & Transactions (`crates/qtn-core/src/chain_kernel.rs`)**: Credentials export/import canonical **`COSE_Key`** CBOR (`kty = 2 / EC2 / P-256` for `-7`; `kty = 7 / AKP` for `-49` per RFC 9964). Every transaction signature is a verified **`COSE_Sign1`** covering the complete, length-prefixed transaction digest and `external_aad = (chain_id, sender, nonce)`.
+- **MTC Tree Heads (`crates/qtn-core/src/mtc_cqrp.rs`)**: Support deterministic RFC 8949 canonical CBOR (`to_cbor_bytes` / `from_cbor_bytes`) alongside JSON gateway output.
 
 ---
 

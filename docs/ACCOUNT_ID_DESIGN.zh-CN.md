@@ -2,7 +2,7 @@
 
 **[English](ACCOUNT_ID_DESIGN.md) | [简体中文](ACCOUNT_ID_DESIGN.zh-CN.md)** · [API 参考](API_REFERENCE.md) · [用户与开发者指南](USER_GUIDE.zh-CN.md) · [协议蓝图](QUANTUMTRUST_BLUEPRINT.zh-CN.md)
 
-本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 5`）。
+本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 6`）。
 
 ---
 
@@ -21,7 +21,7 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 
 ---
 
-## 2. 规范形态与线缆编码
+## 2. 规范形态与传输编码
 
 ### 2.1 三种等价形态
 
@@ -41,8 +41,8 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 ### 2.2 严格 Base64URL No-Padding 规则
 
 > [!IMPORTANT]
-> **必须拒绝非规范尾随比特（Non-Canonical Trailing Bits）。**  
-> 16 字节 = 128 bit，而 22 个 Base64URL 字符编码 $22 \times 6 = 132$ bit，多出 **4 个尾随填充比特**。若允许非零尾比特，同一个 `AccountId` 将对应 **16 种不同字符串**，引发路由歧义与 `vetKD` 身份延展性漏洞。
+> **必须拒绝非规范末尾填充位（Non-Canonical Trailing Bits）。**  
+> 16 字节 = 128 bit，而 22 个 Base64URL 字符编码 $22 \times 6 = 132$ bit，多出 **4 个末尾填充位**。若允许非零填充位，同一个 `AccountId` 将对应 **16 种不同字符串**，引发路由歧义与 `vetKD` 身份延展性漏洞。
 
 ```text
 字节布局 (128 bit):  [ b0 ][ b1 ] ... [ b14 ][ b15: hh_xxxx_yy ]
@@ -52,7 +52,7 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 ```
 
 合法的 `AccountId` 字符串必须同时满足：
-1. 长度严格等于 **22** 个 ASCII 字节（禁止前导或尾随空白）。
+1. 长度严格等于 **22** 个 ASCII 字节（禁止首尾空白字符）。
 2. 禁止包含 `=` 填充符。
 3. 字符集严格限定为 RFC 4648 §5 Base64URL：`[A-Z]`、`[a-z]`、`[0-9]`、`-`、`_`（禁止 `+` 与 `/`）。
 4. 第 22 个字符（下标 `21`）低 4 位必须为 `0000`，因此只能是 **`A`**、**`Q`**、**`g`** 或 **`w`**。
@@ -81,7 +81,7 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 - **连字符 `-` 开头**：约 $1/64 \approx 1.56\%$ 的随机 ID 以 `-` 开头，CLI 工具必须支持 `--flag=<value>` 语法（以及允许 `-` 开头的位置参数值）。
 - **DNS 标签**：Base64URL 区分大小写且含 `_`，不得直接作为 RFC 1035 DNS 标签使用；需嵌入 DNS 时应显式转换为小写 Hex（32 字符）或 Base32Hex（26 字符）。
 
-### 2.5 双轨线缆与快照序列化
+### 2.5 双轨传输与快照序列化
 
 | 值类型 | 人类可读格式（JSON / HTTP / TOML） | 二进制 CBOR（RFC 8949 / `cbor2`） | 设计理由 |
 | :--- | :--- | :--- | :--- |
@@ -102,22 +102,22 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 | :--- | :---: | :--- | :---: |
 | `0x0000_0000` | 1 | 零地址 / 空引用 / 黑洞（`ZERO`） | 保留（不可操作） |
 | `0x0000_0001 ..= 0x0000_00FF` | 255 | L1 核心协议收益池与金库 | 启用 |
-| `0x0000_0100 ..= 0x0000_0FFF` | 3,840 | 内置 `sys::*` 系统模块伪账户 | 保留 |
-| `0x0000_1000 ..= 0x0000_FFFF` | 61,440 | 协议级 CA / 根轨迹 / 官方见证者标识 | 保留 |
+| `0x0000_0100 ..= 0x0000_0FFF` | 3,840 | 内置 `sys::*` 系统模块保留账户 | 保留 |
+| `0x0000_1000 ..= 0x0000_FFFF` | 61,440 | 协议级 CA / 根轨道 / 官方见证者标识 | 保留 |
 | `0x0001_0000 ..= 0x000F_FFFF` | 983,040 | 创世验证者与委员会预留段 | 创世分配 |
 | `0x0010_0000 ..= 0x00FF_FFFF` | 15,728,640 | 链上治理批准的机构保留段 | 仅治理激活 |
 | `0x0100_0000 ..= 0x7FFF_FFFF` | ~2.13B | 未来协议扩展（跨链桥、子网等） | 预留 |
-| `0x8000_0000 ..= 0xFFFF_FFFF` | $2^{31}$ | Devnet / 本地测试网 / 单元测试夹具 | **主网强制禁止** |
+| `0x8000_0000 ..= 0xFFFF_FFFF` | $2^{31}$ | Devnet / 本地测试网 / 单元测试预留 | **主网强制禁止** |
 
 ### 3.2 具名系统常量
 
 | 常量名 | `u32` 值 | 16 字节 Hex | 22 字符 Base64URL | 用途 |
 | :--- | :---: | :--- | :--- | :--- |
 | `ZERO` | `0` | `00000000000000000000000000000000` | `AAAAAAAAAAAAAAAAAAAAAA` | 零地址 / 空引用 |
-| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 45% L2 门限 HSM 签名收益池 |
+| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 40% L2 门限 HSM 签名与 `PQ-vetKD` 收益池 |
 | `ARCHIVE_POOL` | `2` | `00000000000000000000000000000002` | `AAAAAAAAAAAAAAAAAAAAAg` | 15% MTC-CT 归档与见证池 |
-| `INSURANCE_POOL` | `3` | `00000000000000000000000000000003` | `AAAAAAAAAAAAAAAAAAAAAw` | PKI 误签保险池（Slashing 50% 注入） |
-| `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | 协议治理金库 |
+| `INSURANCE_POOL` | `3` | `00000000000000000000000000000003` | `AAAAAAAAAAAAAAAAAAAAAw` | 3% PKI 误签保险池（5% 总量上限，超额自动销毁；另接收 50% 罚没） |
+| `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | 7% 合规与审计国库池（硬顶 10%） |
 | `GATEWAY_PROPOSER` | `5` | `00000000000000000000000000000005` | `AAAAAAAAAAAAAAAAAAAABQ` | 单机 Devnet 默认出块者 |
 | `SYS_QTN` | `256` (`0x100`) | `00000000000000000000000000000100` | `AAAAAAAAAAAAAAAAAAABAA` | `sys::qtn` 模块标识 |
 | `SYS_PQ_VETKD` | `257` (`0x101`) | `00000000000000000000000000000101` | `AAAAAAAAAAAAAAAAAAABAQ` | `sys::pq_vetkd` 模块标识 |
@@ -125,7 +125,7 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 | `SYS_DACME` | `259` (`0x103`) | `00000000000000000000000000000103` | `AAAAAAAAAAAAAAAAAAABAw` | `sys::dacme` 模块标识 |
 | `SYS_ICCSA` | `260` (`0x104`) | `00000000000000000000000000000104` | `AAAAAAAAAAAAAAAAAAABBA` | `sys::iccsa` 模块标识 |
 | `SYS_GOVERNANCE` | `261` (`0x105`) | `00000000000000000000000000000105` | `AAAAAAAAAAAAAAAAAAABBQ` | `sys::governance` 模块标识 |
-| `TESTNET_RESERVED_START` | `0x8000_0000` | `00000000000000000000000080000000` | `AAAAAAAAAAAAAAAAgAAAAA` | Devnet / 测试夹具起点 |
+| `TESTNET_RESERVED_START` | `0x8000_0000` | `00000000000000000000000080000000` | `AAAAAAAAAAAAAAAAgAAAAA` | Devnet / 测试预留起点 |
 | `SYSTEM_RESERVED_MAX_ID` | `0xFFFF_FFFF` | `000000000000000000000000ffffffff` | `AAAAAAAAAAAAAAAA_____w` | 保留区上界（含） |
 | `FIRST_USER_ID` | `u32::MAX + 1` | `00000000000000000000000100000000` | `AAAAAAAAAAAAAAABAAAAAA` | 首个可注册用户 ID |
 
@@ -137,7 +137,7 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 | :--- | :---: | :---: | :--- |
 | `RegisterAccount` / `/acme/new-account` / `/chain/faucet` | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | 作为交易 `sender` | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
-| `TransferQtn`（收款方 `to`） | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
+| `TransferQtn`（`to`）/ `BurnQtnForGas`（`recipient`）/ `TransferGas`（`to`） | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | `SetGuardianRecovery`（`guardian_account`） | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | `DelegateStake`（`validator_account`） | 拒绝 | 拒绝 | `ACCOUNT_ID_SYSTEM_RESERVED` |
 | 区块奖励分配 / Slashing 入池（内核内部） | 拒绝 | 允许 | — |
@@ -231,8 +231,8 @@ flowchart LR
 存于 `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` 并提交至区块 `accounts_root`：
 
 - **身份与认证**：`account_id`（`AccountId`）、`credentials`（`BTreeMap<cred_id, PasskeyCredential>`）、`pq_lock`（`bool`，不可逆量子棘轮，开启后同时在 L1 交易与 ACME 网关永久禁止 `ES256`）、`key_epoch`（`u64`）、`tx_nonce`（`u64`）、`guardian_account`（`Option<AccountId>`，非自身、非保留区）。
-- **四态资金与分层质押（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_height`，以及 `is_l2_signer: bool`（CBOR key `14`：L1 验证与委托解押冷静期 **14 天**，L2 门限-HSM 签名者自质押解押冷静期 **28 天**）。
-- **纯 BME 单跳 `Gas`**：`minted_gas: u64`（可转 1 次，由 `BurnQtnForGas` 100% 永久烧毁 `QTN` 铸入）与 `received_gas: u64`（0 跳、仅可消费，由 `TransferGas` 转入；消费时**优先**于 `minted_gas`）。所有账户权利平等；质押**不**赠送免费 `Gas`。
+- **四态资金与分层质押（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_height`，以及 `is_l2_signer: bool`（CBOR key `14`：L1 验证与委托解押冷却期 **14 天**，L2 门限-HSM 签名者自质押解押冷却期 **28 天**）。
+- **纯 BME 单跳 `Gas`**：`minted_gas: u64`（可转 1 次，由 `BurnQtnForGas` 100% 永久销毁 `QTN` 铸入）与 `received_gas: u64`（0 跳、仅可消费，由 `TransferGas` 转入；消费时**优先**于 `minted_gas`）。所有账户权利平等；质押**不**赠送免费 `Gas`。
 - `derivation_nonce` 仅在开户时一次性校验，不常驻热状态 `AccountState`。
 
 ### 5.2 网关 `AcmeAccountMeta`（链下协议视图）
@@ -303,13 +303,13 @@ sequenceDiagram
 | :--- | :---: | :---: | :--- | :---: |
 | **目标原像 / 第二原像**（针对指定 `AccountId` 伪造 `(pk', nonce')`） | $2^{128}$ | $2^{64}$ 串行 Grover 深度 | 已注册账户不可覆盖；交易鉴权校验链上完整公钥（`ML-DSA-65` FIPS 204 L3） | **极低** |
 | **多目标原像**（碰中 $N = 2^{30}$ 账户中的任意一个） | $2^{98}$ | $2^{49}$ 串行 Grover 深度 | 已注册账户免疫接管；`TransferQtn` 禁止向未注册地址转账 | **极低** |
-| **离线双密钥生日碰撞**（同一攻击者构造同 ID 的 `(pk1, n1)` 与 `(pk2, n2)`） | $2^{64}$ | $O(2^{42.7})$ BHT（QRAM）/ $\sim 2^{51.2}$ CNS | 账户永久占位不回收 + 禁止向未注册地址转账，封堵反事实欺诈 | **低 / 可控** |
+| **离线双密钥生日碰撞**（同一攻击者构造同 ID 的 `(pk1, n1)` 与 `(pk2, n2)`） | $2^{64}$ | $O(2^{42.7})$ BHT（QRAM）/ $\sim 2^{51.2}$ CNS | 账户永久占位不回收 + 禁止向未注册地址转账，封堵预生成地址欺诈（counterfactual fraud） | **低 / 可控** |
 | **Mempool 开户抢注** | $O(1)$ | $O(1)$ | `AccountId` 绑定公钥；强制 `COSE_Sign1` PoP（或 ACME JWS）阻止篡改 `cred_id` 与 `pq_lock` | **已缓解** |
-| **编码延展性**（尾比特 / 65B P-256 / JS 浮点精度） | $O(1)$ | $O(1)$ | 严格限定第 22 字符 ∈ `{A, Q, g, w}`、33B 压缩 SEC1、`u128` JSON 走字符串 & CBOR 走 `bstr(16)` | **已消除** |
+| **编码延展性**（末尾填充位 / 65B P-256 / JS 浮点精度） | $O(1)$ | $O(1)$ | 严格限定第 22 字符 ∈ `{A, Q, g, w}`、33B 压缩 SEC1、`u128` JSON 走字符串 & CBOR 走 `bstr(16)` | **已消除** |
 | **靓号地址投毒** | $64^k$ | — | 定长 22 字符支持在 UI 与日志中全量无截断展示 | **低** |
 
 > [!NOTE]
-> 若未来协议扩展支持向未注册地址预先转账（反事实收款），相应流程应基于完整的 256-bit `SHA3-256` 承诺，而不应仅依赖 128-bit 抗碰撞性。
+> 若未来协议扩展支持向未注册地址预先转账（预生成地址收款 / counterfactual deposit），相应流程应基于完整的 256-bit `SHA3-256` 承诺，而不应仅依赖 128-bit 抗碰撞性。
 
 ---
 
@@ -321,12 +321,12 @@ sequenceDiagram
 | `QTN-ADDR-CHK\|` | 可选 4 字符 Base64URL UX 校验和 |
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP 载荷摘要 |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
-| `QTN-ACCT-V5\|` | `AccountState::canonical_hash()` |
+| `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
 | `QTN-ACCOUNTS-ROOT-V5\|` | `compute_accounts_root()` |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
 | `QTN-GATEWAY-OP-V5\|` | 统一网关扣费结算摘要 |
-| `QTN-BLOCK-STATE-ROOT-V5\|` | `FinalizedPublicBlock::compute_state_root()` |
+| `QTN-BLOCK-STATE-ROOT-V6\|` | `FinalizedPublicBlock::compute_state_root()` |
 | `QTN-BLOCK-HEADER-V5\|` | `FinalizedPublicBlock::header_hash()` |
 
 ---
@@ -361,10 +361,10 @@ sequenceDiagram
 | `tTsjOhToyQvvR8hga6s07AA` | 长度为 23（应为 22） |
 | `tTsjOhToyQvv+8hga6s07A` | 非 URL 安全字符 `+` |
 | `tTsjOhToyQvv/8hga6s07A` | 非 URL 安全字符 `/` |
-| ` tTsjOhToyQvvR8hga6s07A` | 含前导空白 |
-| `tTsjOhToyQvvR8hga6s07B` | 尾随 4 bit 非零（`'B'` ∉ `{A, Q, g, w}`） |
-| `AAAAAAAAAAAAAAAAAAAAAR` | 尾随 4 bit 非零（与 `SIGNER_POOL` 别名冲突） |
-| `_____________________x` | 尾随 4 bit 非零（`'x'` ∉ `{A, Q, g, w}`） |
+| ` tTsjOhToyQvvR8hga6s07A` | 含前导空白字符 |
+| `tTsjOhToyQvvR8hga6s07B` | 末尾 4 bit 填充位非零（`'B'` ∉ `{A, Q, g, w}`） |
+| `AAAAAAAAAAAAAAAAAAAAAR` | 末尾 4 bit 填充位非零（与 `SIGNER_POOL` 别名冲突） |
+| `_____________________x` | 末尾 4 bit 填充位非零（`'x'` ∉ `{A, Q, g, w}`） |
 
 ---
 

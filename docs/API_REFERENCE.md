@@ -224,7 +224,7 @@ devnet-keys-file = {
   3 => bstr .size 32    ; genesis_seed
 }
 
-; Persistent Devnet Snapshot (<data-dir>/state.cbor, GatewaySnapshotRepr in src/stable_codec.rs)
+; Persistent Devnet Snapshot (<data-dir>/state.cbor, GatewaySnapshotRepr in crates/qtn-core/src/stable_codec.rs)
 ; Uses integer CBOR map keys (1..=19), raw bstr (ByteBuf / ByteArray<N>) for all binary/hash/sig fields,
 ; leaf-only X.509 DER for issued certificates (key 16), 52-bit packed VetKD shares, omitted zero/empty
 ; defaults, AccountStateRepr keys 1..=14 (is_l2_signer = 14), GasRateStateRepr keys 1..=7

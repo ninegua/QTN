@@ -1,0 +1,50 @@
+# `qtn-cli`
+
+Standalone, zero-runtime-dependency user, developer, and validator operator CLI for **QuantumTrust Network** (`github.com/quantumtrust-network/qtn`, `v0.5.0`).
+
+Built strictly on top of `qtn-core`'s public Rust APIs with no external HTTP or OpenSSL runtime dependencies. Generated key files are saved with Unix mode `0600` and embed canonical RFC 9052 / RFC 9964 `COSE_Key` CBOR.
+
+## Capabilities
+
+- **Keys & Vanity `AccountId` Mining**: `keygen` (`mldsa65` / `es256`, optional `--prefix` / `--suffix`), `vanity` (parallel zero-private-key miner, 1 `Keccak-f[1600]` per attempt).
+- **Chain & Operator Inspection**: `status`, `reserve-votes`, `faucet` (devnet), `account`, `blocks`, `audit-smt`.
+- **Signed `COSE_Sign1` Transactions (`tx <subcmd> [--cbor]`)**:
+  - `Gas` & E-RoT pricing: `burn-gas` (100% permanent `QTN` burn, works even at `0 Gas`), `transfer-gas` (1-hop `minted_gas → received_gas`), `set-reserve-rate` (validator Passkey vote on next 24h epoch `r_reserve` floor).
+  - Transfers & staking: `transfer`, `bond`, `unbond` (`14d` L1 / `28d` L2 signer cooldown), `claim`, `delegate`, `undelegate`.
+  - Passkey lifecycle & onboarding: `add-key` (with optional `--enable-pq-lock`), `revoke-key`, `set-guardian`, `register-account` (automatically attaches mandatory `COSE_Sign1` PoP).
+- **Track B PKI & Confidentiality**: `iccsa` (`register` / `rotate` / `get` / `revoke`), `mtc` (`tree-head` / `bundle` in JSON or canonical CBOR), `vetkd` (`encrypt` / `derive`).
+- **Offline Verification**: `verify cert` (RFC 9881 `ML-DSA-65`) and `verify mtc` (root sig + mirror cosignatures + committed expiry + SMT-CT proof).
+
+## Build & Quick Start
+
+Run from the workspace root:
+
+```bash
+# Build ./target/release/qtn-cli
+cargo build --release -p qtn-cli
+
+# Inspect all commands and flags
+./target/release/qtn-cli --help
+
+# Generate a post-quantum ML-DSA-65 key (with optional vanity prefix)
+./target/release/qtn-cli keygen --alg mldsa65 --prefix QT --out ./alice.json
+
+# Fund on local devnet, mint 200 Gas (zero-soft-lock bootstrap), and inspect status
+./target/release/qtn-cli faucet --key ./alice.json --liquid 50 --bond 20 --pq-lock
+./target/release/qtn-cli tx burn-gas --key ./alice.json --gas 200 --cbor
+./target/release/qtn-cli status
+
+# Validator operator: vote on r_reserve floor & inspect live stake-weighted median
+./target/release/qtn-cli tx set-reserve-rate --key ./alice.json --rate 0.012 --cbor
+./target/release/qtn-cli reserve-votes
+```
+
+Default node endpoint is `--url http://127.0.0.1:18880`.
+
+> Note: The built-in zero-dependency HTTP client speaks plaintext `http://`. When targeting a node behind an `https://` reverse proxy, use a local TLS tunnel or `curl`.
+
+## Documentation & License
+
+- [User & Developer Guide — `qtn-cli` Reference](../../docs/USER_GUIDE.md#6-qtn-cli--passkey-account-reference) ([中文](../../docs/USER_GUIDE.zh-CN.md#6-qtn-cli-命令行与-passkey-账户手册))
+- [HTTP / CBOR / COSE API Reference](../../docs/API_REFERENCE.md)
+- License: [Apache-2.0](../../LICENSE)

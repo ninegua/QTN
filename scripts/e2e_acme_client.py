@@ -243,9 +243,16 @@ def wait_for_server(base_url: str, timeout_s: float = 20.0):
     raise RuntimeError("qtn-core server did not become ready in time")
 
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TARGET_DIR = os.environ.get("CARGO_TARGET_DIR", os.path.join(REPO_ROOT, "target"))
+QTN_CORE_BIN = os.path.join(TARGET_DIR, "release", "qtn-core")
+QTN_CLI_BIN = os.path.join(TARGET_DIR, "release", "qtn-cli")
+CERTS_OUT_DIR = os.path.join(REPO_ROOT, "certs_out")
+
+
 def run_cli(*args):
     proc = subprocess.run(
-        ["./target/release/qtn-cli", *args],
+        [QTN_CLI_BIN, *args],
         capture_output=True,
         text=True,
         timeout=30,
@@ -257,7 +264,7 @@ def run_cli(*args):
 def start_node(data_dir: str):
     return subprocess.Popen(
         [
-            "./target/release/qtn-core",
+            QTN_CORE_BIN,
             "--serve",
             "--bind", f"127.0.0.1:{ACME_PORT}",
             "--http01-port", str(HTTP01_PORT),
@@ -425,8 +432,8 @@ def main():
         code, hdrs, pem_chain = http_req("POST", cert_url, sign_jws_pq(acct_sk, cert_url, nonce, None, kid=acct_kid), "application/jose+json")
         assert code == 200
         nonce = get_header_ci(hdrs, "Replay-Nonce")
-        os.makedirs("certs_out", exist_ok=True)
-        open("certs_out/acme_issued_fullchain.pem", "wb").write(pem_chain)
+        os.makedirs(CERTS_OUT_DIR, exist_ok=True)
+        open(os.path.join(CERTS_OUT_DIR, "acme_issued_fullchain.pem"), "wb").write(pem_chain)
         leaf_cert, ica_cert, root_cert = x509.load_pem_x509_certificates(pem_chain)
         assert list(leaf_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) == [ExtendedKeyUsageOID.SERVER_AUTH]
         assert leaf_cert.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME) == []
@@ -465,7 +472,7 @@ def main():
         assert rc3 == 200
         nonce = get_header_ci(rh3, "Replay-Nonce")
         _, _, crl_pem = http_req("GET", f"{BASE_URL}/pki/crl.pem")
-        open("certs_out/acme_live.crl.pem", "wb").write(crl_pem)
+        open(os.path.join(CERTS_OUT_DIR, "acme_live.crl.pem"), "wb").write(crl_pem)
         crl = x509.load_pem_x509_crl(crl_pem)
         assert crl.is_signature_valid(ica_cert.public_key())
         assert crl.get_revoked_certificate_by_serial_number(leaf_cert.serial_number) is not None
@@ -648,7 +655,7 @@ def main():
         bad_f_code, _, _ = http_req("POST", f"{BASE_URL}/chain/faucet", json.dumps({"account_id": "AAAAAAAAAAAAAAAAAAAAAQ", "add_liquid_uqtn": 1}).encode(), "application/json")
         assert bad_f_code == 400
         bad_xfer = subprocess.run(
-            ["./target/release/qtn-cli", "tx", "transfer", "--url", BASE_URL, "--key", alice_k, "--to", "AAAAAAAAAAAAAAAAAAAAAQ", "--amount", "1", "--cbor"],
+            [QTN_CLI_BIN, "tx", "transfer", "--url", BASE_URL, "--key", alice_k, "--to", "AAAAAAAAAAAAAAAAAAAAAQ", "--amount", "1", "--cbor"],
             capture_output=True, text=True,
         )
         assert bad_xfer.returncode != 0 and "ACCOUNT_ID_SYSTEM_RESERVED" in (bad_xfer.stdout + bad_xfer.stderr)
@@ -675,7 +682,7 @@ def main():
         run_cli("iccsa", "register", "--url", BASE_URL, "--key", legacy_k, "--uri", "agent://legacy.dmsg/v1", "--spki-hash", "22" * 32)
         run_cli("tx", "add-key", "--url", BASE_URL, "--key", legacy_k, "--new-key", legacy_pq_k, "--enable-pq-lock", "--cbor")
         blocked_acme = subprocess.run(
-            ["./target/release/qtn-cli", "iccsa", "revoke", "--url", BASE_URL, "--key", legacy_k, "--uri", "agent://legacy.dmsg/v1"],
+            [QTN_CLI_BIN, "iccsa", "revoke", "--url", BASE_URL, "--key", legacy_k, "--uri", "agent://legacy.dmsg/v1"],
             capture_output=True, text=True,
         )
         assert blocked_acme.returncode != 0 and "QUANTUM_RATCHET_REJECTED" in (blocked_acme.stdout + blocked_acme.stderr)
