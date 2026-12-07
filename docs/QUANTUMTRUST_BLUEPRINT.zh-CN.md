@@ -1,8 +1,8 @@
-# QuantumTrust Network 协议、密码学与经济模型规范（`v0.3.0`）
+# QuantumTrust Network 协议、密码学与经济模型规范（`v0.4.0`）
 
-**[English](QUANTUMTRUST_BLUEPRINT.md) | [简体中文](QUANTUMTRUST_BLUEPRINT.zh-CN.md)**
+**[English](QUANTUMTRUST_BLUEPRINT.md) | [简体中文](QUANTUMTRUST_BLUEPRINT.zh-CN.md)** · [用户与开发者指南](USER_GUIDE.zh-CN.md) · [API 参考](API_REFERENCE.md)
 
-> **成熟度声明**：`qtn-core v0.3.0` 是**单机研究型原型（Research PoC）**，并非可上线主网的生产软件。本文明确区分 *（1）v0.3.0 已实现部分*、*（2）单机理想功能仿真边界* 与 *（3）主网上线前置条件*。
+> **成熟度声明**：`qtn-core v0.4.0` 是**单机持久化本地测试网原型（Devnet Prototype）**，并非可上线主网的生产软件。本文明确区分 *（1）v0.4.0 已实现部分*、*（2）单机理想功能仿真边界* 与 *（3）主网上线前置条件*。
 
 - **官方域名与 DNS `CAA` 标识**：`quantumtrust.network`（`0 issue "quantumtrust.network"`）
 - **官方代码仓库**：`https://github.com/quantumtrust-network/qtn-core`
@@ -119,13 +119,13 @@ $$E_{\max}(u) = \left\lfloor \frac{B_{\text{bond}}(u)}{1\text{ QTN}} \right\rflo
 
 ## 5. 原型边界与主网演进路线图
 
-| 模块 | `v0.3.0` 原型现状 | 主网上线前置条件 |
+| 模块 | `v0.4.0` 原型现状 | 主网上线前置条件 |
 | :--- | :--- | :--- |
-| **BFT 共识引擎** | 单进程内存仿真 `FastConsensusPlane`（43-of-64） | 接入 Malachite / CometBFT / Commonware 多节点共识与 gossip 同步 |
-| **DKG 与随机数截断** | 单进程理想功能（模 9 / `mpc_extract_w1_only`） | 交互式分布式 MPC（RSS/混淆电路 + SPDZ MAC / ZK 范围证明） |
+| **BFT 共识引擎** | 单进程内存仿真 `FastConsensusPlane`（43-of-64，已接通统一网关与 `/chain/*` RPC） | 接入 Malachite / CometBFT / Commonware 多节点共识与 gossip 同步 |
+| **DKG 与随机数截断** | 单进程理想功能（模 9 / `mpc_extract_w1_only`，支持自动补池） | 交互式分布式 MPC（RSS/混淆电路 + SPDZ MAC / ZK 范围证明） |
 | **传输层机密性** | `127.0.0.1` 上已鉴权的 CBOR/`COSE_Sign1` | 跨主机 mTLS 1.3（`X25519MLKEM768`）/ Noise_PQ 加密通道 |
-| **持久化与墓碑锁** | 可选 `fsync` 磁盘 WAL 墓碑；链状态在内存中 | 持久化 KV/Merkle 数据库（RocksDB/MDBX）+ HSM 单调计数器 |
-| **MTC 树结构** | 未压缩 256 层 SHA3-256 稀疏默克尔树 | IETF PLANTS 追加型稠密默克尔树 + TLS `TrustAnchorIdentifier` 线缆编码 |
-| **dACME 域名核验** | 本机回环 HTTP-01（受限于测试开关与端口锁） | 全球多 ASN 权威 DNS A/AAAA、DNS-01 与严格 `CAA 0 issue "quantumtrust.network"` |
+| **持久化与墓碑锁** | `--data-dir` 原子规范 CBOR 快照（`state.cbor`）+ 每副本 `fsync` 磁盘 WAL 墓碑 | 持久化 KV/Merkle 数据库（RocksDB/MDBX）+ 独立 HSM 单调计数器 |
+| **MTC 树结构** | 256 层 SHA3-256 稀疏默克尔树 + 自动滚动窗口树头（JSON & CBOR） | IETF PLANTS 追加型稠密默克尔树 + TLS `TrustAnchorIdentifier` 线缆编码 |
+| **dACME 域名核验** | 支持回环与真实 DNS `--public-http01`（含私网 SSRF 屏蔽）+ 纯 Rust RFC 1035 `dns-01`（含泛域名） | 全球多 ASN 权威 DNS A/AAAA、`TLS-ALPN-01` 与严格 `CAA 0 issue "quantumtrust.network"` |
 | **可复用密钥 IBE** | ZK 绑定密文级门限 MLWE-KEM | 完整分布式 MP12 离散高斯陷门采样（`Amber / BCHK+`，ePrint 2026/021） |
 | **HSM 托管与审计** | 纯软件原型（`fips_140_3_l3_hsm_attested = false`） | PKCS#11 / FIPS 140-3 Level 3 HSM 集成 + 独立第三方密码学与 WebTrust / ETSI 审计 |

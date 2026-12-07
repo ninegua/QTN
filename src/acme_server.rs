@@ -1,48 +1,67 @@
-//! QuantumTrust Network `v0.3.0` Unified Dual-Plane Gateway & RFC 8555 ACME v2 Server (Hardened).
+//! QuantumTrust Network `v0.4.0` Unified Dual-Plane ACME v2 Gateway, Chain RPC & CBOR Persistence.
 //!
-//! Security upgrades over v0.2.1:
-//! - **Authenticated `/pki/vetkd/derive` & `/pki/iccsa/register`**: Both require valid RFC 8555
-//!   `ML-DSA-65` JWS (`kid`) authentication; `/pki/vetkd/derive` enforces gateway scope
-//!   (`"sys:vetkd::acme-gateway"`) + account-bound identity + replica-side ZK ciphertext proof;
-//!   `/pki/iccsa/register` forbids hijacking reserved `dns:` namespace and enforces URI ownership.
-//! - **Hardened `/acme/revoke-cert`**: Cryptographically verifies the submitted certificate against
-//!   the Issuing CA's `ML-DSA-65` public key (`verify_and_extract_x509_cert_serial_and_pk`), AND
-//!   enforces `cert_serial_to_account[serial] == caller.account_id` for `kid` revocations.
-//! - **Account ownership checks** on `/acme/order/{id}` and `/acme/cert/{id}`.
-//! - **DV CSR sanitization**: Rejects unverified `email_sans`, enforces `CN ∈ authorized DNS SANs`,
-//!   forces `O = "ACME DV Validated Subscriber"`, uses pure `serverAuth` EKU (`EndEntityTlsServer`),
-//!   126-bit random serials (CA/B BR §7.1), and overlapping validator quorum across ALL order SANs.
-//! - **HTTP DoS limits**: `2 MiB` max body (`413`), max 64 headers, `8 KiB` max header line,
-//!   `10 s` read/write timeouts, bounded FIFO `active_nonces` (`10,000`), concurrency cap (`128`).
-//! - **OS CSPRNG** (`os_seeded_rng()`) and authenticated `ML-DSA-65` P2P RPC to all 13 replicas.
-//! - **Preserved CRL historical `revocationDate`** + RFC 9773 ACME Renewal Information (`ARI`) stub
-//!   + independent mirror cosignatures on `SignedMtcTreeHead`.
-//!
-//! > **Prototype Note**: Local loopback HTTP-01 (`127.0.0.1:<port>`) is allowed ONLY when
-//! > `allow_loopback_http01_test_port == true`. Public production deployment must resolve real
-//! > authoritative DNS A/AAAA and verify DNS `CAA` (`0 issue "quantumtrust.network"`) from
-//! > geographically diverse ASNs, and enforce `h -> h+1` post-finality async order issuance.
+//! ## Major `v0.4.0` Minimum-Usable-Loop Upgrades over `v0.3.0`
+//! 1. **Single Source of Truth (`pub chain: QuantumTrustChain`)**: ACME issuance, revocation,
+//!    `PQ-ICCSA` lifecycle, and `PQ-vetKD` derivations directly settle proportional weighted `Quota`
+//!    energy, 50% burst burns, 100% mandatory floor burns, or **Web2 EAB Sponsor buyback-burns**
+//!    on the live PoS-BFT chain ledger — producing real `43-of-64` PQ-finalized blocks!
+//! 2. **Dynamic Real UTC Clock (`time_util`)**: Eliminates all hardcoded certificate, CRL, and ARI
+//!    timestamps; computes dynamic **RFC 9773 ARI** renewal windows (with immediate renewal upon
+//!    revocation and `Retry-After: 21600`).
+//! 3. **Automatic Pre-Signature Pool Replenishment**: Calls `chain.ensure_presig_bundles(2, 4)`
+//!    over authenticated CBOR/`COSE_Sign1` TCP RPC so issuance never stalls after 15 certificates.
+//! 4. **Live Rolling MTC Tree Head + CBOR Support**: Re-signs `SignedMtcTreeHead` (`11-of-16` Root
+//!    quorum + 2 independent mirror cosignatures) after every SMT-CT mutation; exposes
+//!    `GET /pki/mtc/tree-head[?format=cbor]` and `GET /pki/mtc/bundle/{serial_hex}[?format=cbor]`.
+//! 5. **Standard ACME Interoperability (RFC 8555)**:
+//!    - Accepts BOTH **`ML-DSA-65` (`kty: AKP`, RFC 9964)** AND standard **`ES256` (`kty: EC, P-256`)**
+//!      account JWS keys (for Certbot / Caddy / Lego onboarding).
+//!    - **`POST /acme/key-change`** (RFC 8555 §7.3.5 nested JWS) allowing `ES256 -> ML-DSA-65`
+//!      upgrade with optional irreversible `pqLock: true` quantum ratchet.
+//!    - **`POST /acme/acct/{id}`** (update contacts / deactivate) & **`POST /acme/acct/{id}/orders`**.
+//!    - **RFC 8555 §7.3.4 External Account Binding (`EAB`, `HS256`)** for Web2 zero-token Sponsor billing.
+//!    - **`http-01`** (loopback devnet OR real DNS + private-IP SSRF guard) **AND `dns-01`**
+//!      (pure-Rust RFC 1035 UDP TXT queries supporting **wildcard `*.example.com`** identifiers!).
+//!    - **Certificate profiles** (`tls-server` 90d pure `serverAuth`, `shortlived` 7d CQRP pure
+//!      `serverAuth`, `tls-client` 90d pure `clientAuth`, `mtls` 90d Track B dual EKU + URI SANs).
+//!    - Leaf X.509v3 **CDP** (`/pki/crl.pem`) and **AIA `caIssuers`** (`/pki/ica.pem`).
+//! 6. **Atomic Canonical CBOR Disk Persistence (`--data-dir`)**: Wires per-replica `fsync`ed WAL
+//!    tombstones (`wal/replica-{id}.wal`), `devnet_keys.cbor` (`0o600`), and `state.cbor` (`cbor2`).
+//! 7. **Chain Ledger RPC & Observability**: `/chain/status`, `/chain/account/{hex}`, `/chain/blocks`,
+//!    `/chain/block/{h}`, `/chain/receipt/{id}`, `/chain/audit/smt`, `POST /chain/tx` (CBOR & JSON),
+//!    `POST /chain/faucet` (devnet-only), `/pki/iccsa/revoke`, `/pki/iccsa/rotate`, `/metrics`.
 
+use crate::chain_kernel::{
+    derive_account_id, AccountId, ChainLedgerSnapshot, CosePasskeyAlg, GatewayFeeReceipt,
+    PasskeyCredential, QuantumTrustChain, SignedPasskeyTx, ENERGY_COST_MTC_ENTRY,
+    ENERGY_COST_PQ_VETKD, ENERGY_COST_REVOCATION, ENERGY_COST_THRESHOLD_X509, FEE_MTC_ENTRY_UQTN,
+    FEE_PQ_VETKD_UQTN, FEE_REVOCATION_UQTN, FEE_THRESHOLD_X509_UQTN, FLOOR_BURN_VETKD_UQTN,
+    FLOOR_BURN_X509_UQTN, MICRO_QTN,
+};
 use crate::csr::{parse_and_verify_mldsa65_csr, verify_and_extract_x509_cert_serial_and_pk};
-use crate::dkg::PqKeyTranscript;
 use crate::fast_plane::{ConsensusBlockSignature, FastConsensusPlane, PqIccsaCredential};
 use crate::mtc_cqrp::{
-    issue_threshold_mtc_tree_head, SignedMtcTreeHead, DEFAULT_LEAF_VALIDITY_BLOCKS,
+    issue_threshold_mtc_tree_head, MtcTlsHandshakeBundle, SignedMtcTreeHead,
+    CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS,
 };
 use crate::p2p_node::{
-    is_safe_dns_name, spawn_replica_tcp_daemon, NetworkedP2pCluster, SignedNodeAcmeAttestation,
+    is_safe_acme_dns_identifier, spawn_replica_tcp_daemon, NetworkedP2pCluster,
+    SignedNodeAcmeAttestation,
 };
-use crate::pki_chain::{PkiBlockHeader, QuantumTrustPkiBlockchain};
-use crate::pq_vetkd::{
-    run_pq_vetkd_dkg, PqTransportPublicKey, PqVetKdCiphertext, PqVetKdMasterPublicKey,
-};
-use crate::ring::{os_seeded_rng, PK_BYTES, SIG_BYTES};
-use crate::shamir::{NodeId, PairwisePrfBook};
+use crate::pki_chain::{PkiBlockHeader, QuantumTrustPkiBlockchain, ThresholdCaCommittee};
+use crate::pq_vetkd::{run_pq_vetkd_dkg, PqTransportPublicKey, PqVetKdCiphertext};
+use crate::ring::{ct_eq_bytes, os_seeded_rng, PK_BYTES, SIG_BYTES};
+use crate::shamir::{setup_pairwise_prf_network, NodeId};
 use crate::signer::{aggregate_bundle_and_finalize, ThresholdSignError};
-use crate::smt_ct::{
-    cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256, SparseMerklePkiTree,
+use crate::smt_ct::{cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256};
+use crate::storage::{
+    load_cbor_if_exists, load_or_create_devnet_seed, replica_wal_path, save_cbor_atomic,
+    state_snapshot_path, STORAGE_SCHEMA_VERSION,
 };
-use crate::stash::{NonceSamplingMode, PreSignatureBundlePublic};
+use crate::time_util::{
+    compute_ari_window_rfc3339, format_rfc3339_from_unix, leaf_validity_window, unix_now_secs,
+    x509_now_utc, x509_offset_days_utc, DEFAULT_LEAF_VALIDITY_DAYS, SHORTLIVED_LEAF_VALIDITY_DAYS,
+};
 use crate::x509::{
     assemble_x509_certificate_der, assemble_x509_crl_der, build_tbs_certificate_der,
     build_tbs_crl_der, encode_spki_ml_dsa_65, generate_random_serial_16, to_pem, CertProfile,
@@ -51,8 +70,11 @@ use crate::x509::{
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use fips204::ml_dsa_65;
-use fips204::traits::{KeyGen, SerDes, Verifier};
-use rand::RngExt;
+use fips204::traits::{KeyGen, SerDes, Verifier as FipsVerifier};
+use p256::ecdsa::signature::Verifier as P256Verifier;
+use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
+use p256::EncodedPoint;
+use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -60,7 +82,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -71,35 +94,343 @@ const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
 const MAX_ACTIVE_NONCES: usize = 10_000;
 const MAX_CONCURRENT_HTTP_CONNS: usize = 128;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PqJwk {
-    pub kty: String,
-    pub alg: String,
-    #[serde(rename = "pub")]
-    pub pub_b64: String,
+pub const DEFAULT_DEVNET_SPONSOR_KID: &str = "devnet-sponsor-1";
+pub const DEFAULT_DEVNET_SPONSOR_SECRET: &str = "qtn-devnet-sponsor-hmac-secret-v4";
+pub const GATEWAY_PROPOSER_ACCOUNT: AccountId = [0xBB; 32];
+
+/// Configuration for launching a QuantumTrust `v0.4.0` Unified ACME v2 & Chain RPC Node.
+#[derive(Clone, Debug)]
+pub struct GatewayConfig {
+    pub bind_addr: String,
+    /// Optional external base URL when deployed behind an HTTPS reverse proxy (e.g. Caddy/Nginx).
+    pub public_base_url: Option<String>,
+    pub default_http01_port: u16,
+    /// `true` for local loopback testing (`127.0.0.1:<port>`); `false` resolves real public DNS
+    /// port 80 and blocks private/loopback IP ranges (SSRF protection).
+    pub allow_loopback_http01: bool,
+    /// Optional DNS resolver `ip:port` for RFC 8555 §8.4 `dns-01` TXT challenges (e.g. `1.1.1.1:53`
+    /// or a local mock UDP resolver `127.0.0.1:18853`).
+    pub dns_resolver: Option<String>,
+    /// Optional directory for persistent `state.cbor`, `devnet_keys.cbor`, and `wal/replica-*.wal`.
+    pub data_dir: Option<PathBuf>,
+    /// Enables `POST /chain/faucet` on local devnets (disable on public/incentivized testnets!).
+    pub devnet_faucet_enabled: bool,
+    /// When `true` (default in devnet), newly created non-EAB ACME accounts receive a welcome
+    /// onboarding grant (`100 QTN` bond = `200 pt/24h` + `50 QTN` liquid) so Certbot/E2E still
+    /// exercise real `Quota` energy & `QTN` burns. Set `false` (`--strict-billing`) to require
+    /// manual funding via faucet/tx or valid EAB sponsor binding.
+    pub auto_fund_devnet_acme: bool,
+    /// Registered Web2 Sponsor EAB HMAC-SHA256 keys (`kid -> raw secret bytes`).
+    pub sponsor_eab_keys: BTreeMap<String, Vec<u8>>,
 }
 
-impl PqJwk {
-    pub fn decode_mldsa65_pk(&self) -> Result<[u8; PK_BYTES], String> {
-        if self.kty != "AKP" || self.alg != "ML-DSA-65" {
-            return Err("expected RFC 9964 JWK with kty='AKP' and alg='ML-DSA-65'".into());
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        let mut sponsors = BTreeMap::new();
+        sponsors.insert(
+            DEFAULT_DEVNET_SPONSOR_KID.to_string(),
+            DEFAULT_DEVNET_SPONSOR_SECRET.as_bytes().to_vec(),
+        );
+        Self {
+            bind_addr: "127.0.0.1:18880".to_string(),
+            public_base_url: None,
+            default_http01_port: 18881,
+            allow_loopback_http01: true,
+            dns_resolver: None,
+            data_dir: None,
+            devnet_faucet_enabled: true,
+            auto_fund_devnet_acme: true,
+            sponsor_eab_keys: sponsors,
         }
-        let raw = URL_SAFE_NO_PAD
-            .decode(&self.pub_b64)
-            .map_err(|_| "invalid base64url in JWK pub")?;
-        raw.as_slice()
-            .try_into()
-            .map_err(|_| format!("expected {}B ML-DSA-65 public key in JWK", PK_BYTES))
+    }
+}
+
+/// Handle returned by [`start_gateway_with_config`] supporting clean shutdown (for restarts & tests).
+#[derive(Clone)]
+pub struct GatewayShutdownHandle {
+    stop_flag: Arc<AtomicBool>,
+    listen_addr: SocketAddr,
+}
+
+impl GatewayShutdownHandle {
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.listen_addr, Duration::from_millis(100));
+    }
+}
+
+/// Dual-algorithm ACME JWK supporting BOTH **RFC 9964 `ML-DSA-65` (`kty = "AKP"`)** AND
+/// standard **RFC 7518 `ES256` (`kty = "EC", crv = "P-256"`)** for Certbot / Caddy / Lego!
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AcmeJwk {
+    pub kty: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alg: Option<String>,
+    #[serde(rename = "pub", default, skip_serializing_if = "Option::is_none")]
+    pub pub_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crv: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub x: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub y: Option<String>,
+}
+
+/// Backwards-compatible alias for `v0.3.0` imports.
+pub type PqJwk = AcmeJwk;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DecodedAcmeKey {
+    MlDsa65([u8; PK_BYTES]),
+    Es256Sec1(Vec<u8>),
+}
+
+impl DecodedAcmeKey {
+    pub fn cose_alg(&self) -> CosePasskeyAlg {
+        match self {
+            Self::MlDsa65(_) => CosePasskeyAlg::MlDsa65PostQuantum,
+            Self::Es256Sec1(_) => CosePasskeyAlg::Es256Classical,
+        }
     }
 
-    pub fn rfc7638_thumbprint(&self) -> String {
-        let canonical = format!(
-            r#"{{"alg":"{}","kty":"{}","pub":"{}"}}"#,
-            self.alg, self.kty, self.pub_b64
-        );
-        let digest = Sha256::digest(canonical.as_bytes());
-        URL_SAFE_NO_PAD.encode(digest)
+    pub fn jws_alg_name(&self) -> &'static str {
+        match self {
+            Self::MlDsa65(_) => "ML-DSA-65",
+            Self::Es256Sec1(_) => "ES256",
+        }
     }
+
+    pub fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::MlDsa65(a) => a.as_slice(),
+            Self::Es256Sec1(v) => v.as_slice(),
+        }
+    }
+
+    pub fn verify_jws_signature(&self, signing_input: &[u8], sig_bytes: &[u8]) -> Result<(), String> {
+        match self {
+            Self::MlDsa65(pk_arr) => {
+                let sig_arr: [u8; SIG_BYTES] = sig_bytes
+                    .try_into()
+                    .map_err(|_| "invalid ML-DSA-65 JWS signature length (expected 3309 B)")?;
+                let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_arr)
+                    .map_err(|_| "malformed ML-DSA-65 public key")?;
+                if pk.verify(signing_input, &sig_arr, b"") {
+                    Ok(())
+                } else {
+                    Err("ML-DSA-65 JWS signature verification failed".into())
+                }
+            }
+            Self::Es256Sec1(sec1) => {
+                let sig = P256Signature::from_slice(sig_bytes)
+                    .map_err(|_| "invalid ES256 JWS signature length (expected 64 B raw r||s)")?;
+                let vk = P256VerifyingKey::from_sec1_bytes(sec1)
+                    .map_err(|_| "malformed NIST P-256 public key")?;
+                vk.verify(signing_input, &sig)
+                    .map_err(|_| "ES256 (NIST P-256) JWS signature verification failed".into())
+            }
+        }
+    }
+}
+
+impl AcmeJwk {
+    pub fn from_mldsa65_pk(pk: &[u8; PK_BYTES]) -> Self {
+        Self {
+            kty: "AKP".into(),
+            alg: Some("ML-DSA-65".into()),
+            pub_b64: Some(URL_SAFE_NO_PAD.encode(pk)),
+            crv: None,
+            x: None,
+            y: None,
+        }
+    }
+
+    pub fn from_p256_sec1(sec1: &[u8]) -> Result<Self, String> {
+        let vk = P256VerifyingKey::from_sec1_bytes(sec1)
+            .map_err(|_| "invalid NIST P-256 SEC1 public key")?;
+        let pt = vk.to_encoded_point(false);
+        let x = pt.x().ok_or("missing P-256 x")?;
+        let y = pt.y().ok_or("missing P-256 y")?;
+        Ok(Self {
+            kty: "EC".into(),
+            alg: None,
+            pub_b64: None,
+            crv: Some("P-256".into()),
+            x: Some(URL_SAFE_NO_PAD.encode(x)),
+            y: Some(URL_SAFE_NO_PAD.encode(y)),
+        })
+    }
+
+    pub fn decode_key(&self) -> Result<DecodedAcmeKey, String> {
+        match self.kty.as_str() {
+            "AKP" => {
+                if self.alg.as_deref() != Some("ML-DSA-65") {
+                    return Err("AKP JWK requires alg='ML-DSA-65' (RFC 9964)".into());
+                }
+                let pub_b64 = self
+                    .pub_b64
+                    .as_deref()
+                    .ok_or("AKP JWK missing 'pub' parameter")?;
+                let raw = URL_SAFE_NO_PAD
+                    .decode(pub_b64)
+                    .map_err(|_| "invalid base64url in AKP JWK 'pub'")?;
+                let arr: [u8; PK_BYTES] = raw
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| format!("expected {}B ML-DSA-65 public key in JWK", PK_BYTES))?;
+                ml_dsa_65::PublicKey::try_from_bytes(arr)
+                    .map_err(|_| "malformed ML-DSA-65 public key")?;
+                Ok(DecodedAcmeKey::MlDsa65(arr))
+            }
+            "EC" => {
+                if self.crv.as_deref() != Some("P-256") {
+                    return Err("EC JWK requires crv='P-256' (ES256)".into());
+                }
+                if let Some(ref a) = self.alg {
+                    if a != "ES256" {
+                        return Err("EC P-256 JWK alg must be 'ES256' if present".into());
+                    }
+                }
+                let xb = URL_SAFE_NO_PAD
+                    .decode(self.x.as_deref().ok_or("EC JWK missing 'x'")?)
+                    .map_err(|_| "invalid base64url in EC JWK 'x'")?;
+                let yb = URL_SAFE_NO_PAD
+                    .decode(self.y.as_deref().ok_or("EC JWK missing 'y'")?)
+                    .map_err(|_| "invalid base64url in EC JWK 'y'")?;
+                let xa: [u8; 32] = xb.try_into().map_err(|_| "P-256 x must be 32 bytes")?;
+                let ya: [u8; 32] = yb.try_into().map_err(|_| "P-256 y must be 32 bytes")?;
+                let pt = EncodedPoint::from_affine_coordinates(&xa.into(), &ya.into(), false);
+                let vk = P256VerifyingKey::from_encoded_point(&pt)
+                    .map_err(|_| "invalid P-256 curve point in JWK")?;
+                Ok(DecodedAcmeKey::Es256Sec1(vk.to_sec1_bytes().to_vec()))
+            }
+            other => Err(format!(
+                "unsupported JWK kty '{}' (expected 'AKP' for ML-DSA-65 or 'EC' for P-256 ES256)",
+                other
+            )),
+        }
+    }
+
+    /// Computes exact **RFC 7638** canonical JSON JWK Thumbprint (strict lexicographic key order).
+    pub fn rfc7638_thumbprint(&self) -> String {
+        let canonical = if self.kty == "EC" {
+            format!(
+                r#"{{"crv":"{}","kty":"EC","x":"{}","y":"{}"}}"#,
+                self.crv.as_deref().unwrap_or(""),
+                self.x.as_deref().unwrap_or(""),
+                self.y.as_deref().unwrap_or("")
+            )
+        } else {
+            format!(
+                r#"{{"alg":"{}","kty":"{}","pub":"{}"}}"#,
+                self.alg.as_deref().unwrap_or(""),
+                self.kty,
+                self.pub_b64.as_deref().unwrap_or("")
+            )
+        };
+        URL_SAFE_NO_PAD.encode(Sha256::digest(canonical.as_bytes()))
+    }
+}
+
+/// Pure-Rust RFC 2104 HMAC-SHA256 for RFC 8555 §7.3.4 External Account Binding (`HS256`).
+fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
+    let mut k_block = [0u8; 64];
+    if key.len() > 64 {
+        let h = Sha256::digest(key);
+        k_block[..32].copy_from_slice(&h);
+    } else {
+        k_block[..key.len()].copy_from_slice(key);
+    }
+    let mut i_key_pad = [0x36u8; 64];
+    let mut o_key_pad = [0x5cu8; 64];
+    for i in 0..64 {
+        i_key_pad[i] ^= k_block[i];
+        o_key_pad[i] ^= k_block[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(i_key_pad);
+    inner.update(msg);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(o_key_pad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+fn verify_eab_hs256(
+    eab_val: &Value,
+    expected_url: &str,
+    outer_jwk: &AcmeJwk,
+    sponsor_keys: &BTreeMap<String, Vec<u8>>,
+) -> Result<String, String> {
+    let prot_b64 = eab_val["protected"]
+        .as_str()
+        .ok_or("EAB missing protected")?;
+    let pay_b64 = eab_val["payload"].as_str().ok_or("EAB missing payload")?;
+    let sig_b64 = eab_val["signature"]
+        .as_str()
+        .ok_or("EAB missing signature")?;
+
+    let prot_bytes = URL_SAFE_NO_PAD
+        .decode(prot_b64)
+        .map_err(|_| "EAB bad protected base64url")?;
+    let prot_json: Value =
+        serde_json::from_slice(&prot_bytes).map_err(|_| "EAB bad protected JSON")?;
+    if prot_json["alg"].as_str() != Some("HS256") {
+        return Err("EAB requires alg='HS256' (RFC 8555 §7.3.4)".into());
+    }
+    if prot_json["url"].as_str() != Some(expected_url) {
+        return Err("EAB protected url mismatch".into());
+    }
+    let kid = prot_json["kid"]
+        .as_str()
+        .ok_or("EAB protected header missing 'kid'")?;
+    let secret = sponsor_keys
+        .get(kid)
+        .ok_or_else(|| format!("unknown EAB sponsor kid '{}'", kid))?;
+
+    let pay_bytes = URL_SAFE_NO_PAD
+        .decode(pay_b64)
+        .map_err(|_| "EAB bad payload base64url")?;
+    let bound_jwk: AcmeJwk =
+        serde_json::from_slice(&pay_bytes).map_err(|_| "EAB payload must be account JWK")?;
+    if bound_jwk.rfc7638_thumbprint() != outer_jwk.rfc7638_thumbprint() {
+        return Err("EAB payload JWK does not match outer account JWK".into());
+    }
+
+    let sig = URL_SAFE_NO_PAD
+        .decode(sig_b64)
+        .map_err(|_| "EAB bad signature base64url")?;
+    let signing_input = format!("{}.{}", prot_b64, pay_b64);
+    let expected = hmac_sha256(secret, signing_input.as_bytes());
+    if !ct_eq_bytes(&sig, &expected) {
+        return Err("EAB HMAC-SHA256 signature verification failed".into());
+    }
+    Ok(kid.to_string())
+}
+
+fn sponsor_account_id(sponsor_kid: &str) -> AccountId {
+    let mut h = Sha256::new();
+    h.update(b"QTN-SPONSOR-ACCT-V4|");
+    h.update(sponsor_kid.as_bytes());
+    h.finalize().into()
+}
+
+fn compute_rfc9773_cert_id(aki_20: &[u8; 20], serial_be: &[u8]) -> String {
+    format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(aki_20),
+        URL_SAFE_NO_PAD.encode(serial_be)
+    )
+}
+
+fn is_safe_uri_san(uri: &str) -> bool {
+    !uri.is_empty()
+        && uri.len() <= 256
+        && uri.contains("://")
+        && uri.bytes().all(|b| b.is_ascii_graphic())
+        && !uri.to_lowercase().starts_with("dns:")
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -112,52 +443,80 @@ struct JwsFlattened {
 #[derive(Clone, Debug, Deserialize)]
 struct JwsProtectedHeader {
     alg: String,
-    nonce: String,
+    #[serde(default)]
+    nonce: Option<String>,
     url: String,
     #[serde(default)]
-    jwk: Option<PqJwk>,
+    jwk: Option<AcmeJwk>,
     #[serde(default)]
     kid: Option<String>,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcmeAccount {
     pub account_id: String,
-    pub jwk: PqJwk,
-    pub pk_bytes: [u8; PK_BYTES],
+    pub chain_account_id: AccountId,
+    pub jwk: AcmeJwk,
     pub thumbprint: String,
     pub contacts: Vec<String>,
+    pub status: String, // "valid" | "deactivated"
+    pub pq_lock: bool,
+    pub sponsor_id: Option<String>,
 }
 
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcmeAuthz {
     pub authz_id: String,
     pub order_id: String,
     pub account_id: String,
     pub domain: String,
+    pub wildcard: bool,
     pub status: String,
-    pub chall_id: String,
+    pub http_chall_id: Option<String>,
+    pub dns_chall_id: String,
     pub token: String,
-    pub chall_status: String,
+    pub http_chall_status: String,
+    pub dns_chall_status: String,
     pub attestations: Vec<SignedNodeAcmeAttestation>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AcmeOrder {
     pub order_id: String,
     pub account_id: String,
     pub domains: Vec<String>,
+    pub uri_sans: Vec<String>,
+    pub profile_name: String, // "tls-server" | "shortlived" | "tls-client" | "mtls"
     pub status: String,
+    pub expires_rfc3339: String,
     pub authz_ids: Vec<String>,
     pub cert_id: Option<String>,
+    pub cert_serial_hex: Option<String>,
+    pub ari_cert_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CertAriMeta {
+    pub serial_be: Vec<u8>,
+    pub cert_id: String,
+    pub ari_cert_id: String,
+    pub profile_name: String,
+    pub not_before_unix: u64,
+    pub not_after_unix: u64,
+    pub revoked: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct IccsaRegisterRequest {
     pub identity_uri: String,
     pub spki_sha256_hex: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct IccsaRevokeRequest {
+    pub identity_uri: String,
+    #[serde(default)]
+    pub reason_code: u8,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -168,38 +527,84 @@ pub struct VetKdDeriveHttpRequest {
     pub transport_public_key: PqTransportPublicKey,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct FaucetHttpRequest {
+    account_id_hex: String,
+    #[serde(default)]
+    cred_id: Option<String>,
+    #[serde(default)]
+    alg: Option<String>, // "ML-DSA-65" | "ES256"
+    #[serde(default)]
+    public_key_hex: Option<String>,
+    #[serde(default)]
+    pq_lock: bool,
+    #[serde(default)]
+    add_bond_uqtn: u64,
+    #[serde(default)]
+    add_liquid_uqtn: u64,
+}
+
+/// Complete CBOR-serializable gateway + chain snapshot stored atomically at `<data_dir>/state.cbor`.
+#[derive(Clone, Serialize, Deserialize)]
+struct GatewayPersistentSnapshot {
+    schema_version: u32,
+    root_cert_der: Vec<u8>,
+    ica_cert_der: Vec<u8>,
+    latest_crl_der: Vec<u8>,
+    latest_mtc_tree_head: SignedMtcTreeHead,
+    mtc_window_id: u64,
+    next_vetkd_session: u64,
+    iccsa_uri_index: Vec<(String, Hash256)>,
+    iccsa_uri_owners: Vec<(String, String)>,
+    blocks: Vec<PkiBlockHeader>,
+    accounts: Vec<AcmeAccount>,
+    orders: Vec<AcmeOrder>,
+    authzs: Vec<AcmeAuthz>,
+    chall_to_authz: Vec<(String, (String, String))>, // chall_id -> (authz_id, "http-01"|"dns-01")
+    issued_certs_pem_chain: Vec<(String, String)>,
+    cert_id_to_account: Vec<(String, String)>,
+    cert_serial_to_account: Vec<(Vec<u8>, String)>,
+    cert_ari_meta: Vec<CertAriMeta>,
+    chain_snapshot: ChainLedgerSnapshot,
+}
+
 pub struct AcmeGatewayState {
     pub base_url: String,
-    pub p2p_cluster: NetworkedP2pCluster,
-    pub fast_consensus: FastConsensusPlane,
+    pub config: GatewayConfig,
+    /// **Single source of truth** for the PoS-BFT ledger, accounts, `Quota` energy, SMT-CT tree,
+    /// `43-of-64` consensus plane, `13`-node P2P TCP cluster, `PQ-vetKD` MPK, and pre-sig stash!
+    pub chain: QuantumTrustChain,
+    /// Devnet Root CA committee kept in-process ONLY so `latest_mtc_tree_head` rolls automatically
+    /// after every issuance/revocation (production uses remote offline/HSM root window ceremonies).
+    root_ca: ThresholdCaCommittee,
+    mirror_witness_sks: BTreeMap<String, [u8; ml_dsa_65::SK_LEN]>,
+    pub mirror_witness_pks: BTreeMap<String, [u8; PK_BYTES]>,
+    pub root_pk_bytes: [u8; PK_BYTES],
+    pub latest_mtc_tree_head: SignedMtcTreeHead,
+    pub mtc_window_id: u64,
+    pub latest_crl_der: Vec<u8>,
     pub block_consensus_sigs: BTreeMap<u64, ConsensusBlockSignature>,
-    pub vetkd_mpk: PqVetKdMasterPublicKey,
     pub next_vetkd_session: u64,
     pub iccsa_uri_index: BTreeMap<String, Hash256>,
     pub iccsa_uri_owners: BTreeMap<String, String>,
-    pub ica_transcript: PqKeyTranscript,
-    pub ica_dn: DistinguishedName,
-    pub ica_ski: [u8; 20],
-    pub root_pk_bytes: [u8; PK_BYTES],
-    pub mirror_witness_pks: BTreeMap<String, [u8; PK_BYTES]>,
-    pub latest_mtc_tree_head: SignedMtcTreeHead,
-    pub root_cert_der: Vec<u8>,
-    pub ica_cert_der: Vec<u8>,
-    pub latest_crl_der: Vec<u8>,
-    pub public_bundle_queue: VecDeque<PreSignatureBundlePublic>,
-    pub smt_ct: SparseMerklePkiTree,
     pub blocks: Vec<PkiBlockHeader>,
     pub active_nonces: BTreeSet<String>,
     pub nonce_order: VecDeque<String>,
     pub accounts: BTreeMap<String, AcmeAccount>,
     pub orders: BTreeMap<String, AcmeOrder>,
     pub authzs: BTreeMap<String, AcmeAuthz>,
-    pub chall_to_authz: BTreeMap<String, String>,
+    /// `chall_id -> (authz_id, "http-01" | "dns-01")`
+    pub chall_to_authz: BTreeMap<String, (String, String)>,
     pub issued_certs_pem_chain: BTreeMap<String, String>,
     pub cert_id_to_account: BTreeMap<String, String>,
     pub cert_serial_to_account: BTreeMap<Vec<u8>, String>,
-    pub default_http01_port: u16,
-    pub allow_loopback_http01_test_port: bool,
+    pub cert_ari_by_id: BTreeMap<String, CertAriMeta>,
+    pub cert_ari_by_serial: BTreeMap<Vec<u8>, String>,
+    pub metrics_http_requests: u64,
+    pub metrics_certs_issued: u64,
+    pub metrics_certs_revoked: u64,
+    pub metrics_vetkd_derived: u64,
+    pub metrics_presig_refills: u64,
     pub rng: ChaCha20Rng,
 }
 
@@ -224,33 +629,25 @@ impl AcmeGatewayState {
         format!("{}-{}", prefix, hex::encode(raw))
     }
 
-    pub fn certify_state_root_fast_plane(
-        &mut self,
-        height: u64,
-        state_root: Hash256,
-    ) -> ConsensusBlockSignature {
-        let consensus_quorum: Vec<u32> = (1..=self.fast_consensus.pk.threshold as u32).collect();
-        let r1 = self
-            .fast_consensus
-            .preprocess_round1(&consensus_quorum, &mut self.rng);
-        let sig = self
-            .fast_consensus
-            .certify_block_root_with_view(r1, height, 0, state_root);
-        self.block_consensus_sigs.insert(height, sig.clone());
-        sig
-    }
-
     pub fn p2p_threshold_sign_tbs(
         &mut self,
         signer_set: &[NodeId],
         tbs_der: &[u8],
     ) -> Result<([u8; SIG_BYTES], usize), String> {
-        while let Some(pub_bundle) = self.public_bundle_queue.pop_front() {
+        for _attempt in 0..4 {
+            let refilled = self.chain.ensure_presig_bundles(2, 4)?;
+            if refilled > 0 {
+                self.metrics_presig_refills += refilled as u64;
+            }
+            let Some(pub_bundle) = self.chain.public_bundle_queue.pop_front() else {
+                break;
+            };
             let shares = self
+                .chain
                 .p2p_cluster
                 .request_threshold_shares(&pub_bundle, signer_set, tbs_der)?;
             match aggregate_bundle_and_finalize(
-                &self.ica_transcript,
+                &self.chain.ica_transcript,
                 &pub_bundle,
                 signer_set,
                 &shares,
@@ -262,13 +659,13 @@ impl AcmeGatewayState {
                 Ok(done) => return Ok((done.signature, done.winning_slot)),
                 Err(ThresholdSignError::AllSlotsRejected { .. }) => continue,
                 Err(ThresholdSignError::MaliciousShareDetected { disputed_slot, .. }) => {
-                    let openings = self.p2p_cluster.request_disputed_slot_masks(
+                    let openings = self.chain.p2p_cluster.request_disputed_slot_masks(
                         pub_bundle.bundle_id,
                         disputed_slot,
                         signer_set,
                     );
                     let audited = aggregate_bundle_and_finalize(
-                        &self.ica_transcript,
+                        &self.chain.ica_transcript,
                         &pub_bundle,
                         signer_set,
                         &shares,
@@ -279,132 +676,402 @@ impl AcmeGatewayState {
                     );
                     return Err(format!("byzantine threshold share detected: {:?}", audited));
                 }
-                Err(e) => return Err(format!("threshold aggregation error: {:?}", e)),
+                Err(e) => return Err(format!("threshold signing error: {:?}", e)),
             }
         }
-        Err("public PreSignatureBundle queue exhausted on gateway".into())
+        Err("threshold signing failed after pre-signature replenishment retries".into())
+    }
+
+    /// Re-signs `latest_mtc_tree_head` (`11-of-16` Root quorum + 2 independent mirror cosignatures)
+    /// so Relying Parties always observe a live window matching the current SMT-CT root!
+    pub fn roll_mtc_tree_head(&mut self) {
+        self.mtc_window_id += 1;
+        let root_quorum: Vec<NodeId> = (1..=self.root_ca.transcript.threshold as u32).collect();
+        let mut head = issue_threshold_mtc_tree_head(
+            &mut self.root_ca,
+            &root_quorum,
+            self.mtc_window_id,
+            self.chain.height,
+            &self.chain.smt_ct,
+            &mut self.rng,
+        );
+        for (wid, sk_bytes) in &self.mirror_witness_sks {
+            if let Ok(sk) = ml_dsa_65::PrivateKey::try_from_bytes(*sk_bytes) {
+                let _ = head.add_mirror_cosignature(wid, &sk);
+            }
+        }
+        self.latest_mtc_tree_head = head;
+    }
+
+    fn rebuild_and_sign_crl(&mut self, this_update_utc: &str, crl_number: u64) -> Result<(), String> {
+        let mut revoked_entries = Vec::new();
+        for (key, rec) in &self.chain.smt_ct.records {
+            if let CertLifecycleStatus::Revoked { reason_code } = rec.status {
+                let orig_date = self
+                    .chain
+                    .smt_ct
+                    .revocation_dates
+                    .get(key)
+                    .cloned()
+                    .unwrap_or_else(|| this_update_utc.to_string());
+                revoked_entries.push(RevokedEntry {
+                    serial_be: rec.serial_bytes.clone(),
+                    revocation_utc: orig_date,
+                    reason_code,
+                });
+            }
+        }
+        let next_update_utc = x509_offset_days_utc(7);
+        let tbs_crl = build_tbs_crl_der(
+            &self.chain.ica_dn,
+            &self.chain.ica_ski,
+            this_update_utc,
+            &next_update_utc,
+            crl_number,
+            &revoked_entries,
+        );
+        let signer_set: Vec<NodeId> = (1..=self.chain.ica_transcript.threshold as u32).collect();
+        let (crl_sig, _) = self.p2p_threshold_sign_tbs(&signer_set, &tbs_crl)?;
+        self.latest_crl_der = assemble_x509_crl_der(&tbs_crl, &crl_sig);
+        Ok(())
+    }
+
+    fn certify_smt_root(&mut self, height: u64, smt_root: Hash256) -> ConsensusBlockSignature {
+        let q: Vec<u32> = (1..=self.chain.fast_consensus.pk.threshold as u32).collect();
+        let r1 = self.chain.fast_consensus.preprocess_round1(&q, &mut self.rng);
+        let sig = self
+            .chain
+            .fast_consensus
+            .certify_block_root_with_view(r1, height, 0, smt_root);
+        self.block_consensus_sigs.insert(height, sig.clone());
+        sig
+    }
+
+    /// Atomically persists gateway + chain ledger state to `<data_dir>/state.cbor` if configured.
+    pub fn persist_snapshot(&self) {
+        let Some(ref dir) = self.config.data_dir else {
+            return;
+        };
+        let snap = GatewayPersistentSnapshot {
+            schema_version: STORAGE_SCHEMA_VERSION,
+            root_cert_der: self.chain.root_cert_der.clone(),
+            ica_cert_der: self.chain.ica_cert_der.clone(),
+            latest_crl_der: self.latest_crl_der.clone(),
+            latest_mtc_tree_head: self.latest_mtc_tree_head.clone(),
+            mtc_window_id: self.mtc_window_id,
+            next_vetkd_session: self.next_vetkd_session,
+            iccsa_uri_index: self
+                .iccsa_uri_index
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            iccsa_uri_owners: self
+                .iccsa_uri_owners
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            blocks: self.blocks.clone(),
+            accounts: self.accounts.values().cloned().collect(),
+            orders: self.orders.values().cloned().collect(),
+            authzs: self.authzs.values().cloned().collect(),
+            chall_to_authz: self
+                .chall_to_authz
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            issued_certs_pem_chain: self
+                .issued_certs_pem_chain
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            cert_id_to_account: self
+                .cert_id_to_account
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            cert_serial_to_account: self
+                .cert_serial_to_account
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            cert_ari_meta: self.cert_ari_by_id.values().cloned().collect(),
+            chain_snapshot: self.chain.export_ledger_snapshot(),
+        };
+        let path = state_snapshot_path(dir);
+        if let Err(e) = save_cbor_atomic(&path, &snap, false) {
+            eprintln!("[qtn-core] WARNING: failed to persist {}: {}", path.display(), e);
+        }
+    }
+
+    fn resolve_sponsor(&self, acct: &AcmeAccount) -> Option<(AccountId, String)> {
+        acct.sponsor_id
+            .as_ref()
+            .map(|sid| (sponsor_account_id(sid), sid.clone()))
+    }
+
+    fn sync_block_header_snapshot(&mut self) {
+        let active_cnt = self
+            .chain
+            .smt_ct
+            .records
+            .values()
+            .filter(|r| r.status == CertLifecycleStatus::Active)
+            .count();
+        let rev_cnt = self.chain.smt_ct.records.len() - active_cnt;
+        self.blocks.push(PkiBlockHeader {
+            height: self.chain.height,
+            smt_ct_state_root: self.chain.smt_ct.root(),
+            active_certs: active_cnt,
+            revoked_certs: rev_cnt,
+        });
+    }
+
+    fn build_mtc_bundle_for_serial(&self, serial_be: &[u8]) -> Result<MtcTlsHandshakeBundle, String> {
+        let smt_key = cert_smt_key(&self.chain.ica_ski, serial_be);
+        let rec = self
+            .chain
+            .smt_ct
+            .records
+            .get(&smt_key)
+            .ok_or("certificate serial not found in SMT-CT tree")?;
+        let proof = self.chain.smt_ct.generate_proof(&smt_key);
+        Ok(MtcTlsHandshakeBundle {
+            tree_head_window_id: self.latest_mtc_tree_head.window_id,
+            issuer_ski_hex: hex::encode(self.chain.ica_ski),
+            serial_hex: hex::encode(&rec.serial_bytes),
+            subject_dn: rec.subject_dn.clone(),
+            spki_sha256_hex: hex::encode(rec.spki_sha256),
+            logged_at_height: rec.logged_at_height,
+            updated_at_height: rec.updated_at_height,
+            expires_at_height: rec.expires_at_height,
+            compact_smt_proof_bytes: proof.to_bytes(),
+        })
+    }
+
+    /// Extracts an owned `QuantumTrustChain` (used by local Rust simulation/unit tests).
+    pub fn detach_chain_for_test(&mut self) -> QuantumTrustChain {
+        let cluster = self.chain.p2p_cluster.take_out();
+        let fast = FastConsensusPlane::bootstrap(43, 64, &mut self.rng);
+        let smt = std::mem::take(&mut self.chain.smt_ct);
+        let bundles = std::mem::take(&mut self.chain.public_bundle_queue);
+        let next_bid = self.chain.next_bundle_id;
+        let mut c = QuantumTrustChain::new(
+            smt,
+            fast,
+            cluster,
+            self.chain.ica_transcript.clone(),
+            self.chain.ica_dn.clone(),
+            self.chain.ica_ski,
+            self.chain.root_cert_der.clone(),
+            self.chain.ica_cert_der.clone(),
+            self.chain.vetkd_mpk.clone(),
+            bundles,
+        );
+        c.next_bundle_id = next_bid;
+        c
     }
 }
 
+/// Backwards-compatible quick launcher for local devnet & tests.
 pub fn start_networked_qtn_acme_cluster(
     bind_addr: &str,
     default_http01_port: u16,
 ) -> (SocketAddr, Arc<Mutex<AcmeGatewayState>>) {
-    let mut rng = os_seeded_rng();
-    let mut genesis_chain = QuantumTrustPkiBlockchain::genesis(&mut rng);
+    let cfg = GatewayConfig {
+        bind_addr: bind_addr.to_string(),
+        default_http01_port,
+        ..GatewayConfig::default()
+    };
+    let (addr, st, _handle) =
+        start_gateway_with_config(cfg).expect("start networked qtn acme cluster");
+    (addr, st)
+}
 
-    // 0. Issue Genesis Chrome CQRP MTC Tree Head (`11-of-16` Root Quorum) + 2 independent mirror cosigs
-    let root_quorum: Vec<NodeId> = (1..=11).collect();
-    let root_pk_bytes = genesis_chain.root_ca.transcript.pk_bytes;
-    let mut latest_mtc_tree_head = issue_threshold_mtc_tree_head(
-        &mut genesis_chain.root_ca,
-        &root_quorum,
-        1,
-        genesis_chain.height,
-        &genesis_chain.smt_ct,
-        &mut rng,
-    );
+/// Launches the full `v0.4.0` Unified ACME v2 + 13-Node CBOR/`COSE_Sign1` P2P Cluster + Chain RPC.
+/// If `config.data_dir` is set, reloads keys, WAL tombstones, and canonical CBOR state snapshot!
+pub fn start_gateway_with_config(
+    config: GatewayConfig,
+) -> Result<(SocketAddr, Arc<Mutex<AcmeGatewayState>>, GatewayShutdownHandle), String> {
+    let mut os_rng = os_seeded_rng();
+    let genesis_seed: [u8; 32] = if let Some(ref dir) = config.data_dir {
+        load_or_create_devnet_seed(dir, &mut os_rng)?.0
+    } else {
+        let mut s = [0u8; 32];
+        os_rng.fill(&mut s);
+        s
+    };
+    let mut key_rng = ChaCha20Rng::from_seed(genesis_seed);
+
+    let mut genesis_pki = QuantumTrustPkiBlockchain::genesis(&mut key_rng);
+    let root_pk_bytes = genesis_pki.root_ca.transcript.pk_bytes;
+
+    // 2 independent mirror witnesses (Chrome CQRP requirement)
     let mut mirror_witness_pks = BTreeMap::new();
-    for witness_id in ["mirror-eu-1.example", "mirror-us-1.example"] {
-        let mut seed = [0u8; 32];
-        rng.fill(&mut seed);
-        let (wpk, wsk) = ml_dsa_65::KG::keygen_from_seed(&seed);
-        latest_mtc_tree_head
-            .add_mirror_cosignature(witness_id, &wsk)
-            .expect("cosign genesis MTC tree head");
-        mirror_witness_pks.insert(witness_id.to_string(), wpk.into_bytes());
+    let mut mirror_witness_sks = BTreeMap::new();
+    for wid in ["mirror-eu-1.example", "mirror-us-1.example"] {
+        let mut xi = [0u8; 32];
+        key_rng.fill(&mut xi);
+        let (wpk, wsk) = ml_dsa_65::KG::keygen_from_seed(&xi);
+        mirror_witness_pks.insert(wid.to_string(), wpk.into_bytes());
+        mirror_witness_sks.insert(wid.to_string(), wsk.into_bytes());
     }
 
-    // 1. Bootstrap Fast Consensus Plane (`43-of-64`, `Q_C = 2^52 - 4095`, `K=L=10`, >128-bit PQ)
-    let fast_consensus = FastConsensusPlane::bootstrap(43, 64, &mut rng);
+    let fast_consensus = FastConsensusPlane::bootstrap(43, 64, &mut key_rng);
+    let vetkd_prf = setup_pairwise_prf_network(13, &mut key_rng);
+    let (vetkd_mpk, mut vetkd_rep_shares) = run_pq_vetkd_dkg(9, 13, &vetkd_prf, &mut key_rng);
 
-    // 2. Bootstrap ZK-Bound `PQ-vetKD` (`9-of-13`, `Q_C = 2^52 - 4095`, `K_IBE = 10`, >128-bit PQ)
-    let prf_books: BTreeMap<NodeId, PairwisePrfBook> = genesis_chain
-        .ica_apac
-        .replicas
-        .iter()
-        .map(|(&id, rep)| (id, rep.prf_book.clone()))
-        .collect();
-    let (vetkd_mpk, mut vetkd_rep_shares) = run_pq_vetkd_dkg(9, 13, &prf_books, &mut rng);
-
-    // 3. Pre-generate 16 one-time B=18 exact-uniform MPC PreSignatureBundles (`f + 1 = 5` dealers)
-    for _ in 0..16 {
-        genesis_chain.ica_apac.stash.replenish_bundle(
-            &genesis_chain.ica_apac.transcript,
-            &genesis_chain.ica_apac.replicas,
-            18,
-            NonceSamplingMode::MpcUniformDealerSum { num_dealers: 5 },
-            &mut rng,
-        );
-    }
-
-    // 4. Generate dedicated ML-DSA-65 coordinator keypair authenticating all P2P RPC requests
-    let (coord_pk, coord_sk) =
-        ml_dsa_65::KG::try_keygen().expect("generate coordinator ML-DSA-65 keypair");
+    let mut coord_seed = [0u8; 32];
+    key_rng.fill(&mut coord_seed);
+    let (coord_pk, coord_sk) = ml_dsa_65::KG::keygen_from_seed(&coord_seed);
     let coord_pk_bytes = coord_pk.into_bytes();
     let coord_sk_bytes = coord_sk.into_bytes();
 
-    // 5. Spawn 13 authenticated TCP Replica Daemons & move BOTH `ML-DSA-65` and `PQ-vetKD` shares out!
+    // Load prior snapshot BEFORE provisioning nonce bundles so we skip all WAL-consumed IDs!
+    let prior_snap: Option<GatewayPersistentSnapshot> = if let Some(ref dir) = config.data_dir {
+        let sp = state_snapshot_path(dir);
+        let loaded = load_cbor_if_exists::<GatewayPersistentSnapshot>(&sp)?;
+        if let Some(ref s) = loaded {
+            if s.schema_version != STORAGE_SCHEMA_VERSION {
+                return Err(format!(
+                    "unsupported state.cbor schema_version {} (expected {})",
+                    s.schema_version, STORAGE_SCHEMA_VERSION
+                ));
+            }
+        }
+        loaded
+    } else {
+        None
+    };
+
+    let ica_transcript = genesis_pki.ica_apac.transcript.clone();
     let mut node_addrs = BTreeMap::new();
     let mut node_auth_pks = BTreeMap::new();
-    let ica_transcript = genesis_chain.ica_apac.transcript.clone();
-
     for id in 1..=(ica_transcript.num_parties as u32) {
-        let rep_secret = genesis_chain.ica_apac.replicas.remove(&id).unwrap();
+        let rep_secret = genesis_pki.ica_apac.replicas.remove(&id).unwrap();
         let vet_secret = vetkd_rep_shares.remove(&id);
+        let wal_opt = config.data_dir.as_ref().map(|d| replica_wal_path(d, id));
         let (sock, auth_pk) = spawn_replica_tcp_daemon(
             ica_transcript.clone(),
             rep_secret,
             vet_secret,
             coord_pk_bytes,
-            None,
+            wal_opt,
         );
         node_addrs.insert(id, sock);
         node_auth_pks.insert(id, auth_pk);
     }
     assert!(
-        genesis_chain.ica_apac.replicas.is_empty() && vetkd_rep_shares.is_empty(),
+        genesis_pki.ica_apac.replicas.is_empty() && vetkd_rep_shares.is_empty(),
         "Gateway MUST hold zero ML-DSA and zero PQ-vetKD secret shares"
     );
 
     let p2p_cluster = NetworkedP2pCluster::new(node_addrs, node_auth_pks, coord_sk_bytes);
 
+    let mut chain = QuantumTrustChain::new(
+        genesis_pki.smt_ct,
+        fast_consensus,
+        p2p_cluster,
+        ica_transcript,
+        genesis_pki.ica_apac.dn,
+        genesis_pki.ica_apac.ski,
+        genesis_pki.root_cert_der,
+        genesis_pki.ica_cert_der,
+        vetkd_mpk,
+        VecDeque::new(),
+    );
+
+    // Ensure `next_bundle_id` starts strictly past any persisted/WAL-consumed bundle IDs!
     let mut public_bundle_queue = VecDeque::new();
-    while let Some((pub_b, mut per_node_nonces)) = genesis_chain.ica_apac.stash.consume_bundle() {
-        for id in 1..=(ica_transcript.num_parties as u32) {
-            let secret_nonce = per_node_nonces.remove(&id).unwrap();
-            p2p_cluster
-                .provision_nonce_share(id, &secret_nonce)
-                .expect("provision authenticated nonce share over TCP");
+    if let Some(ref snap) = prior_snap {
+        chain.root_cert_der = snap.root_cert_der.clone();
+        chain.ica_cert_der = snap.ica_cert_der.clone();
+        chain.restore_ledger_snapshot(snap.chain_snapshot.clone())?;
+        // Advance Root CA stash ID counter beyond any previously signed window so no nonce collides
+        genesis_pki
+            .root_ca
+            .stash
+            .set_next_bundle_id(snap.mtc_window_id.saturating_add(16));
+    } else {
+        while let Some((pub_b, mut per_node_nonces)) = genesis_pki.ica_apac.stash.consume_bundle() {
+            for id in 1..=(chain.ica_transcript.num_parties as u32) {
+                let secret_nonce = per_node_nonces.remove(&id).unwrap();
+                chain.p2p_cluster.provision_nonce_share(id, &secret_nonce)?;
+            }
+            chain.next_bundle_id = chain.next_bundle_id.max(pub_b.bundle_id + 1);
+            public_bundle_queue.push_back(pub_b);
         }
-        public_bundle_queue.push_back(pub_b);
+        chain.public_bundle_queue = public_bundle_queue;
+
+        // Seed devnet EAB sponsor accounts (10,000 QTN liquid each for zero-token Web2 UX!)
+        for kid in config.sponsor_eab_keys.keys() {
+            let sid = sponsor_account_id(kid);
+            let mut s_seed = [0u8; 32];
+            key_rng.fill(&mut s_seed);
+            let (spk, _) = ml_dsa_65::KG::keygen_from_seed(&s_seed);
+            let _ = chain.register_passkey_account(
+                sid,
+                PasskeyCredential {
+                    cred_id: format!("sponsor-{}", kid),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: spk.into_bytes().to_vec(),
+                },
+                true,
+                100 * MICRO_QTN,
+                10_000 * MICRO_QTN,
+            );
+        }
     }
 
-    let http_listener = TcpListener::bind(bind_addr).expect("bind ACME HTTP listener");
-    let local_http_addr = http_listener.local_addr().unwrap();
-    let base_url = format!("http://{}", local_http_addr);
+    // Ensure at least 6 fresh pre-signature bundles ready on restart (fresh OS CSPRNG nonces!)
+    chain.ensure_presig_bundles(6, 6)?;
+
+    let http_listener = TcpListener::bind(&config.bind_addr)
+        .map_err(|e| format!("bind ACME HTTP listener {}: {}", config.bind_addr, e))?;
+    http_listener
+        .set_nonblocking(false)
+        .map_err(|e| e.to_string())?;
+    let local_http_addr = http_listener.local_addr().map_err(|e| e.to_string())?;
+    let base_url = config
+        .public_base_url
+        .as_deref()
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| format!("http://{}", local_http_addr));
+
+    let placeholder_head = if let Some(ref snap) = prior_snap {
+        snap.latest_mtc_tree_head.clone()
+    } else {
+        let root_quorum: Vec<NodeId> = (1..=genesis_pki.root_ca.transcript.threshold as u32).collect();
+        let mut h = issue_threshold_mtc_tree_head(
+            &mut genesis_pki.root_ca,
+            &root_quorum,
+            1,
+            chain.height,
+            &chain.smt_ct,
+            &mut os_rng,
+        );
+        for (wid, sk_bytes) in &mirror_witness_sks {
+            let sk = ml_dsa_65::PrivateKey::try_from_bytes(*sk_bytes).unwrap();
+            h.add_mirror_cosignature(wid, &sk)?;
+        }
+        h
+    };
 
     let mut state = AcmeGatewayState {
         base_url,
-        p2p_cluster,
-        fast_consensus,
+        config,
+        chain,
+        root_ca: genesis_pki.root_ca,
+        mirror_witness_sks,
+        mirror_witness_pks,
+        root_pk_bytes,
+        latest_mtc_tree_head: placeholder_head,
+        mtc_window_id: 1,
+        latest_crl_der: Vec::new(),
         block_consensus_sigs: BTreeMap::new(),
-        vetkd_mpk,
         next_vetkd_session: 1,
         iccsa_uri_index: BTreeMap::new(),
         iccsa_uri_owners: BTreeMap::new(),
-        ica_transcript,
-        ica_dn: genesis_chain.ica_apac.dn,
-        ica_ski: genesis_chain.ica_apac.ski,
-        root_pk_bytes,
-        mirror_witness_pks,
-        latest_mtc_tree_head,
-        root_cert_der: genesis_chain.root_cert_der,
-        ica_cert_der: genesis_chain.ica_cert_der,
-        latest_crl_der: Vec::new(),
-        public_bundle_queue,
-        smt_ct: genesis_chain.smt_ct,
-        blocks: genesis_chain.blocks,
+        blocks: genesis_pki.blocks,
         active_nonces: BTreeSet::new(),
         nonce_order: VecDeque::new(),
         accounts: BTreeMap::new(),
@@ -414,85 +1081,146 @@ pub fn start_networked_qtn_acme_cluster(
         issued_certs_pem_chain: BTreeMap::new(),
         cert_id_to_account: BTreeMap::new(),
         cert_serial_to_account: BTreeMap::new(),
-        default_http01_port,
-        allow_loopback_http01_test_port: true,
-        rng,
+        cert_ari_by_id: BTreeMap::new(),
+        cert_ari_by_serial: BTreeMap::new(),
+        metrics_http_requests: 0,
+        metrics_certs_issued: 0,
+        metrics_certs_revoked: 0,
+        metrics_vetkd_derived: 0,
+        metrics_presig_refills: 0,
+        rng: os_rng,
     };
 
-    let genesis_snapshot: Vec<(u64, Hash256)> = state
-        .blocks
-        .iter()
-        .map(|b| (b.height, b.smt_ct_state_root))
-        .collect();
-    for (h, r) in genesis_snapshot {
-        state.certify_state_root_fast_plane(h, r);
+    if let Some(snap) = prior_snap {
+        state.latest_crl_der = snap.latest_crl_der;
+        state.mtc_window_id = snap.mtc_window_id;
+        state.next_vetkd_session = snap.next_vetkd_session;
+        state.iccsa_uri_index = snap.iccsa_uri_index.into_iter().collect();
+        state.iccsa_uri_owners = snap.iccsa_uri_owners.into_iter().collect();
+        state.blocks = snap.blocks;
+        state.accounts = snap
+            .accounts
+            .into_iter()
+            .map(|a| (a.account_id.clone(), a))
+            .collect();
+        state.orders = snap
+            .orders
+            .into_iter()
+            .map(|o| (o.order_id.clone(), o))
+            .collect();
+        state.authzs = snap
+            .authzs
+            .into_iter()
+            .map(|a| (a.authz_id.clone(), a))
+            .collect();
+        state.chall_to_authz = snap.chall_to_authz.into_iter().collect();
+        state.issued_certs_pem_chain = snap.issued_certs_pem_chain.into_iter().collect();
+        state.cert_id_to_account = snap.cert_id_to_account.into_iter().collect();
+        state.cert_serial_to_account = snap.cert_serial_to_account.into_iter().collect();
+        for m in snap.cert_ari_meta {
+            state
+                .cert_ari_by_serial
+                .insert(m.serial_be.clone(), m.ari_cert_id.clone());
+            state.cert_ari_by_id.insert(m.ari_cert_id.clone(), m);
+        }
+        // Re-certify latest SMT root so ICCSA fetches work immediately after restart
+        let cur_h = state.chain.height;
+        let cur_r = state.chain.smt_ct.root();
+        state.certify_smt_root(cur_h, cur_r);
+    } else {
+        let genesis_snapshot: Vec<(u64, Hash256)> = state
+            .blocks
+            .iter()
+            .map(|b| (b.height, b.smt_ct_state_root))
+            .collect();
+        for (h, r) in genesis_snapshot {
+            state.certify_smt_root(h, r);
+        }
+        let now_utc = x509_now_utc();
+        state.rebuild_and_sign_crl(&now_utc, 1)?;
+        state.persist_snapshot();
     }
 
-    let init_tbs_crl = build_tbs_crl_der(
-        &state.ica_dn,
-        &state.ica_ski,
-        "261206000000Z",
-        "261213000000Z",
-        state.blocks.len() as u64,
-        &[],
-    );
-    let init_quorum: Vec<NodeId> = (1..=9).collect();
-    let (init_crl_sig, _) = state
-        .p2p_threshold_sign_tbs(&init_quorum, &init_tbs_crl)
-        .expect("initial P2P CRL signature");
-    state.latest_crl_der = assemble_x509_crl_der(&init_tbs_crl, &init_crl_sig);
-
-    let shared_state = Arc::new(Mutex::new(state));
-    let server_state = Arc::clone(&shared_state);
+    let shared = Arc::new(Mutex::new(state));
+    let shared_srv = Arc::clone(&shared);
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop_flag);
 
     thread::spawn(move || {
-        for stream in http_listener.incoming().flatten() {
-            if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_HTTP_CONNS {
-                active_conns.fetch_sub(1, Ordering::AcqRel);
-                continue;
+        for conn in http_listener.incoming() {
+            if stop_srv.load(Ordering::SeqCst) {
+                break;
             }
-            let st = Arc::clone(&server_state);
-            let conns = Arc::clone(&active_conns);
-            thread::spawn(move || {
-                let _guard = HttpConnGuard(conns);
-                handle_http_connection(stream, st);
-            });
+            if let Ok(mut stream) = conn {
+                if active_conns.load(Ordering::Relaxed) >= MAX_CONCURRENT_HTTP_CONNS {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                    continue;
+                }
+                let st = Arc::clone(&shared_srv);
+                let ctr = Arc::clone(&active_conns);
+                ctr.fetch_add(1, Ordering::Relaxed);
+                thread::spawn(move || {
+                    struct ConnGuard(Arc<AtomicUsize>);
+                    impl Drop for ConnGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    }
+                    let _guard = ConnGuard(ctr);
+                    handle_http_connection(stream, st);
+                });
+            }
         }
     });
 
-    (local_http_addr, shared_state)
-}
-
-struct HttpConnGuard(Arc<AtomicUsize>);
-impl Drop for HttpConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::AcqRel);
-    }
+    Ok((
+        local_http_addr,
+        shared,
+        GatewayShutdownHandle {
+            stop_flag,
+            listen_addr: local_http_addr,
+        },
+    ))
 }
 
 struct HttpRequest {
     method: String,
     path: String,
+    query: BTreeMap<String, String>,
+    headers: BTreeMap<String, String>,
     body: Vec<u8>,
 }
 
 enum HttpReadError {
-    ClosedOrMalformed,
+    Malformed,
     PayloadTooLarge,
 }
 
 fn read_bounded_line(reader: &mut BufReader<&mut TcpStream>, max_bytes: usize) -> Option<String> {
-    let mut raw = Vec::new();
-    let n = reader
-        .by_ref()
-        .take((max_bytes + 1) as u64)
-        .read_until(b'\n', &mut raw)
-        .ok()?;
-    if n == 0 || raw.len() > max_bytes {
+    let mut buf = Vec::new();
+    let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', &mut buf).ok()?;
+    if n == 0 || buf.len() > max_bytes {
         return None;
     }
-    String::from_utf8(raw).ok()
+    String::from_utf8(buf).ok()
+}
+
+fn parse_query_params(raw_q: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for pair in raw_q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        if let Some((k, v)) = pair.split_once('=') {
+            out.insert(k.to_string(), v.to_string());
+        } else {
+            out.insert(pair.to_string(), String::new());
+        }
+    }
+    out
 }
 
 fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadError> {
@@ -500,76 +1228,97 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, HttpReadErro
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(stream);
     let req_line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)
-        .ok_or(HttpReadError::ClosedOrMalformed)?;
-    let parts: Vec<&str> = req_line.trim().split_whitespace().collect();
+        .ok_or(HttpReadError::Malformed)?;
+    let parts: Vec<&str> = req_line.split_whitespace().collect();
     if parts.len() < 2 {
-        return Err(HttpReadError::ClosedOrMalformed);
+        return Err(HttpReadError::Malformed);
     }
-    let method = parts[0].to_uppercase();
-    let path = parts[1].to_string();
+    let method = parts[0].to_string();
+    let raw_target = parts[1];
+    let (path, query) = match raw_target.split_once('?') {
+        Some((p, q)) => (p.to_string(), parse_query_params(q)),
+        None => (raw_target.to_string(), BTreeMap::new()),
+    };
 
-    let mut content_len = 0usize;
+    let mut headers = BTreeMap::new();
     let mut header_count = 0usize;
     loop {
         let line = read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES)
-            .ok_or(HttpReadError::ClosedOrMalformed)?;
-        if line == "\r\n" || line == "\n" {
+            .ok_or(HttpReadError::Malformed)?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
             break;
         }
         header_count += 1;
         if header_count > MAX_HTTP_HEADERS {
-            return Err(HttpReadError::ClosedOrMalformed);
+            return Err(HttpReadError::Malformed);
         }
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_len = v
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| HttpReadError::ClosedOrMalformed)?;
-                if content_len > MAX_HTTP_BODY_BYTES {
-                    return Err(HttpReadError::PayloadTooLarge);
-                }
-            }
+        if let Some((k, v)) = trimmed.split_once(':') {
+            headers.insert(k.trim().to_lowercase(), v.trim().to_string());
         }
     }
 
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if content_len > MAX_HTTP_BODY_BYTES {
+        return Err(HttpReadError::PayloadTooLarge);
+    }
     let mut body = vec![0u8; content_len];
     if content_len > 0 {
         reader
             .read_exact(&mut body)
-            .map_err(|_| HttpReadError::ClosedOrMalformed)?;
+            .map_err(|_| HttpReadError::Malformed)?;
     }
-    Ok(HttpRequest { method, path, body })
+
+    Ok(HttpRequest {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+fn wants_cbor(req: &HttpRequest) -> bool {
+    req.query.get("format").map(String::as_str) == Some("cbor")
+        || req
+            .headers
+            .get("accept")
+            .is_some_and(|a| a.contains("application/cbor"))
 }
 
 fn write_http_response(
     stream: &mut TcpStream,
-    status: u16,
+    status_code: u16,
     status_text: &str,
     content_type: &str,
     extra_headers: &[(&str, String)],
     body: &[u8],
 ) {
-    let mut hdr = format!(
+    let mut head = format!(
         "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n",
-        status,
+        status_code,
         status_text,
         content_type,
         body.len()
     );
     for (k, v) in extra_headers {
-        hdr.push_str(&format!("{}: {}\r\n", k, v));
+        let safe_v = v.replace(['\r', '\n'], "");
+        head.push_str(&format!("{}: {}\r\n", k, safe_v));
     }
-    hdr.push_str("\r\n");
-    let _ = stream.write_all(hdr.as_bytes());
-    if !body.is_empty() {
-        let _ = stream.write_all(body);
-    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body);
     let _ = stream.flush();
 }
 
 enum VerifiedJwsCaller {
-    NewOrJwk { jwk: PqJwk, pk_bytes: [u8; PK_BYTES] },
+    NewOrJwk {
+        jwk: AcmeJwk,
+        decoded: DecodedAcmeKey,
+    },
     ExistingAccount(AcmeAccount),
 }
 
@@ -602,11 +1351,11 @@ fn verify_acme_jws(
         )
     })?;
 
-    if hdr.alg != "ML-DSA-65" {
+    if hdr.alg != "ML-DSA-65" && hdr.alg != "ES256" {
         return Err((
             400,
             "urn:ietf:params:acme:error:badSignatureAlgorithm".into(),
-            "only post-quantum alg 'ML-DSA-65' (RFC 9964) is accepted".into(),
+            "supported JWS algorithms: 'ML-DSA-65' (RFC 9964) and 'ES256' (NIST P-256)".into(),
         ));
     }
 
@@ -619,7 +1368,14 @@ fn verify_acme_jws(
         ));
     }
 
-    if !state.active_nonces.remove(&hdr.nonce) {
+    let nonce = hdr.nonce.ok_or_else(|| {
+        (
+            400,
+            "urn:ietf:params:acme:error:badNonce".into(),
+            "missing ACME Replay-Nonce".into(),
+        )
+    })?;
+    if !state.active_nonces.remove(&nonce) {
         return Err((
             400,
             "urn:ietf:params:acme:error:badNonce".into(),
@@ -627,12 +1383,25 @@ fn verify_acme_jws(
         ));
     }
 
-    let (caller, pk_bytes) = match (hdr.jwk, hdr.kid) {
+    let (caller, decoded_key) = match (hdr.jwk, hdr.kid) {
         (Some(jwk), None) if allow_jwk => {
-            let pk = jwk
-                .decode_mldsa65_pk()
+            let dk = jwk
+                .decode_key()
                 .map_err(|e| (400, "urn:ietf:params:acme:error:badPublicKey".into(), e))?;
-            (VerifiedJwsCaller::NewOrJwk { jwk, pk_bytes: pk }, pk)
+            if dk.jws_alg_name() != hdr.alg {
+                return Err((
+                    400,
+                    "urn:ietf:params:acme:error:badSignatureAlgorithm".into(),
+                    format!("JWS alg '{}' does not match JWK key type", hdr.alg),
+                ));
+            }
+            (
+                VerifiedJwsCaller::NewOrJwk {
+                    jwk,
+                    decoded: dk.clone(),
+                },
+                dk,
+            )
         }
         (None, Some(kid)) => {
             let expected_prefix = format!("{}/acme/acct/", state.base_url);
@@ -650,8 +1419,36 @@ fn verify_acme_jws(
                     format!("unknown account kid: {}", kid),
                 )
             })?;
-            let pk = acct.pk_bytes;
-            (VerifiedJwsCaller::ExistingAccount(acct), pk)
+            if acct.status != "valid" {
+                return Err((
+                    403,
+                    "urn:ietf:params:acme:error:unauthorized".into(),
+                    format!("ACME account '{}' is {}", acct_id, acct.status),
+                ));
+            }
+            if acct.pq_lock && hdr.alg == "ES256" {
+                return Err((
+                    403,
+                    "urn:ietf:params:acme:error:unauthorized".into(),
+                    "QUANTUM_RATCHET_REJECTED: pq_lock active; classical ES256 barred".into(),
+                ));
+            }
+            let dk = acct
+                .jwk
+                .decode_key()
+                .map_err(|e| (500, "urn:ietf:params:acme:error:serverInternal".into(), e))?;
+            if dk.jws_alg_name() != hdr.alg {
+                return Err((
+                    400,
+                    "urn:ietf:params:acme:error:badSignatureAlgorithm".into(),
+                    format!(
+                        "JWS alg '{}' does not match registered account key '{}'",
+                        hdr.alg,
+                        dk.jws_alg_name()
+                    ),
+                ));
+            }
+            (VerifiedJwsCaller::ExistingAccount(acct), dk)
         }
         _ => {
             return Err((
@@ -669,29 +1466,10 @@ fn verify_acme_jws(
             "bad JWS signature b64url".into(),
         )
     })?;
-    let sig_arr: [u8; SIG_BYTES] = sig_vec.as_slice().try_into().map_err(|_| {
-        (
-            400,
-            "urn:ietf:params:acme:error:malformed".into(),
-            "invalid ML-DSA-65 JWS signature length".into(),
-        )
-    })?;
-
     let signing_input = format!("{}.{}", jws.protected, jws.payload);
-    let fips_pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes).map_err(|_| {
-        (
-            400,
-            "urn:ietf:params:acme:error:badPublicKey".into(),
-            "malformed ML-DSA-65 public key".into(),
-        )
-    })?;
-    if !fips_pk.verify(signing_input.as_bytes(), &sig_arr, b"") {
-        return Err((
-            403,
-            "urn:ietf:params:acme:error:unauthorized".into(),
-            "ML-DSA-65 JWS signature verification failed".into(),
-        ));
-    }
+    decoded_key
+        .verify_jws_signature(signing_input.as_bytes(), &sig_vec)
+        .map_err(|e| (403, "urn:ietf:params:acme:error:unauthorized".into(), e))?;
 
     let payload_bytes = if jws.payload.is_empty() {
         Vec::new()
@@ -733,26 +1511,139 @@ fn send_acme_problem(
 }
 
 fn format_order_json(base_url: &str, order: &AcmeOrder) -> Value {
-    let identifiers: Vec<Value> = order
+    let mut idents: Vec<Value> = order
         .domains
         .iter()
         .map(|d| json!({ "type": "dns", "value": d }))
         .collect();
-    let authz_urls: Vec<String> = order
+    for u in &order.uri_sans {
+        idents.push(json!({ "type": "uri", "value": u }));
+    }
+    let authzs: Vec<String> = order
         .authz_ids
         .iter()
         .map(|id| format!("{}/acme/authz/{}", base_url, id))
         .collect();
     let mut obj = json!({
         "status": order.status,
-        "identifiers": identifiers,
-        "authorizations": authz_urls,
+        "expires": order.expires_rfc3339,
+        "profile": order.profile_name,
+        "identifiers": idents,
+        "authorizations": authzs,
         "finalize": format!("{}/acme/finalize/{}", base_url, order.order_id),
     });
     if let Some(ref cid) = order.cert_id {
         obj["certificate"] = json!(format!("{}/acme/cert/{}", base_url, cid));
     }
+    if let Some(ref serial) = order.cert_serial_hex {
+        obj["qtnSerialHex"] = json!(serial);
+        obj["qtnMtcBundleUrl"] = json!(format!("{}/pki/mtc/bundle/{}", base_url, serial));
+    }
+    if let Some(ref ari) = order.ari_cert_id {
+        obj["qtnAriCertId"] = json!(ari);
+    }
     obj
+}
+
+fn format_account_json(base_url: &str, acct: &AcmeAccount, chain: &QuantumTrustChain) -> Value {
+    let ledger = chain.accounts.get(&acct.chain_account_id);
+    json!({
+        "status": acct.status,
+        "contact": acct.contacts,
+        "orders": format!("{}/acme/acct/{}/orders", base_url, acct.account_id),
+        "jwkThumbprint": acct.thumbprint,
+        "jwkAlg": acct.jwk.decode_key().map(|k| k.jws_alg_name()).unwrap_or("unknown"),
+        "pqLock": acct.pq_lock,
+        "sponsorId": acct.sponsor_id,
+        "chainAccountIdHex": hex::encode(acct.chain_account_id),
+        "chainLiquidUqtn": ledger.map(|a| a.liquid_uqtn).unwrap_or(0),
+        "chainLockedBondUqtn": ledger.map(|a| a.locked_bond_uqtn).unwrap_or(0),
+        "chainAvailableEnergy": ledger.map(|a| a.available_energy_at(chain.height)).unwrap_or(0),
+    })
+}
+
+fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> Option<Value> {
+    let a = chain.accounts.get(acct_id)?;
+    let creds: Vec<Value> = a
+        .credentials
+        .values()
+        .map(|c| {
+            json!({
+                "credId": c.cred_id,
+                "coseAlg": c.alg as i32,
+                "algName": match c.alg {
+                    CosePasskeyAlg::Es256Classical => "ES256",
+                    CosePasskeyAlg::MlDsa65PostQuantum => "ML-DSA-65",
+                },
+                "publicKeyBytesLen": c.public_key_bytes.len(),
+                "coseKeyCborHex": c.to_cose_key_cbor().map(hex::encode).unwrap_or_default(),
+            })
+        })
+        .collect();
+    let dels: Vec<Value> = chain
+        .delegations
+        .iter()
+        .filter(|((d, _), _)| d == acct_id)
+        .map(|((_, v), &amt)| json!({ "validatorHex": hex::encode(v), "amountUqtn": amt }))
+        .collect();
+    Some(json!({
+        "accountIdHex": hex::encode(a.account_id),
+        "pqLock": a.pq_lock,
+        "keyEpoch": a.key_epoch,
+        "txNonce": a.tx_nonce,
+        "liquidUqtn": a.liquid_uqtn,
+        "lockedBondUqtn": a.locked_bond_uqtn,
+        "delegatedUqtn": a.delegated_uqtn,
+        "delegatedInAsValidatorUqtn": chain.validator_delegated_stake_uqtn(acct_id),
+        "unbondingUqtn": a.unbonding_uqtn,
+        "unbondUnlockHeight": a.unbond_unlock_height,
+        "maxEpochEnergy": a.max_epoch_energy(),
+        "availableEnergy": a.available_energy_at(chain.height),
+        "lastEnergyEpoch": a.last_energy_epoch,
+        "energySpentInEpoch": a.energy_spent_in_epoch,
+        "guardianAccountHex": a.guardian_account.map(hex::encode),
+        "credentials": creds,
+        "delegations": dels,
+    }))
+}
+
+fn parse_account_id_hex(s: &str) -> Result<AccountId, String> {
+    let raw = hex::decode(s.trim()).map_err(|_| "invalid hex account_id")?;
+    raw.try_into()
+        .map_err(|_| "account_id must be exactly 32 bytes (64 hex chars)".into())
+}
+
+fn profile_spec(name: &str) -> Result<(CertProfile, i64, u64, bool), String> {
+    match name {
+        "tls-server" | "" => Ok((
+            CertProfile::EndEntityTlsServer,
+            DEFAULT_LEAF_VALIDITY_DAYS,
+            DEFAULT_LEAF_VALIDITY_BLOCKS,
+            false,
+        )),
+        "shortlived" => Ok((
+            CertProfile::EndEntityTlsServer,
+            SHORTLIVED_LEAF_VALIDITY_DAYS,
+            CHROME_CQRP_SHORTLIVED_BLOCKS,
+            false,
+        )),
+        "tls-client" => Ok((
+            CertProfile::EndEntityTlsClient,
+            DEFAULT_LEAF_VALIDITY_DAYS,
+            DEFAULT_LEAF_VALIDITY_BLOCKS,
+            true,
+        )),
+        "mtls" => Ok((
+            CertProfile::EndEntityMtlsDual,
+            DEFAULT_LEAF_VALIDITY_DAYS,
+            DEFAULT_LEAF_VALIDITY_BLOCKS,
+            true,
+        )),
+        other => Err(format!(
+            "unknown ACME profile '{}' (supported: tls-server, shortlived, tls-client, mtls)",
+            other
+        )),
+    }
 }
 
 fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGatewayState>>) {
@@ -763,30 +1654,52 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 &mut stream,
                 413,
                 "Payload Too Large",
-                "text/plain",
+                "application/problem+json",
                 &[],
-                b"request body exceeds 2 MiB limit",
+                br#"{"type":"urn:ietf:params:acme:error:malformed","detail":"HTTP request body exceeds 2 MiB limit","status":413}"#,
             );
             return;
         }
-        Err(HttpReadError::ClosedOrMalformed) => return,
+        Err(HttpReadError::Malformed) => return,
     };
 
+    shared_state.lock().unwrap().metrics_http_requests += 1;
+
+    // -------------------------------------------------------------------------
+    // 1. Public ACME Discovery, Nonce, & Dynamic RFC 9773 ARI
+    // -------------------------------------------------------------------------
     if req.method == "GET" && req.path == "/acme/directory" {
-        let base_url = shared_state.lock().unwrap().base_url.clone();
+        let st = shared_state.lock().unwrap();
+        let base_url = &st.base_url;
         let dir = serde_json::to_vec_pretty(&json!({
             "newNonce": format!("{}/acme/new-nonce", base_url),
             "newAccount": format!("{}/acme/new-account", base_url),
             "newOrder": format!("{}/acme/new-order", base_url),
             "revokeCert": format!("{}/acme/revoke-cert", base_url),
+            "keyChange": format!("{}/acme/key-change", base_url),
             "renewalInfo": format!("{}/acme/renewal-info", base_url),
             "meta": {
-                "version": "0.3.0-research-prototype",
+                "version": "0.4.0-devnet-prototype",
+                "chainId": st.chain.chain_id,
                 "caaIdentities": ["quantumtrust.network"],
+                "externalAccountRequired": !st.config.auto_fund_devnet_acme,
+                "supportedAccountJwsAlgs": ["ML-DSA-65", "ES256"],
+                "supportedChallenges": if st.config.dns_resolver.is_some() {
+                    json!(["http-01", "dns-01"])
+                } else {
+                    json!(["http-01"])
+                },
+                "profiles": {
+                    "tls-server": "Public/sovereign TLS server cert (pure serverAuth EKU, 90 days)",
+                    "shortlived": "Chrome CQRP short-lived TLS server cert (pure serverAuth EKU, 7 days)",
+                    "tls-client": "Track B workload/Agent client auth cert (pure clientAuth EKU, 90 days, URI SANs)",
+                    "mtls": "Track B sovereign mutual TLS cert (serverAuth + clientAuth EKU, 90 days, URI SANs)"
+                },
                 "pqSignatureSuite": "FIPS-204 ML-DSA-65 (RFC 9881 OID 2.16.840.1.101.3.4.3.18; JOSE/COSE RFC 9964)",
                 "fastConsensusPlane": "43-of-64 Lattice BFT (Q_C=2^52-4095, N=2560, >=128-bit PQ)",
                 "vetKdPlane": "9-of-13 ZK-Bound Threshold MLWE-KEM (Q_C=2^52-4095, N=2560, JWS-authenticated)",
                 "cqrpMtcTreeHead": format!("{}/pki/mtc/tree-head", base_url),
+                "chainStatus": format!("{}/chain/status", base_url),
             }
         }))
         .unwrap();
@@ -812,22 +1725,64 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         return;
     }
 
-    // RFC 9773 ACME Renewal Information (ARI) prototype endpoint
+    // Dynamic RFC 9773 ACME Renewal Information (ARI) endpoint
     if req.method == "GET" && req.path.starts_with("/acme/renewal-info/") {
+        let cert_id_param = req.path.strip_prefix("/acme/renewal-info/").unwrap_or("");
+        let st = shared_state.lock().unwrap();
+        let meta_opt = st.cert_ari_by_id.get(cert_id_param).cloned().or_else(|| {
+            hex::decode(cert_id_param)
+                .ok()
+                .and_then(|s| st.cert_ari_by_serial.get(&s))
+                .and_then(|aid| st.cert_ari_by_id.get(aid))
+                .cloned()
+        });
+        let Some(meta) = meta_opt else {
+            let body = serde_json::to_vec_pretty(&json!({
+                "type": "urn:ietf:params:acme:error:malformed",
+                "detail": format!("unknown ARI certID '{}'", cert_id_param),
+                "status": 404,
+            }))
+            .unwrap();
+            write_http_response(&mut stream, 404, "Not Found", "application/problem+json", &[], &body);
+            return;
+        };
+        let (start, end) =
+            compute_ari_window_rfc3339(meta.not_before_unix, meta.not_after_unix, meta.revoked);
         let body = serde_json::to_vec_pretty(&json!({
             "suggestedWindow": {
-                "start": "2027-02-03T00:00:00Z",
-                "end": "2027-02-05T00:00:00Z"
+                "start": start,
+                "end": end,
             },
-            "explanationURL": "https://quantumtrust.network/docs/ari"
+            "explanationURL": if meta.revoked {
+                "https://quantumtrust.network/docs/ari#revoked-immediate-renewal"
+            } else {
+                "https://quantumtrust.network/docs/ari#scheduled-renewal"
+            },
+            "qtnRevoked": meta.revoked,
+            "qtnProfile": meta.profile_name,
         }))
         .unwrap();
-        write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            &[("Retry-After", "21600".to_string())],
+            &body,
+        );
         return;
     }
 
+    // -------------------------------------------------------------------------
+    // 2. Public PKI, Rolling MTC Tree Head, Bundles (JSON & CBOR), & Metrics
+    // -------------------------------------------------------------------------
     if req.method == "GET" && req.path == "/pki/mtc/tree-head" {
         let st = shared_state.lock().unwrap();
+        if wants_cbor(&req) {
+            let cbor = st.latest_mtc_tree_head.to_cbor_bytes().unwrap();
+            write_http_response(&mut stream, 200, "OK", "application/cbor", &[], &cbor);
+            return;
+        }
         let witnesses: BTreeMap<String, String> = st
             .mirror_witness_pks
             .iter()
@@ -843,8 +1798,45 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         return;
     }
 
+    if req.method == "GET" && req.path.starts_with("/pki/mtc/bundle/") {
+        let serial_hex = req.path.strip_prefix("/pki/mtc/bundle/").unwrap_or("");
+        let Ok(serial_be) = hex::decode(serial_hex) else {
+            write_http_response(&mut stream, 400, "Bad Request", "text/plain", &[], b"bad serial hex");
+            return;
+        };
+        let st = shared_state.lock().unwrap();
+        match st.build_mtc_bundle_for_serial(&serial_be) {
+            Ok(bundle) => {
+                if wants_cbor(&req) {
+                    let cbor = bundle.to_cbor_bytes().unwrap();
+                    write_http_response(&mut stream, 200, "OK", "application/cbor", &[], &cbor);
+                } else {
+                    let body = serde_json::to_vec_pretty(&bundle).unwrap();
+                    write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+                }
+            }
+            Err(e) => {
+                write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], e.as_bytes());
+            }
+        }
+        return;
+    }
+
     if req.method == "GET" && req.path == "/pki/root.pem" {
-        let pem = to_pem("CERTIFICATE", &shared_state.lock().unwrap().root_cert_der);
+        let pem = to_pem("CERTIFICATE", &shared_state.lock().unwrap().chain.root_cert_der);
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/x-pem-file",
+            &[],
+            pem.as_bytes(),
+        );
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/pki/ica.pem" {
+        let pem = to_pem("CERTIFICATE", &shared_state.lock().unwrap().chain.ica_cert_der);
         write_http_response(
             &mut stream,
             200,
@@ -870,13 +1862,13 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
     }
 
     if req.method == "GET" && req.path == "/pki/consensus-pk" {
-        let body = serde_json::to_vec(&shared_state.lock().unwrap().fast_consensus.pk).unwrap();
+        let body = serde_json::to_vec(&shared_state.lock().unwrap().chain.fast_consensus.pk).unwrap();
         write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
         return;
     }
 
     if req.method == "GET" && req.path == "/pki/vetkd/mpk" {
-        let body = serde_json::to_vec(&shared_state.lock().unwrap().vetkd_mpk).unwrap();
+        let body = serde_json::to_vec(&shared_state.lock().unwrap().chain.vetkd_mpk).unwrap();
         write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
         return;
     }
@@ -887,24 +1879,32 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             write_http_response(&mut stream, 400, "Bad Request", "text/plain", &[], b"bad hex uri");
             return;
         };
-        let uri = String::from_utf8_lossy(&uri_bytes).to_string();
-        let st = shared_state.lock().unwrap();
-        let Some(&smt_key) = st.iccsa_uri_index.get(&uri) else {
-            write_http_response(
-                &mut stream,
-                404,
-                "Not Found",
-                "text/plain",
-                &[],
-                b"identity not found",
-            );
+        let Ok(uri_str) = String::from_utf8(uri_bytes) else {
+            write_http_response(&mut stream, 400, "Bad Request", "text/plain", &[], b"bad utf8 uri");
             return;
         };
-        let rec = &st.smt_ct.records[&smt_key];
-        let proof = st.smt_ct.generate_proof(&smt_key);
-        let blk_sig = st.block_consensus_sigs[&st.smt_ct.block_height].clone();
+        let st = shared_state.lock().unwrap();
+        let Some(&smt_key) = st.iccsa_uri_index.get(&uri_str) else {
+            write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], b"not found");
+            return;
+        };
+        let Some(rec) = st.chain.smt_ct.records.get(&smt_key) else {
+            write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], b"missing record");
+            return;
+        };
+        let cur_h = st.chain.smt_ct.block_height;
+        let proof = st.chain.smt_ct.generate_proof(&smt_key);
+        let Some(blk_sig) = st
+            .block_consensus_sigs
+            .get(&cur_h)
+            .or_else(|| st.block_consensus_sigs.values().next_back())
+            .cloned()
+        else {
+            write_http_response(&mut stream, 500, "Error", "text/plain", &[], b"missing sig");
+            return;
+        };
         let cred = PqIccsaCredential {
-            identity_uri: rec.subject_dn.clone(),
+            identity_uri: uri_str,
             record_serial_hex: hex::encode(&rec.serial_bytes),
             spki_sha256_hex: hex::encode(rec.spki_sha256),
             logged_at_height: rec.logged_at_height,
@@ -920,49 +1920,469 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
     }
 
     if req.method == "GET" && req.path == "/pki/status" {
-        let (height, state_root, blocks_len, rem_bundles, consensus_certs, nodes) = {
+        let (health, height, smt_root, active, revoked, q_len, mtc_win, persisted, burned) = {
             let st = shared_state.lock().unwrap();
+            let h = st.chain.p2p_cluster.query_cluster_health();
+            let act = st
+                .chain
+                .smt_ct
+                .records
+                .values()
+                .filter(|r| r.status == CertLifecycleStatus::Active)
+                .count();
+            let rev = st.chain.smt_ct.records.len() - act;
             (
-                st.smt_ct.block_height,
-                hex::encode(st.smt_ct.root()),
-                st.blocks.len(),
-                st.public_bundle_queue.len(),
-                st.block_consensus_sigs.len(),
-                st.p2p_cluster.query_cluster_health(),
+                h,
+                st.chain.height,
+                hex::encode(st.chain.smt_ct.root()),
+                act,
+                rev,
+                st.chain.public_bundle_queue.len(),
+                st.mtc_window_id,
+                st.config.data_dir.is_some(),
+                st.chain.cumulative_burned_uqtn,
             )
         };
         let body = serde_json::to_vec_pretty(&json!({
-            "version": "0.3.0-research-prototype",
-            "chainHeight": height,
-            "sparseMerkleCtRoot": state_root,
-            "finalizedBlocks": blocks_len,
-            "fastPlaneCertifiedBlocks": consensus_certs,
-            "fastPlaneValidatorQuorum": "43-of-64 (Q_C=2^52-4095, N=2560, >=128-bit PQ)",
-            "gatewayHoldsSecretShares": false,
+            "version": "0.4.0-devnet-prototype",
+            "blockHeight": height,
+            "smtCtStateRoot": smt_root,
+            "mtcWindowId": mtc_win,
+            "activeCertificates": active,
+            "revokedCertificates": revoked,
+            "availablePreSigBundles": q_len,
+            "autoReplenishEnabled": true,
+            "persistentStorageEnabled": persisted,
+            "cumulativeBurnedUqtn": burned,
+            "gatewayHoldsZeroSecretShares": true,
             "p2pRpcAuthEnforced": true,
-            "remainingPreSignatureBundles": rem_bundles,
-            "p2pReplicaNodes": nodes,
+            "onlineP2pNodes": health.len(),
+            "nodes": health,
         }))
         .unwrap();
         write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
         return;
     }
 
-    if req.method != "POST" {
+    if req.method == "GET" && req.path == "/metrics" {
+        let st = shared_state.lock().unwrap();
+        let active = st
+            .chain
+            .smt_ct
+            .records
+            .values()
+            .filter(|r| r.status == CertLifecycleStatus::Active)
+            .count();
+        let revoked = st.chain.smt_ct.records.len() - active;
+        let out = format!(
+            "# HELP qtn_block_height Current finalized PoS-BFT block height\n\
+             # TYPE qtn_block_height gauge\n\
+             qtn_block_height {}\n\
+             # HELP qtn_mtc_window_id Current rolling SignedMtcTreeHead window ID\n\
+             # TYPE qtn_mtc_window_id gauge\n\
+             qtn_mtc_window_id {}\n\
+             # HELP qtn_active_certificates Number of active SMT-CT records\n\
+             # TYPE qtn_active_certificates gauge\n\
+             qtn_active_certificates {}\n\
+             # HELP qtn_revoked_certificates Number of revoked SMT-CT records\n\
+             # TYPE qtn_revoked_certificates gauge\n\
+             qtn_revoked_certificates {}\n\
+             # HELP qtn_presig_bundles_available Ready 9-of-13 pre-signature bundles\n\
+             # TYPE qtn_presig_bundles_available gauge\n\
+             qtn_presig_bundles_available {}\n\
+             # HELP qtn_presig_refills_total Auto-replenished pre-signature bundles\n\
+             # TYPE qtn_presig_refills_total counter\n\
+             qtn_presig_refills_total {}\n\
+             # HELP qtn_total_supply_uqtn Total QTN supply in micro-QTN\n\
+             # TYPE qtn_total_supply_uqtn gauge\n\
+             qtn_total_supply_uqtn {}\n\
+             # HELP qtn_cumulative_burned_uqtn Total permanently burned micro-QTN\n\
+             # TYPE qtn_cumulative_burned_uqtn counter\n\
+             qtn_cumulative_burned_uqtn {}\n\
+             # HELP qtn_sponsor_burned_uqtn Web2 EAB sponsor buyback-burned micro-QTN\n\
+             # TYPE qtn_sponsor_burned_uqtn counter\n\
+             qtn_sponsor_burned_uqtn {}\n\
+             # HELP qtn_active_stake_uqtn Total actively bonded and delegated micro-QTN\n\
+             # TYPE qtn_active_stake_uqtn gauge\n\
+             qtn_active_stake_uqtn {}\n\
+             # HELP qtn_accounts_total Registered Passkey chain accounts\n\
+             # TYPE qtn_accounts_total gauge\n\
+             qtn_accounts_total {}\n\
+             # HELP qtn_http_requests_total Total HTTP requests handled\n\
+             # TYPE qtn_http_requests_total counter\n\
+             qtn_http_requests_total {}\n\
+             # HELP qtn_certs_issued_total Certificates issued via ACME finalize\n\
+             # TYPE qtn_certs_issued_total counter\n\
+             qtn_certs_issued_total {}\n\
+             # HELP qtn_certs_revoked_total Certificates revoked via ACME revoke-cert\n\
+             # TYPE qtn_certs_revoked_total counter\n\
+             qtn_certs_revoked_total {}\n\
+             # HELP qtn_vetkd_derived_total Successful PQ-vetKD derivations\n\
+             # TYPE qtn_vetkd_derived_total counter\n\
+             qtn_vetkd_derived_total {}\n",
+            st.chain.height,
+            st.mtc_window_id,
+            active,
+            revoked,
+            st.chain.public_bundle_queue.len(),
+            st.metrics_presig_refills,
+            st.chain.total_liquid_and_locked_supply_uqtn,
+            st.chain.cumulative_burned_uqtn,
+            st.chain.cumulative_fiat_sponsor_burned_uqtn,
+            st.chain.total_active_stake_uqtn(),
+            st.chain.accounts.len(),
+            st.metrics_http_requests,
+            st.metrics_certs_issued,
+            st.metrics_certs_revoked,
+            st.metrics_vetkd_derived,
+        );
         write_http_response(
             &mut stream,
-            405,
-            "Method Not Allowed",
-            "text/plain",
+            200,
+            "OK",
+            "text/plain; version=0.0.4; charset=utf-8",
             &[],
-            b"POST required",
+            out.as_bytes(),
         );
         return;
     }
 
-    // JWS-Authenticated Fast-Plane Identity Registration (`POST /pki/iccsa/register`)
-    // Blocks hijacking ACME-verified `dns:` URIs and enforces account ownership on updates!
-    if req.path == "/pki/iccsa/register" {
+    // -------------------------------------------------------------------------
+    // 3. Sovereign PoS-BFT Chain Ledger RPC (`/chain/*`)
+    // -------------------------------------------------------------------------
+    if req.method == "GET" && req.path == "/chain/status" {
+        let st = shared_state.lock().unwrap();
+        let c = &st.chain;
+        let body = serde_json::to_vec_pretty(&json!({
+            "version": "0.4.0-devnet-prototype",
+            "chainId": c.chain_id,
+            "height": c.height,
+            "smtCtRootHex": hex::encode(c.smt_ct.root()),
+            "lastBlockHeaderHashHex": hex::encode(c.last_block_header_hash),
+            "mtcWindowId": st.mtc_window_id,
+            "totalSupplyUqtn": c.total_liquid_and_locked_supply_uqtn,
+            "cumulativeBurnedUqtn": c.cumulative_burned_uqtn,
+            "cumulativeFiatSponsorBurnedUqtn": c.cumulative_fiat_sponsor_burned_uqtn,
+            "cumulativeSlashedUqtn": c.cumulative_slashed_uqtn,
+            "totalActiveStakeUqtn": c.total_active_stake_uqtn(),
+            "accountCount": c.accounts.len(),
+            "acmeAccountCount": st.accounts.len(),
+            "availablePreSigBundles": c.public_bundle_queue.len(),
+            "nextBundleId": c.next_bundle_id,
+            "pendingSyscalls": c.pending_syscalls.len(),
+            "completedReceipts": c.completed_receipts.len(),
+            "pools": {
+                "validatorProposerUqtn": c.accounts.get(&GATEWAY_PROPOSER_ACCOUNT).map(|a| a.liquid_uqtn).unwrap_or(0),
+                "signerPoolUqtn": c.accounts.get(&c.signer_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+                "archivePoolUqtn": c.accounts.get(&c.archive_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+                "insurancePoolUqtn": c.accounts.get(&c.insurance_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+            },
+            "config": {
+                "persistentDataDir": st.config.data_dir.is_some(),
+                "devnetFaucetEnabled": st.config.devnet_faucet_enabled,
+                "autoFundDevnetAcme": st.config.auto_fund_devnet_acme,
+                "allowLoopbackHttp01": st.config.allow_loopback_http01,
+                "dns01Enabled": st.config.dns_resolver.is_some(),
+            }
+        }))
+        .unwrap();
+        write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+        return;
+    }
+
+    if req.method == "GET" && req.path.starts_with("/chain/account/") {
+        let hex_id = req.path.strip_prefix("/chain/account/").unwrap_or("");
+        let Ok(acct_id) = parse_account_id_hex(hex_id) else {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &[],
+                br#"{"error":"invalid 64-char hex account_id"}"#,
+            );
+            return;
+        };
+        let st = shared_state.lock().unwrap();
+        match format_chain_account_json(&st.chain, &acct_id) {
+            Some(v) => {
+                let body = serde_json::to_vec_pretty(&v).unwrap();
+                write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+            }
+            None => {
+                write_http_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    "application/json",
+                    &[],
+                    br#"{"error":"account not found"}"#,
+                );
+            }
+        }
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/chain/blocks" {
+        let from_h: u64 = req
+            .query
+            .get("from")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let limit: usize = req
+            .query
+            .get("limit")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(50)
+            .min(200);
+        let st = shared_state.lock().unwrap();
+        let slice: Vec<_> = st
+            .chain
+            .block_summaries
+            .iter()
+            .filter(|b| b.height >= from_h)
+            .take(limit)
+            .cloned()
+            .collect();
+        let body = serde_json::to_vec_pretty(&json!({
+            "chainId": st.chain.chain_id,
+            "currentHeight": st.chain.height,
+            "count": slice.len(),
+            "blocks": slice,
+        }))
+        .unwrap();
+        write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+        return;
+    }
+
+    if req.method == "GET" && req.path.starts_with("/chain/block/") {
+        let h_str = req.path.strip_prefix("/chain/block/").unwrap_or("");
+        let Ok(h) = h_str.parse::<u64>() else {
+            write_http_response(&mut stream, 400, "Bad Request", "text/plain", &[], b"bad height");
+            return;
+        };
+        let st = shared_state.lock().unwrap();
+        if let Some(summary) = st.chain.block_summaries.iter().find(|b| b.height == h) {
+            let body = serde_json::to_vec_pretty(summary).unwrap();
+            write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+        } else {
+            write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], b"block not found");
+        }
+        return;
+    }
+
+    if req.method == "GET" && req.path.starts_with("/chain/receipt/") {
+        let id_str = req.path.strip_prefix("/chain/receipt/").unwrap_or("");
+        let Ok(cid) = id_str.parse::<u64>() else {
+            write_http_response(&mut stream, 400, "Bad Request", "text/plain", &[], b"bad call_id");
+            return;
+        };
+        let st = shared_state.lock().unwrap();
+        if let Some(rec) = st.chain.completed_receipts.get(&cid) {
+            let body = serde_json::to_vec_pretty(rec).unwrap();
+            write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+        } else {
+            write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], b"receipt not found");
+        }
+        return;
+    }
+
+    if req.method == "GET" && req.path == "/chain/audit/smt" {
+        let st = shared_state.lock().unwrap();
+        let entries: Vec<Value> = st
+            .chain
+            .smt_ct
+            .records
+            .iter()
+            .map(|(k, r)| {
+                json!({
+                    "smtKeyHex": hex::encode(k),
+                    "serialHex": hex::encode(&r.serial_bytes),
+                    "subjectDn": r.subject_dn,
+                    "spkiSha256Hex": hex::encode(r.spki_sha256),
+                    "loggedAtHeight": r.logged_at_height,
+                    "updatedAtHeight": r.updated_at_height,
+                    "expiresAtHeight": r.expires_at_height,
+                    "status": match r.status {
+                        CertLifecycleStatus::Active => json!("active"),
+                        CertLifecycleStatus::Revoked { reason_code } => json!({"revoked": reason_code}),
+                    },
+                    "revocationDateUtc": st.chain.smt_ct.revocation_dates.get(k),
+                })
+            })
+            .collect();
+        let body = serde_json::to_vec_pretty(&json!({
+            "blockHeight": st.chain.height,
+            "smtRootHex": hex::encode(st.chain.smt_ct.root()),
+            "mtcWindowId": st.mtc_window_id,
+            "recordCount": entries.len(),
+            "records": entries,
+        }))
+        .unwrap();
+        write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+        return;
+    }
+
+    if req.method == "POST" && req.path == "/chain/faucet" {
+        let mut st = shared_state.lock().unwrap();
+        if !st.config.devnet_faucet_enabled {
+            write_http_response(
+                &mut stream,
+                403,
+                "Forbidden",
+                "application/json",
+                &[],
+                br#"{"error":"devnet faucet is disabled on this node"}"#,
+            );
+            return;
+        }
+        let Ok(freq) = serde_json::from_slice::<FaucetHttpRequest>(&req.body) else {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &[],
+                br#"{"error":"invalid faucet JSON payload"}"#,
+            );
+            return;
+        };
+        let Ok(acct_id) = parse_account_id_hex(&freq.account_id_hex) else {
+            write_http_response(
+                &mut stream,
+                400,
+                "Bad Request",
+                "application/json",
+                &[],
+                br#"{"error":"invalid 64-char hex account_id_hex"}"#,
+            );
+            return;
+        };
+        let cred_opt = match (&freq.cred_id, &freq.alg, &freq.public_key_hex) {
+            (Some(cid), Some(alg_s), Some(pk_hex)) => {
+                let Ok(pk_bytes) = hex::decode(pk_hex) else {
+                    write_http_response(
+                        &mut stream,
+                        400,
+                        "Bad Request",
+                        "application/json",
+                        &[],
+                        br#"{"error":"invalid public_key_hex"}"#,
+                    );
+                    return;
+                };
+                let alg = match alg_s.as_str() {
+                    "ML-DSA-65" | "-49" | "mldsa65" => CosePasskeyAlg::MlDsa65PostQuantum,
+                    "ES256" | "-7" | "es256" => CosePasskeyAlg::Es256Classical,
+                    _ => {
+                        write_http_response(
+                            &mut stream,
+                            400,
+                            "Bad Request",
+                            "application/json",
+                            &[],
+                            br#"{"error":"alg must be ML-DSA-65 or ES256"}"#,
+                        );
+                        return;
+                    }
+                };
+                Some(PasskeyCredential {
+                    cred_id: cid.clone(),
+                    alg,
+                    public_key_bytes: pk_bytes,
+                })
+            }
+            _ => None,
+        };
+        match st.chain.faucet_credit_devnet(
+            acct_id,
+            cred_opt,
+            freq.pq_lock,
+            freq.add_bond_uqtn,
+            freq.add_liquid_uqtn,
+        ) {
+            Ok(_) => {
+                st.persist_snapshot();
+                let resp = format_chain_account_json(&st.chain, &acct_id).unwrap();
+                let body = serde_json::to_vec_pretty(&resp).unwrap();
+                write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+            }
+            Err(e) => {
+                let body = serde_json::to_vec_pretty(&json!({ "error": e })).unwrap();
+                write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
+            }
+        }
+        return;
+    }
+
+    // Submit a `COSE_Sign1`-signed Passkey transaction (`application/cbor` via `cbor2` OR JSON!)
+    if req.method == "POST" && req.path == "/chain/tx" {
+        let is_cbor = req
+            .headers
+            .get("content-type")
+            .is_some_and(|ct| ct.contains("application/cbor"));
+        let tx_res: Result<SignedPasskeyTx, String> = if is_cbor {
+            cbor2::from_slice(&req.body).map_err(|e| format!("CBOR tx decode error: {}", e))
+        } else {
+            serde_json::from_slice(&req.body).map_err(|e| format!("JSON tx decode error: {}", e))
+        };
+        let tx = match tx_res {
+            Ok(t) => t,
+            Err(e) => {
+                let body = serde_json::to_vec_pretty(&json!({ "error": e })).unwrap();
+                write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
+                return;
+            }
+        };
+        let mut st = shared_state.lock().unwrap();
+        let prev_smt_root = st.chain.smt_ct.root();
+        match st
+            .chain
+            .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![tx])
+        {
+            Ok(blk) => {
+                let smt_root = blk.smt_ct_root;
+                st.certify_smt_root(blk.height, smt_root);
+                st.sync_block_header_snapshot();
+                if smt_root != prev_smt_root {
+                    st.roll_mtc_tree_head();
+                }
+                st.persist_snapshot();
+                let summary = blk.to_summary(if is_cbor {
+                    "rpc-tx-cbor"
+                } else {
+                    "rpc-tx-json"
+                });
+                if wants_cbor(&req) {
+                    let cbor = cbor2::to_canonical_vec(&summary).unwrap();
+                    write_http_response(&mut stream, 200, "OK", "application/cbor", &[], &cbor);
+                } else {
+                    let body = serde_json::to_vec_pretty(&json!({
+                        "status": "finalized",
+                        "encoding": if is_cbor { "cbor" } else { "json" },
+                        "block": summary,
+                    }))
+                    .unwrap();
+                    write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+                }
+            }
+            Err(e) => {
+                let body = serde_json::to_vec_pretty(&json!({
+                    "status": "rejected",
+                    "error": e,
+                }))
+                .unwrap();
+                write_http_response(&mut stream, 400, "Bad Request", "application/json", &[], &body);
+            }
+        }
+        return;
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. JWS-Authenticated Track B `PQ-ICCSA` (register / rotate / revoke) & `PQ-vetKD`
+    // -------------------------------------------------------------------------
+    if req.path == "/pki/iccsa/register" || req.path == "/pki/iccsa/rotate" {
+        let is_rotate = req.path == "/pki/iccsa/rotate";
         let mut st = shared_state.lock().unwrap();
         let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
             Ok(v) => v,
@@ -997,8 +2417,8 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             );
             return;
         }
-        if let Some(existing_owner) = st.iccsa_uri_owners.get(&reg_req.identity_uri) {
-            if *existing_owner != acct.account_id {
+        match st.iccsa_uri_owners.get(&reg_req.identity_uri) {
+            Some(owner) if *owner != acct.account_id => {
                 send_acme_problem(
                     &mut stream,
                     &mut st,
@@ -1008,70 +2428,79 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 );
                 return;
             }
+            None if is_rotate => {
+                send_acme_problem(
+                    &mut stream,
+                    &mut st,
+                    404,
+                    "urn:ietf:params:acme:error:malformed",
+                    "cannot rotate unregistered identity_uri",
+                );
+                return;
+            }
+            _ => {}
         }
         let Ok(spki_vec) = hex::decode(&reg_req.spki_sha256_hex) else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                400,
-                "urn:ietf:params:acme:error:malformed",
-                "bad spki hex",
-            );
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad spki hex");
             return;
         };
         let Ok(spki_sha256): Result<Hash256, _> = spki_vec.as_slice().try_into() else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                400,
-                "urn:ietf:params:acme:error:malformed",
-                "need 32B spki hash",
-            );
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "need 32B spki hash");
             return;
         };
 
+        let sponsor = st.resolve_sponsor(&acct);
         let serial_be = generate_random_serial_16(&mut st.rng);
-        let smt_key = cert_smt_key(&st.ica_ski, &serial_be);
-        let new_height = st.smt_ct.block_height + 1;
-        let expires_at = new_height + DEFAULT_LEAF_VALIDITY_BLOCKS;
+        let smt_key = cert_smt_key(&st.chain.ica_ski, &serial_be);
+        let target_height = st.chain.height + 1;
+        let expires_at = target_height + DEFAULT_LEAF_VALIDITY_BLOCKS;
 
+        let prev_smt = st.chain.smt_ct.clone();
         let rec = CtCertRecord {
             serial_bytes: serial_be.clone(),
             subject_dn: reg_req.identity_uri.clone(),
             spki_sha256,
-            logged_at_height: new_height,
-            updated_at_height: new_height,
+            logged_at_height: target_height,
+            updated_at_height: target_height,
             expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
         };
-        let state_root = st.smt_ct.upsert_record(smt_key, rec, new_height);
-        st.iccsa_uri_index
-            .insert(reg_req.identity_uri.clone(), smt_key);
+        let state_root = st.chain.smt_ct.upsert_record(smt_key, rec, target_height);
+        let note = if is_rotate {
+            format!("iccsa-rotate:{}", reg_req.identity_uri)
+        } else {
+            format!("iccsa-register:{}", reg_req.identity_uri)
+        };
+        let fee_res = st.chain.settle_gateway_operation(
+            GATEWAY_PROPOSER_ACCOUNT,
+            acct.chain_account_id,
+            sponsor,
+            ENERGY_COST_MTC_ENTRY,
+            FEE_MTC_ENTRY_UQTN,
+            0,
+            &note,
+        );
+        if let Err(e) = fee_res {
+            st.chain.smt_ct = prev_smt;
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+            return;
+        }
+        st.iccsa_uri_index.insert(reg_req.identity_uri.clone(), smt_key);
         st.iccsa_uri_owners
             .insert(reg_req.identity_uri.clone(), acct.account_id);
-        let proof = st.smt_ct.generate_proof(&smt_key);
+        st.chain.cert_owners.insert(serial_be.clone(), acct.chain_account_id);
+        let proof = st.chain.smt_ct.generate_proof(&smt_key);
+        st.sync_block_header_snapshot();
+        let blk_sig = st.certify_smt_root(target_height, state_root);
+        st.roll_mtc_tree_head();
+        st.persist_snapshot();
 
-        let active_cnt = st
-            .smt_ct
-            .records
-            .values()
-            .filter(|r| r.status == CertLifecycleStatus::Active)
-            .count();
-        let rev_cnt = st.smt_ct.records.len() - active_cnt;
-        st.blocks.push(PkiBlockHeader {
-            height: new_height,
-            smt_ct_state_root: state_root,
-            active_certs: active_cnt,
-            revoked_certs: rev_cnt,
-        });
-
-        let blk_sig = st.certify_state_root_fast_plane(new_height, state_root);
         let cred = PqIccsaCredential {
             identity_uri: reg_req.identity_uri,
             record_serial_hex: hex::encode(serial_be),
             spki_sha256_hex: hex::encode(spki_sha256),
-            logged_at_height: new_height,
-            updated_at_height: new_height,
+            logged_at_height: target_height,
+            updated_at_height: target_height,
             expires_at_height: expires_at,
             is_active: true,
             smt_proof_hex: hex::encode(proof.to_bytes()),
@@ -1090,10 +2519,94 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         return;
     }
 
-    // JWS-Authenticated `PQ-vetKD` Derivation (`POST /pki/vetkd/derive`)
-    // Gateway forcibly injects scope `"sys:vetkd::acme-gateway"` and prefixes identity with `account_id`.
+    if req.path == "/pki/iccsa/revoke" {
+        let mut st = shared_state.lock().unwrap();
+        let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
+            Ok(v) => v,
+            Err((c, t, d)) => {
+                send_acme_problem(&mut stream, &mut st, c, &t, &d);
+                return;
+            }
+        };
+        let VerifiedJwsCaller::ExistingAccount(acct) = caller else {
+            return;
+        };
+        let Ok(rreq) = serde_json::from_slice::<IccsaRevokeRequest>(&payload) else {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad iccsa revoke json");
+            return;
+        };
+        if st.iccsa_uri_owners.get(&rreq.identity_uri) != Some(&acct.account_id) {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                403,
+                "urn:ietf:params:acme:error:unauthorized",
+                "account does not own this identity_uri",
+            );
+            return;
+        }
+        let Some(&smt_key) = st.iccsa_uri_index.get(&rreq.identity_uri) else {
+            send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", "identity_uri not found");
+            return;
+        };
+        let target_height = st.chain.height + 1;
+        let rev_utc = x509_now_utc();
+        let prev_smt = st.chain.smt_ct.clone();
+        let state_root = match st.chain.smt_ct.revoke_certificate_at(
+            &smt_key,
+            rreq.reason_code,
+            &rev_utc,
+            target_height,
+        ) {
+            Ok(r) => r,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:alreadyRevoked", e);
+                return;
+            }
+        };
+        let sponsor = st.resolve_sponsor(&acct);
+        let (_, fee_rcpt) = match st.chain.settle_gateway_operation(
+            GATEWAY_PROPOSER_ACCOUNT,
+            acct.chain_account_id,
+            sponsor,
+            ENERGY_COST_REVOCATION,
+            FEE_REVOCATION_UQTN,
+            0,
+            &format!("iccsa-revoke:{}", rreq.identity_uri),
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                st.chain.smt_ct = prev_smt;
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                return;
+            }
+        };
+        st.sync_block_header_snapshot();
+        st.certify_smt_root(target_height, state_root);
+        st.roll_mtc_tree_head();
+        st.persist_snapshot();
+        let nonce = st.issue_nonce();
+        let body = serde_json::to_vec_pretty(&json!({
+            "status": "revoked",
+            "identityUri": rreq.identity_uri,
+            "revokedAtUtc": rev_utc,
+            "blockHeight": target_height,
+            "feeReceipt": fee_rcpt,
+        }))
+        .unwrap();
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            &[("Replay-Nonce", nonce)],
+            &body,
+        );
+        return;
+    }
+
     if req.path == "/pki/vetkd/derive" {
-        let (session_id, enforced_scope, enforced_identity, vreq) = {
+        let (acct, session_id, enforced_scope, enforced_identity, vreq) = {
             let mut st = shared_state.lock().unwrap();
             let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
                 Ok(v) => v,
@@ -1106,26 +2619,30 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 return;
             };
             let Ok(vreq) = serde_json::from_slice::<VetKdDeriveHttpRequest>(&payload) else {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    400,
-                    "urn:ietf:params:acme:error:malformed",
-                    "bad vetkd derive json",
-                );
+                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad vetkd derive json");
                 return;
             };
-            let sid = st.next_vetkd_session;
-            st.next_vetkd_session += 1;
             let scope = "sys:vetkd::acme-gateway".to_string();
             let bound_id = format!("{}:{}", acct.account_id, vreq.identity_suffix);
-            (sid, scope, bound_id, vreq)
+            // Pre-check ZK proof BEFORE debiting energy/QTN or allocating session_id!
+            if let Err(e) = crate::pq_vetkd::verify_ciphertext_zk_proof(
+                &st.chain.vetkd_mpk,
+                &scope,
+                &bound_id,
+                &vreq.ciphertext,
+            ) {
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                return;
+            }
+            let sid = st.next_vetkd_session;
+            st.next_vetkd_session += 1;
+            (acct, sid, scope, bound_id, vreq)
         };
 
         let signer_set: Vec<NodeId> = (1..=9).collect();
         let agg_res = {
             let st = shared_state.lock().unwrap();
-            st.p2p_cluster.request_vetkd_aggregated_share(
+            st.chain.p2p_cluster.request_vetkd_aggregated_share(
                 session_id,
                 &enforced_scope,
                 &enforced_identity,
@@ -1137,6 +2654,25 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         let mut st = shared_state.lock().unwrap();
         match agg_res {
             Ok(agg) => {
+                let sponsor = st.resolve_sponsor(&acct);
+                if let Err(e) = st.chain.settle_gateway_operation(
+                    GATEWAY_PROPOSER_ACCOUNT,
+                    acct.chain_account_id,
+                    sponsor,
+                    ENERGY_COST_PQ_VETKD,
+                    FEE_PQ_VETKD_UQTN,
+                    FLOOR_BURN_VETKD_UQTN,
+                    &format!("vetkd-derive:{}", vreq.identity_suffix),
+                ) {
+                    send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                    return;
+                }
+                let ch = st.chain.height;
+                let cr = st.chain.smt_ct.root();
+                st.certify_smt_root(ch, cr);
+                st.sync_block_header_snapshot();
+                st.metrics_vetkd_derived += 1;
+                st.persist_snapshot();
                 let nonce = st.issue_nonce();
                 let body = serde_json::to_vec(&agg).unwrap();
                 write_http_response(
@@ -1149,19 +2685,15 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 );
             }
             Err(e) => {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    403,
-                    "urn:ietf:params:acme:error:unauthorized",
-                    &e,
-                );
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
             }
         }
         return;
     }
 
-    // Standard RFC 8555 ACME v2 Routes:
+    // -------------------------------------------------------------------------
+    // 5. Standard RFC 8555 ACME v2 Routes (ML-DSA-65 + ES256 + EAB + keyChange)
+    // -------------------------------------------------------------------------
     if req.path == "/acme/new-account" {
         let mut st = shared_state.lock().unwrap();
         let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, true) {
@@ -1171,41 +2703,22 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 return;
             }
         };
-        let VerifiedJwsCaller::NewOrJwk { jwk, pk_bytes } = caller else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                400,
-                "urn:ietf:params:acme:error:malformed",
-                "new-account requires jwk",
-            );
+        let VerifiedJwsCaller::NewOrJwk { jwk, decoded } = caller else {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "new-account requires jwk");
             return;
         };
         let req_json: Value = serde_json::from_slice(&payload).unwrap_or_else(|_| json!({}));
         let contacts: Vec<String> = req_json["contact"]
             .as_array()
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
             .unwrap_or_default();
+        let only_return_existing = req_json["onlyReturnExisting"].as_bool().unwrap_or(false);
 
         let thumbprint = jwk.rfc7638_thumbprint();
-        if let Some(existing) = st
-            .accounts
-            .values()
-            .find(|a| a.thumbprint == thumbprint)
-            .cloned()
-        {
+        if let Some(existing) = st.accounts.values().find(|a| a.thumbprint == thumbprint).cloned() {
             let loc = format!("{}/acme/acct/{}", st.base_url, existing.account_id);
+            let resp = serde_json::to_vec_pretty(&format_account_json(&st.base_url, &existing, &st.chain)).unwrap();
             let nonce = st.issue_nonce();
-            let resp = serde_json::to_vec_pretty(&json!({
-                "status": "valid",
-                "contact": existing.contacts,
-                "orders": format!("{}/acme/acct/{}/orders", st.base_url, existing.account_id),
-            }))
-            .unwrap();
             write_http_response(
                 &mut stream,
                 200,
@@ -1216,24 +2729,73 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             );
             return;
         }
+        if only_return_existing {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                400,
+                "urn:ietf:params:acme:error:accountDoesNotExist",
+                "account does not exist",
+            );
+            return;
+        }
+
+        // Optional RFC 8555 §7.3.4 External Account Binding (HS256 Sponsor binding!)
+        let sponsor_id = if let Some(eab_val) = req_json.get("externalAccountBinding") {
+            let expected_url = format!("{}/acme/new-account", st.base_url);
+            match verify_eab_hs256(eab_val, &expected_url, &jwk, &st.config.sponsor_eab_keys) {
+                Ok(kid) => Some(kid),
+                Err(e) => {
+                    send_acme_problem(
+                        &mut stream,
+                        &mut st,
+                        403,
+                        "urn:ietf:params:acme:error:unauthorized",
+                        &e,
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
 
         let acct_id = st.random_id("acct");
+        let chain_account_id = derive_account_id(decoded.cose_alg(), decoded.as_bytes());
+        let (init_bond, init_liquid) = if sponsor_id.is_none() && st.config.auto_fund_devnet_acme {
+            (100 * MICRO_QTN, 50 * MICRO_QTN) // 200 energy pt/24h + 50 QTN liquid for devnet UX
+        } else {
+            (0, 0)
+        };
+        if !st.chain.accounts.contains_key(&chain_account_id) {
+            let _ = st.chain.register_passkey_account(
+                chain_account_id,
+                PasskeyCredential {
+                    cred_id: format!("acme-{}", acct_id),
+                    alg: decoded.cose_alg(),
+                    public_key_bytes: decoded.as_bytes().to_vec(),
+                },
+                false,
+                init_bond,
+                init_liquid,
+            );
+        }
+
         let acct = AcmeAccount {
             account_id: acct_id.clone(),
+            chain_account_id,
             jwk,
-            pk_bytes,
-            thumbprint: thumbprint.clone(),
-            contacts: contacts.clone(),
+            thumbprint,
+            contacts,
+            status: "valid".into(),
+            pq_lock: false,
+            sponsor_id,
         };
+        let resp = serde_json::to_vec_pretty(&format_account_json(&st.base_url, &acct, &st.chain)).unwrap();
         st.accounts.insert(acct_id.clone(), acct);
+        st.persist_snapshot();
         let loc = format!("{}/acme/acct/{}", st.base_url, acct_id);
         let nonce = st.issue_nonce();
-        let resp = serde_json::to_vec_pretty(&json!({
-            "status": "valid",
-            "contact": contacts,
-            "jwkThumbprint": thumbprint,
-        }))
-        .unwrap();
         write_http_response(
             &mut stream,
             201,
@@ -1242,6 +2804,195 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             &[("Replay-Nonce", nonce), ("Location", loc)],
             &resp,
         );
+        return;
+    }
+
+    // RFC 8555 §7.3.5 `POST /acme/key-change` (supports ES256 -> ML-DSA-65 upgrade + pqLock!)
+    if req.path == "/acme/key-change" {
+        let mut st = shared_state.lock().unwrap();
+        let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
+            Ok(v) => v,
+            Err((c, t, d)) => {
+                send_acme_problem(&mut stream, &mut st, c, &t, &d);
+                return;
+            }
+        };
+        let VerifiedJwsCaller::ExistingAccount(acct) = caller else {
+            return;
+        };
+        let Ok(inner) = serde_json::from_slice::<JwsFlattened>(&payload) else {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "key-change requires nested inner JWS");
+            return;
+        };
+        let Ok(ip_bytes) = URL_SAFE_NO_PAD.decode(&inner.protected) else {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad inner protected b64url");
+            return;
+        };
+        let Ok(ihdr) = serde_json::from_slice::<JwsProtectedHeader>(&ip_bytes) else {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad inner protected JSON");
+            return;
+        };
+        let expected_url = format!("{}/acme/key-change", st.base_url);
+        if ihdr.url != expected_url {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "inner key-change url mismatch");
+            return;
+        }
+        let Some(new_jwk) = ihdr.jwk else {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "inner JWS must include new jwk");
+            return;
+        };
+        let new_decoded = match new_jwk.decode_key() {
+            Ok(k) => k,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:badPublicKey", &e);
+                return;
+            }
+        };
+        if new_decoded.jws_alg_name() != ihdr.alg {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:badSignatureAlgorithm", "inner alg/jwk mismatch");
+            return;
+        }
+        let Ok(isig) = URL_SAFE_NO_PAD.decode(&inner.signature) else {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad inner signature b64url");
+            return;
+        };
+        let inner_input = format!("{}.{}", inner.protected, inner.payload);
+        if let Err(e) = new_decoded.verify_jws_signature(inner_input.as_bytes(), &isig) {
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+            return;
+        }
+        let Ok(ipay_bytes) = URL_SAFE_NO_PAD.decode(&inner.payload) else {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad inner payload b64url");
+            return;
+        };
+        let ipay: Value = serde_json::from_slice(&ipay_bytes).unwrap_or_else(|_| json!({}));
+        let expected_kid = format!("{}/acme/acct/{}", st.base_url, acct.account_id);
+        if ipay["account"].as_str() != Some(expected_kid.as_str()) {
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "inner account kid mismatch");
+            return;
+        }
+        let Ok(old_key_jwk) = serde_json::from_value::<AcmeJwk>(ipay["oldKey"].clone()) else {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "inner payload missing valid oldKey JWK");
+            return;
+        };
+        if old_key_jwk.rfc7638_thumbprint() != acct.thumbprint {
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "oldKey does not match current account key");
+            return;
+        }
+        let req_pq_lock = ipay["pqLock"].as_bool().unwrap_or(false);
+        if (acct.pq_lock || req_pq_lock) && new_decoded.cose_alg() != CosePasskeyAlg::MlDsa65PostQuantum {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                403,
+                "urn:ietf:params:acme:error:unauthorized",
+                "QUANTUM_RATCHET_REJECTED: pqLock requires ML-DSA-65 new account key",
+            );
+            return;
+        }
+        let new_tp = new_jwk.rfc7638_thumbprint();
+        if st
+            .accounts
+            .values()
+            .any(|a| a.account_id != acct.account_id && a.thumbprint == new_tp)
+        {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                409,
+                "urn:ietf:params:acme:error:conflict",
+                "new key is already bound to another ACME account",
+            );
+            return;
+        }
+
+        let updated = {
+            let entry = st.accounts.get_mut(&acct.account_id).unwrap();
+            entry.jwk = new_jwk;
+            entry.thumbprint = new_tp;
+            if req_pq_lock {
+                entry.pq_lock = true;
+            }
+            entry.clone()
+        };
+        if let Some(ca) = st.chain.accounts.get_mut(&updated.chain_account_id) {
+            let new_cid = format!("acme-rot-{}", ca.key_epoch + 1);
+            ca.credentials.insert(
+                new_cid.clone(),
+                PasskeyCredential {
+                    cred_id: new_cid,
+                    alg: new_decoded.cose_alg(),
+                    public_key_bytes: new_decoded.as_bytes().to_vec(),
+                },
+            );
+            if updated.pq_lock {
+                ca.pq_lock = true;
+            }
+            ca.key_epoch += 1;
+        }
+        st.persist_snapshot();
+        let resp = serde_json::to_vec_pretty(&format_account_json(&st.base_url, &updated, &st.chain)).unwrap();
+        let nonce = st.issue_nonce();
+        write_http_response(
+            &mut stream,
+            200,
+            "OK",
+            "application/json",
+            &[("Replay-Nonce", nonce)],
+            &resp,
+        );
+        return;
+    }
+
+    // RFC 8555 §7.1.2.1 `POST /acme/acct/{id}/orders` & §7.3.2/§7.3.6 `POST /acme/acct/{id}`
+    if let Some(rest) = req.path.strip_prefix("/acme/acct/") {
+        let mut st = shared_state.lock().unwrap();
+        let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
+            Ok(v) => v,
+            Err((c, t, d)) => {
+                send_acme_problem(&mut stream, &mut st, c, &t, &d);
+                return;
+            }
+        };
+        let VerifiedJwsCaller::ExistingAccount(acct) = caller else {
+            return;
+        };
+        if let Some(acct_id) = rest.strip_suffix("/orders") {
+            if acct.account_id != acct_id {
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "wrong account");
+                return;
+            }
+            let list: Vec<String> = st
+                .orders
+                .values()
+                .filter(|o| o.account_id == acct_id)
+                .map(|o| format!("{}/acme/order/{}", st.base_url, o.order_id))
+                .collect();
+            let nonce = st.issue_nonce();
+            let body = serde_json::to_vec_pretty(&json!({ "orders": list })).unwrap();
+            write_http_response(&mut stream, 200, "OK", "application/json", &[("Replay-Nonce", nonce)], &body);
+            return;
+        }
+        if acct.account_id != rest {
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "wrong account");
+            return;
+        }
+        if !payload.is_empty() {
+            let pval: Value = serde_json::from_slice(&payload).unwrap_or_else(|_| json!({}));
+            if let Some(arr) = pval["contact"].as_array() {
+                let contacts: Vec<String> =
+                    arr.iter().filter_map(|v| v.as_str().map(String::from)).collect();
+                st.accounts.get_mut(&acct.account_id).unwrap().contacts = contacts;
+            }
+            if pval["status"].as_str() == Some("deactivated") {
+                st.accounts.get_mut(&acct.account_id).unwrap().status = "deactivated".into();
+            }
+            st.persist_snapshot();
+        }
+        let updated = st.accounts[&acct.account_id].clone();
+        let resp = serde_json::to_vec_pretty(&format_account_json(&st.base_url, &updated, &st.chain)).unwrap();
+        let nonce = st.issue_nonce();
+        write_http_response(&mut stream, 200, "OK", "application/json", &[("Replay-Nonce", nonce)], &resp);
         return;
     }
 
@@ -1258,24 +3009,82 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             return;
         };
         let body_val: Value = serde_json::from_slice(&payload).unwrap_or_else(|_| json!({}));
-        let domains: Vec<String> = body_val["identifiers"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter(|i| i["type"].as_str() == Some("dns"))
-                    .filter_map(|i| i["value"].as_str().map(|s| s.to_lowercase()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let profile_name = body_val["profile"]
+            .as_str()
+            .unwrap_or("tls-server")
+            .to_string();
+        let (_, _, _, allow_uri_sans) = match profile_spec(&profile_name) {
+            Ok(s) => s,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:invalidProfile", &e);
+                return;
+            }
+        };
 
-        if domains.is_empty() || domains.len() > 100 || !domains.iter().all(|d| is_safe_dns_name(d))
+        let mut domains = Vec::new();
+        let mut uri_sans = Vec::new();
+        if let Some(arr) = body_val["identifiers"].as_array() {
+            for ident in arr {
+                match (ident["type"].as_str(), ident["value"].as_str()) {
+                    (Some("dns"), Some(v)) => domains.push(v.to_lowercase()),
+                    (Some("uri"), Some(v)) => {
+                        if !allow_uri_sans {
+                            send_acme_problem(
+                                &mut stream,
+                                &mut st,
+                                400,
+                                "urn:ietf:params:acme:error:rejectedIdentifier",
+                                "URI SAN identifiers are only permitted on Track B profiles ('tls-client' / 'mtls')",
+                            );
+                            return;
+                        }
+                        if !is_safe_uri_san(v) {
+                            send_acme_problem(
+                                &mut stream,
+                                &mut st,
+                                400,
+                                "urn:ietf:params:acme:error:rejectedIdentifier",
+                                "invalid URI SAN identifier",
+                            );
+                            return;
+                        }
+                        uri_sans.push(v.to_string());
+                    }
+                    _ => {
+                        send_acme_problem(
+                            &mut stream,
+                            &mut st,
+                            400,
+                            "urn:ietf:params:acme:error:unsupportedIdentifier",
+                            "supported identifier types: 'dns' (and 'uri' on Track B mtls/tls-client)",
+                        );
+                        return;
+                    }
+                }
+            }
+        }
+
+        if domains.is_empty()
+            || domains.len() > 100
+            || uri_sans.len() > 16
+            || !domains.iter().all(|d| is_safe_acme_dns_identifier(d))
         {
             send_acme_problem(
                 &mut stream,
                 &mut st,
                 400,
                 "urn:ietf:params:acme:error:rejectedIdentifier",
-                "1..=100 valid RFC 1035 dns identifiers required",
+                "1..=100 valid RFC 1035 dns identifiers required (wildcards require dns-01)",
+            );
+            return;
+        }
+        if domains.iter().any(|d| d.starts_with("*.")) && st.config.dns_resolver.is_none() {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                400,
+                "urn:ietf:params:acme:error:rejectedIdentifier",
+                "wildcard identifiers require dns-01 (start node with --dns-resolver <ip:port>)",
             );
             return;
         }
@@ -1283,13 +3092,24 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         let order_id = st.random_id("ord");
         let mut authz_ids = Vec::with_capacity(domains.len());
         for dom in &domains {
+            let is_wildcard = dom.starts_with("*.");
             let authz_id = st.random_id("authz");
-            let chall_id = st.random_id("chall");
             let mut tok_bytes = [0u8; 24];
             st.rng.fill(&mut tok_bytes);
             let token = URL_SAFE_NO_PAD.encode(tok_bytes);
 
-            st.chall_to_authz.insert(chall_id.clone(), authz_id.clone());
+            let http_chall_id = if is_wildcard {
+                None
+            } else {
+                let cid = st.random_id("chall");
+                st.chall_to_authz
+                    .insert(cid.clone(), (authz_id.clone(), "http-01".into()));
+                Some(cid)
+            };
+            let dns_chall_id = st.random_id("dchall");
+            st.chall_to_authz
+                .insert(dns_chall_id.clone(), (authz_id.clone(), "dns-01".into()));
+
             st.authzs.insert(
                 authz_id.clone(),
                 AcmeAuthz {
@@ -1297,10 +3117,13 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     order_id: order_id.clone(),
                     account_id: acct.account_id.clone(),
                     domain: dom.clone(),
+                    wildcard: is_wildcard,
                     status: "pending".into(),
-                    chall_id,
+                    http_chall_id,
+                    dns_chall_id,
                     token,
-                    chall_status: "pending".into(),
+                    http_chall_status: "pending".into(),
+                    dns_chall_status: "pending".into(),
                     attestations: Vec::new(),
                 },
             );
@@ -1311,13 +3134,19 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             order_id: order_id.clone(),
             account_id: acct.account_id,
             domains,
+            uri_sans,
+            profile_name,
             status: "pending".into(),
+            expires_rfc3339: format_rfc3339_from_unix(unix_now_secs().saturating_add(7 * 86_400)),
             authz_ids,
             cert_id: None,
+            cert_serial_hex: None,
+            ari_cert_id: None,
         };
         let resp_val = format_order_json(&st.base_url, &order);
         let loc = format!("{}/acme/order/{}", st.base_url, order_id);
         st.orders.insert(order_id, order);
+        st.persist_snapshot();
         let nonce = st.issue_nonce();
         write_http_response(
             &mut stream,
@@ -1343,52 +3172,76 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             return;
         };
         let Some(authz) = st.authzs.get(authz_id).cloned() else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                404,
-                "urn:ietf:params:acme:error:malformed",
-                "authz not found",
-            );
+            send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", "authz not found");
             return;
         };
         if authz.account_id != acct.account_id {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                403,
-                "urn:ietf:params:acme:error:unauthorized",
-                "wrong account",
-            );
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "wrong account");
             return;
         }
-        let chall_url = format!("{}/acme/chall/{}", st.base_url, authz.chall_id);
-        let nonce = st.issue_nonce();
-        let resp = serde_json::to_vec_pretty(&json!({
-            "status": authz.status,
-            "identifier": { "type": "dns", "value": authz.domain },
-            "challenges": [{
+        let mut challenges = Vec::new();
+        if let Some(ref hcid) = authz.http_chall_id {
+            challenges.push(json!({
                 "type": "http-01",
-                "url": chall_url,
-                "status": authz.chall_status,
+                "url": format!("{}/acme/chall/{}", st.base_url, hcid),
+                "status": authz.http_chall_status,
                 "token": authz.token,
-            }],
+            }));
+        }
+        if st.config.dns_resolver.is_some() || authz.wildcard {
+            challenges.push(json!({
+                "type": "dns-01",
+                "url": format!("{}/acme/chall/{}", st.base_url, authz.dns_chall_id),
+                "status": authz.dns_chall_status,
+                "token": authz.token,
+            }));
+        }
+        let ident_val = authz.domain.strip_prefix("*.").unwrap_or(&authz.domain);
+        let mut resp = json!({
+            "status": authz.status,
+            "identifier": { "type": "dns", "value": ident_val },
+            "challenges": challenges,
             "qtnDacmeValidations": authz.attestations.len(),
-        }))
-        .unwrap();
+        });
+        if authz.wildcard {
+            resp["wildcard"] = json!(true);
+        }
+        let nonce = st.issue_nonce();
         write_http_response(
             &mut stream,
             200,
             "OK",
             "application/json",
             &[("Replay-Nonce", nonce)],
-            &resp,
+            &serde_json::to_vec_pretty(&resp).unwrap(),
         );
         return;
     }
 
     if let Some(chall_id) = req.path.strip_prefix("/acme/chall/") {
-        let (order_id, authz_id, domain, token, expected_ka, target_addr, threshold) = {
+        enum ChallengeTask {
+            Http01 {
+                order_id: String,
+                authz_id: String,
+                domain: String,
+                token: String,
+                expected_ka: String,
+                target_addr: String,
+                allow_loopback: bool,
+                threshold: usize,
+            },
+            Dns01 {
+                order_id: String,
+                authz_id: String,
+                domain: String,
+                token: String,
+                resolver_addr: String,
+                expected_txt: String,
+                threshold: usize,
+            },
+        }
+
+        let task = {
             let mut st = shared_state.lock().unwrap();
             let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
                 Ok(v) => v,
@@ -1400,83 +3253,152 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             let VerifiedJwsCaller::ExistingAccount(acct) = caller else {
                 return;
             };
-            let Some(aid) = st.chall_to_authz.get(chall_id).cloned() else {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    404,
-                    "urn:ietf:params:acme:error:malformed",
-                    "challenge not found",
-                );
+            let Some((aid, ctype)) = st.chall_to_authz.get(chall_id).cloned() else {
+                send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", "challenge not found");
                 return;
             };
-            let authz = st.authzs.get(&aid).cloned().unwrap();
+            let authz = st.authzs[&aid].clone();
             if authz.account_id != acct.account_id {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    403,
-                    "urn:ietf:params:acme:error:unauthorized",
-                    "wrong account",
-                );
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "wrong account");
                 return;
             }
-            let p_json: Value = serde_json::from_slice(&payload).unwrap_or_else(|_| json!({}));
-            // Only honor client-supplied `http01Port` in explicit local test mode AND matching configured port
-            let port = if st.allow_loopback_http01_test_port {
-                match p_json["http01Port"].as_u64() {
-                    Some(p) if p == st.default_http01_port as u64 => st.default_http01_port,
-                    Some(_) => {
+            let ka = format!("{}.{}", authz.token, acct.thumbprint);
+            let threshold = st.chain.ica_transcript.threshold;
+            if ctype == "dns-01" {
+                let Some(resolver_addr) = st.config.dns_resolver.clone() else {
+                    send_acme_problem(
+                        &mut stream,
+                        &mut st,
+                        400,
+                        "urn:ietf:params:acme:error:unsupportedContact",
+                        "dns-01 disabled (configure --dns-resolver <ip:port>)",
+                    );
+                    return;
+                };
+                let expected_txt = URL_SAFE_NO_PAD.encode(Sha256::digest(ka.as_bytes()));
+                ChallengeTask::Dns01 {
+                    order_id: authz.order_id,
+                    authz_id: aid,
+                    domain: authz.domain,
+                    token: authz.token,
+                    resolver_addr,
+                    expected_txt,
+                    threshold,
+                }
+            } else {
+                let p_json: Value = serde_json::from_slice(&payload).unwrap_or_else(|_| json!({}));
+                let (target_addr, allow_loopback) = if st.config.allow_loopback_http01 {
+                    let port = match p_json["http01Port"].as_u64() {
+                        Some(p) if p == st.config.default_http01_port as u64 => {
+                            st.config.default_http01_port
+                        }
+                        Some(_) => {
+                            send_acme_problem(
+                                &mut stream,
+                                &mut st,
+                                403,
+                                "urn:ietf:params:acme:error:unauthorized",
+                                "SSRF defense: arbitrary http01Port overrides are rejected",
+                            );
+                            return;
+                        }
+                        None => st.config.default_http01_port,
+                    };
+                    (format!("127.0.0.1:{}", port), true)
+                } else {
+                    if p_json.get("http01Port").is_some() {
                         send_acme_problem(
                             &mut stream,
                             &mut st,
                             403,
                             "urn:ietf:params:acme:error:unauthorized",
-                            "SSRF defense: arbitrary http01Port overrides are rejected",
+                            "SSRF defense: http01Port override forbidden in public DNS mode",
                         );
                         return;
                     }
-                    None => st.default_http01_port,
+                    ("AUTO_DNS".to_string(), false)
+                };
+                ChallengeTask::Http01 {
+                    order_id: authz.order_id,
+                    authz_id: aid,
+                    domain: authz.domain,
+                    token: authz.token,
+                    expected_ka: ka,
+                    target_addr,
+                    allow_loopback,
+                    threshold,
                 }
-            } else {
-                80
-            };
-            let ka = format!("{}.{}", authz.token, acct.thumbprint);
-            (
-                authz.order_id,
-                aid,
-                authz.domain,
-                authz.token,
-                ka,
-                format!("127.0.0.1:{}", port),
-                st.ica_transcript.threshold,
-            )
+            }
         };
 
-        let attestations = {
-            let st = shared_state.lock().unwrap();
-            st.p2p_cluster.broadcast_verify_http01(
-                &order_id,
-                &domain,
-                &target_addr,
-                &token,
-                &expected_ka,
-            )
+        let (order_id, authz_id, domain, token, ctype_str, threshold, attestations) = match task {
+            ChallengeTask::Http01 {
+                order_id,
+                authz_id,
+                domain,
+                token,
+                expected_ka,
+                target_addr,
+                allow_loopback,
+                threshold,
+            } => {
+                let atts = shared_state
+                    .lock()
+                    .unwrap()
+                    .chain
+                    .p2p_cluster
+                    .broadcast_verify_http01_mode(
+                        &order_id,
+                        &domain,
+                        &target_addr,
+                        &token,
+                        &expected_ka,
+                        allow_loopback,
+                    );
+                (order_id, authz_id, domain, token, "http-01", threshold, atts)
+            }
+            ChallengeTask::Dns01 {
+                order_id,
+                authz_id,
+                domain,
+                token,
+                resolver_addr,
+                expected_txt,
+                threshold,
+            } => {
+                let atts = shared_state
+                    .lock()
+                    .unwrap()
+                    .chain
+                    .p2p_cluster
+                    .broadcast_verify_dns01(&order_id, &domain, &resolver_addr, &expected_txt);
+                (order_id, authz_id, domain, token, "dns-01", threshold, atts)
+            }
         };
 
         let mut st = shared_state.lock().unwrap();
         if attestations.len() < threshold {
             if let Some(az) = st.authzs.get_mut(&authz_id) {
                 az.status = "invalid".into();
-                az.chall_status = "invalid".into();
+                if ctype_str == "dns-01" {
+                    az.dns_chall_status = "invalid".into();
+                } else {
+                    az.http_chall_status = "invalid".into();
+                }
             }
+            if let Some(ord) = st.orders.get_mut(&order_id) {
+                ord.status = "invalid".into();
+            }
+            st.persist_snapshot();
             send_acme_problem(
                 &mut stream,
                 &mut st,
-                400,
-                "urn:ietf:params:acme:error:incorrectResponse",
+                403,
+                "urn:ietf:params:acme:error:unauthorized",
                 &format!(
-                    "dACME BFT quorum failed: only {}/{} validator nodes verified HTTP-01 challenge",
+                    "dACME {} consensus failed for '{}': only {}/{} nodes verified",
+                    ctype_str,
+                    domain,
                     attestations.len(),
                     threshold
                 ),
@@ -1484,31 +3406,38 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             return;
         }
 
-        let chall_url = format!("{}/acme/chall/{}", st.base_url, chall_id);
-        let authz_url = format!("{}/acme/authz/{}", st.base_url, authz_id);
-        {
-            let az = st.authzs.get_mut(&authz_id).unwrap();
+        let verified_count = attestations.len();
+        if let Some(az) = st.authzs.get_mut(&authz_id) {
             az.status = "valid".into();
-            az.chall_status = "valid".into();
-            az.attestations = attestations.clone();
+            if ctype_str == "dns-01" {
+                az.dns_chall_status = "valid".into();
+            } else {
+                az.http_chall_status = "valid".into();
+            }
+            az.attestations = attestations;
         }
-
-        let all_valid = {
-            let ord = &st.orders[&order_id];
-            ord.authz_ids.iter().all(|id| st.authzs[id].status == "valid")
-        };
+        let all_valid = st
+            .orders
+            .get(&order_id)
+            .map(|o| {
+                o.authz_ids
+                    .iter()
+                    .all(|id| st.authzs.get(id).is_some_and(|a| a.status == "valid"))
+            })
+            .unwrap_or(false);
         if all_valid {
-            st.orders.get_mut(&order_id).unwrap().status = "ready".into();
+            if let Some(ord) = st.orders.get_mut(&order_id) {
+                ord.status = "ready".into();
+            }
         }
-
+        st.persist_snapshot();
         let nonce = st.issue_nonce();
         let resp = serde_json::to_vec_pretty(&json!({
-            "type": "http-01",
-            "url": chall_url,
+            "type": ctype_str,
+            "url": format!("{}/acme/chall/{}", st.base_url, chall_id),
             "status": "valid",
             "token": token,
-            "validatedByNodes": attestations.iter().map(|a| a.node_id).collect::<Vec<_>>(),
-            "dnsCaaNote": "loopback prototype mode; production enforces multi-vantage DNS A/AAAA & CAA 0 issue \"quantumtrust.network\"",
+            "qtnDacmeVerifiedNodes": verified_count,
         }))
         .unwrap();
         write_http_response(
@@ -1518,7 +3447,10 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             "application/json",
             &[
                 ("Replay-Nonce", nonce),
-                ("Link", format!("<{}>;rel=\"up\"", authz_url)),
+                (
+                    "Link",
+                    format!("<{}/acme/authz/{}>;rel=\"up\"", st.base_url, authz_id),
+                ),
             ],
             &resp,
         );
@@ -1538,23 +3470,11 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             return;
         };
         let Some(order) = st.orders.get(order_id).cloned() else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                404,
-                "urn:ietf:params:acme:error:malformed",
-                "order not found",
-            );
+            send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", "order not found");
             return;
         };
         if order.account_id != acct.account_id {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                403,
-                "urn:ietf:params:acme:error:unauthorized",
-                "wrong account",
-            );
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "wrong account");
             return;
         }
         if order.status != "ready" {
@@ -1567,47 +3487,70 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             );
             return;
         }
-
         let body_val: Value = serde_json::from_slice(&payload).unwrap_or_else(|_| json!({}));
         let Some(csr_b64) = body_val["csr"].as_str() else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                400,
-                "urn:ietf:params:acme:error:malformed",
-                "missing csr field",
-            );
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "missing csr field");
             return;
         };
         let Ok(csr_der) = URL_SAFE_NO_PAD.decode(csr_b64) else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                400,
-                "urn:ietf:params:acme:error:malformed",
-                "invalid base64url csr",
-            );
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:badCSR", "invalid base64url csr");
             return;
         };
-
         let verified_csr = match parse_and_verify_mldsa65_csr(&csr_der) {
             Ok(c) => c,
             Err(e) => {
-                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:badCSR", &e);
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:badCSR", &e);
                 return;
             }
         };
-
-        // Block unverified email SAN injection in DV DNS orders!
         if !verified_csr.email_sans.is_empty() {
             send_acme_problem(
                 &mut stream,
                 &mut st,
                 403,
                 "urn:ietf:params:acme:error:badCSR",
-                "unverified email SANs are forbidden in DV TLS server certificates",
+                "unverified email SANs are forbidden in DV TLS / mTLS certificates",
             );
             return;
+        }
+
+        let (cert_profile, validity_days, validity_blocks, allow_uri_sans) =
+            match profile_spec(&order.profile_name) {
+                Ok(s) => s,
+                Err(e) => {
+                    send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:invalidProfile", &e);
+                    return;
+                }
+            };
+        if !allow_uri_sans && !verified_csr.uri_sans.is_empty() {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                403,
+                "urn:ietf:params:acme:error:badCSR",
+                "URI SANs are forbidden on public TLS profiles ('tls-server' / 'shortlived')",
+            );
+            return;
+        }
+        let mut final_uri_sans = order.uri_sans.clone();
+        if !verified_csr.uri_sans.is_empty() {
+            let mut cu = verified_csr.uri_sans.clone();
+            cu.sort();
+            cu.dedup();
+            let mut ou = order.uri_sans.clone();
+            ou.sort();
+            ou.dedup();
+            if cu != ou {
+                send_acme_problem(
+                    &mut stream,
+                    &mut st,
+                    403,
+                    "urn:ietf:params:acme:error:badCSR",
+                    "CSR URI SANs do not match authorized order URI identifiers",
+                );
+                return;
+            }
+            final_uri_sans = ou;
         }
 
         let mut csr_domains = verified_csr.dns_sans.clone();
@@ -1630,7 +3573,6 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             return;
         }
 
-        // Enforce CN ∈ authorized DNS SANs (or default to first authorized DNS SAN)
         let cn = if verified_csr.subject.common_name.is_empty() {
             ord_domains[0].clone()
         } else {
@@ -1647,26 +3589,18 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             }
             lower_cn
         };
-
-        // Strip unverified O/C attributes per CA/B Forum DV Baseline Requirements
         let sanitized_subject = DistinguishedName {
             country: String::new(),
             organization: String::new(),
             common_name: cn,
         };
 
-        // Compute overlapping signer quorum across ALL authorized domains in the order!
+        // Require overlapping validator quorum across ALL order DNS SANs
         let mut common_nodes: Option<BTreeSet<NodeId>> = None;
         for aid in &order.authz_ids {
             let az = &st.authzs[aid];
             if az.status != "valid" {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    403,
-                    "urn:ietf:params:acme:error:orderNotReady",
-                    "not all authorizations are valid",
-                );
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:orderNotReady", "incomplete authz");
                 return;
             }
             let set: BTreeSet<NodeId> = az.attestations.iter().map(|a| a.node_id).collect();
@@ -1676,7 +3610,8 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             });
         }
         let overlap = common_nodes.unwrap_or_default();
-        if overlap.len() < st.ica_transcript.threshold {
+        let threshold = st.chain.ica_transcript.threshold;
+        if overlap.len() < threshold {
             send_acme_problem(
                 &mut stream,
                 &mut st,
@@ -1686,108 +3621,137 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             );
             return;
         }
-        let signer_set: Vec<NodeId> = overlap
-            .into_iter()
-            .take(st.ica_transcript.threshold)
-            .collect();
+        let signer_set: Vec<NodeId> = overlap.into_iter().take(threshold).collect();
 
-        // 126-bit CSPRNG random serial per CA/B Forum BR §7.1
+        // Insert into SMT-CT, settle on-chain Quota/QTN/Sponsor fee, then threshold-sign!
         let serial_be = generate_random_serial_16(&mut st.rng);
-        let new_height = st.smt_ct.block_height + 1;
-        let expires_at = new_height + DEFAULT_LEAF_VALIDITY_BLOCKS;
         let spki_sha256: Hash256 =
             Sha256::digest(encode_spki_ml_dsa_65(&verified_csr.subject_pk)).into();
-        let smt_key = cert_smt_key(&st.ica_ski, &serial_be);
+        let target_height = st.chain.height + 1;
+        let expires_at = target_height + validity_blocks;
+        let smt_key = cert_smt_key(&st.chain.ica_ski, &serial_be);
+        let prev_smt = st.chain.smt_ct.clone();
+
         let rec = CtCertRecord {
             serial_bytes: serial_be.clone(),
             subject_dn: sanitized_subject.display_dn(),
             spki_sha256,
-            logged_at_height: new_height,
-            updated_at_height: new_height,
+            logged_at_height: target_height,
+            updated_at_height: target_height,
             expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
         };
-        let state_root = st.smt_ct.upsert_record(smt_key, rec, new_height);
+        let state_root = st.chain.smt_ct.upsert_record(smt_key, rec, target_height);
+        let smt_proof = st.chain.smt_ct.generate_proof(&smt_key);
+
+        let (nb_unix, na_unix, not_before_utc, not_after_utc) = leaf_validity_window(validity_days);
+        let cdp_url = format!("{}/pki/crl.pem", st.base_url);
+        let aia_url = format!("{}/pki/ica.pem", st.base_url);
+        let tbs_der = build_tbs_certificate_der(&TbsCertParams {
+            serial_be: serial_be.clone(),
+            issuer: st.chain.ica_dn.clone(),
+            subject: sanitized_subject,
+            not_before_utc,
+            not_after_utc,
+            subject_pk: verified_csr.subject_pk,
+            issuer_ski: st.chain.ica_ski,
+            profile: cert_profile,
+            dns_sans: csr_domains.clone(),
+            email_sans: vec![],
+            uri_sans: final_uri_sans,
+            crl_dp_url: Some(cdp_url),
+            ca_issuers_url: Some(aia_url),
+            smt_ct_proof_bytes: Some(smt_proof.to_bytes()),
+        });
+
+        // Pre-check billing & settle block BEFORE consuming a pre-signature bundle!
+        let sponsor = st.resolve_sponsor(&acct);
+        let fee_rcpt: GatewayFeeReceipt = match st.chain.settle_gateway_operation(
+            GATEWAY_PROPOSER_ACCOUNT,
+            acct.chain_account_id,
+            sponsor,
+            ENERGY_COST_THRESHOLD_X509,
+            FEE_THRESHOLD_X509_UQTN,
+            FLOOR_BURN_X509_UQTN,
+            &format!("acme-finalize:{}:{}", order.profile_name, ord_domains.join(",")),
+        ) {
+            Ok((_, r)) => r,
+            Err(e) => {
+                st.chain.smt_ct = prev_smt;
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                return;
+            }
+        };
+
+        let (sig_bytes, _win_slot) = match st.p2p_threshold_sign_tbs(&signer_set, &tbs_der) {
+            Ok(s) => s,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
+                return;
+            }
+        };
+
         for d in &csr_domains {
             let uri = format!("dns:{}", d);
             st.iccsa_uri_index.insert(uri.clone(), smt_key);
             st.iccsa_uri_owners.insert(uri, acct.account_id.clone());
         }
-        let smt_proof = st.smt_ct.generate_proof(&smt_key);
-        let active_cnt = st
-            .smt_ct
-            .records
-            .values()
-            .filter(|r| r.status == CertLifecycleStatus::Active)
-            .count();
-        let rev_cnt = st.smt_ct.records.len() - active_cnt;
-        st.blocks.push(PkiBlockHeader {
-            height: new_height,
-            smt_ct_state_root: state_root,
-            active_certs: active_cnt,
-            revoked_certs: rev_cnt,
-        });
-        st.certify_state_root_fast_plane(new_height, state_root);
-
-        let tbs_der = build_tbs_certificate_der(&TbsCertParams {
-            serial_be: serial_be.clone(),
-            issuer: st.ica_dn.clone(),
-            subject: sanitized_subject,
-            not_before_utc: "261205000000Z".into(),
-            not_after_utc: "270305000000Z".into(), // 90 days <= 100-day Chrome 2027 cap
-            subject_pk: verified_csr.subject_pk,
-            issuer_ski: st.ica_ski,
-            profile: CertProfile::EndEntityTlsServer, // Pure serverAuth EKU!
-            dns_sans: csr_domains,
-            email_sans: vec![],
-            smt_ct_proof_bytes: Some(smt_proof.to_bytes()),
-        });
-
-        let (sig_bytes, _win_slot) = match st.p2p_threshold_sign_tbs(&signer_set, &tbs_der) {
-            Ok(s) => s,
-            Err(e) => {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    500,
-                    "urn:ietf:params:acme:error:serverInternal",
-                    &e,
-                );
-                return;
-            }
-        };
+        st.chain.cert_owners.insert(serial_be.clone(), acct.chain_account_id);
+        st.sync_block_header_snapshot();
+        st.certify_smt_root(target_height, state_root);
+        st.roll_mtc_tree_head();
 
         let leaf_der = assemble_x509_certificate_der(&tbs_der, &sig_bytes);
         let full_chain_pem = format!(
             "{}{}{}",
             to_pem("CERTIFICATE", &leaf_der),
-            to_pem("CERTIFICATE", &st.ica_cert_der),
-            to_pem("CERTIFICATE", &st.root_cert_der)
+            to_pem("CERTIFICATE", &st.chain.ica_cert_der),
+            to_pem("CERTIFICATE", &st.chain.root_cert_der)
         );
-
         let cert_id = st.random_id("cert");
-        st.issued_certs_pem_chain
-            .insert(cert_id.clone(), full_chain_pem);
+        let serial_hex = hex::encode(&serial_be);
+        let ari_cert_id = compute_rfc9773_cert_id(&st.chain.ica_ski, &serial_be);
+
+        st.issued_certs_pem_chain.insert(cert_id.clone(), full_chain_pem);
         st.cert_id_to_account
             .insert(cert_id.clone(), acct.account_id.clone());
-        st.cert_serial_to_account.insert(serial_be, acct.account_id);
+        st.cert_serial_to_account
+            .insert(serial_be.clone(), acct.account_id);
+        st.cert_ari_by_serial
+            .insert(serial_be.clone(), ari_cert_id.clone());
+        st.cert_ari_by_id.insert(
+            ari_cert_id.clone(),
+            CertAriMeta {
+                serial_be,
+                cert_id: cert_id.clone(),
+                ari_cert_id: ari_cert_id.clone(),
+                profile_name: order.profile_name,
+                not_before_unix: nb_unix,
+                not_after_unix: na_unix,
+                revoked: false,
+            },
+        );
+        let ord_mut = st.orders.get_mut(order_id).unwrap();
+        ord_mut.status = "valid".into();
+        ord_mut.cert_id = Some(cert_id);
+        ord_mut.cert_serial_hex = Some(serial_hex);
+        ord_mut.ari_cert_id = Some(ari_cert_id);
+        let ord_clone = ord_mut.clone();
+        st.metrics_certs_issued += 1;
+        st.persist_snapshot();
 
-        let base_url = st.base_url.clone();
-        let resp_val = {
-            let ord_mut = st.orders.get_mut(order_id).unwrap();
-            ord_mut.status = "valid".into();
-            ord_mut.cert_id = Some(cert_id);
-            format_order_json(&base_url, ord_mut)
-        };
-        let loc = format!("{}/acme/order/{}", base_url, order_id);
+        let mut resp = format_order_json(&st.base_url, &ord_clone);
+        resp["qtnFeeReceipt"] = serde_json::to_value(&fee_rcpt).unwrap();
+        resp["qtnMtcWindowId"] = json!(st.mtc_window_id);
         let nonce = st.issue_nonce();
+        let loc = format!("{}/acme/order/{}", st.base_url, order_id);
         write_http_response(
             &mut stream,
             200,
             "OK",
             "application/json",
             &[("Replay-Nonce", nonce), ("Location", loc)],
-            &serde_json::to_vec_pretty(&resp_val).unwrap(),
+            &serde_json::to_vec_pretty(&resp).unwrap(),
         );
         return;
     }
@@ -1804,27 +3768,15 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         let VerifiedJwsCaller::ExistingAccount(acct) = caller else {
             return;
         };
-        let Some(ord) = st.orders.get(order_id).cloned() else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                404,
-                "urn:ietf:params:acme:error:malformed",
-                "order not found",
-            );
+        let Some(order) = st.orders.get(order_id).cloned() else {
+            send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", "order not found");
             return;
         };
-        if ord.account_id != acct.account_id {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                403,
-                "urn:ietf:params:acme:error:unauthorized",
-                "wrong account",
-            );
+        if order.account_id != acct.account_id {
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "wrong account");
             return;
         }
-        let resp_val = format_order_json(&st.base_url, &ord);
+        let resp = format_order_json(&st.base_url, &order);
         let nonce = st.issue_nonce();
         write_http_response(
             &mut stream,
@@ -1832,7 +3784,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             "OK",
             "application/json",
             &[("Replay-Nonce", nonce)],
-            &serde_json::to_vec_pretty(&resp_val).unwrap(),
+            &serde_json::to_vec_pretty(&resp).unwrap(),
         );
         return;
     }
@@ -1850,23 +3802,11 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             return;
         };
         if st.cert_id_to_account.get(cert_id) != Some(&acct.account_id) {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                403,
-                "urn:ietf:params:acme:error:unauthorized",
-                "wrong account or unknown certificate",
-            );
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "wrong account");
             return;
         }
-        let Some(pem_chain) = st.issued_certs_pem_chain.get(cert_id).cloned() else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                404,
-                "urn:ietf:params:acme:error:malformed",
-                "certificate not found",
-            );
+        let Some(pem) = st.issued_certs_pem_chain.get(cert_id).cloned() else {
+            send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", "cert not found");
             return;
         };
         let nonce = st.issue_nonce();
@@ -1876,7 +3816,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             "OK",
             "application/pem-certificate-chain",
             &[("Replay-Nonce", nonce)],
-            pem_chain.as_bytes(),
+            pem.as_bytes(),
         );
         return;
     }
@@ -1890,16 +3830,9 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 return;
             }
         };
-
         let body_val: Value = serde_json::from_slice(&payload).unwrap_or_else(|_| json!({}));
         let Some(cert_b64) = body_val["certificate"].as_str() else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                400,
-                "urn:ietf:params:acme:error:malformed",
-                "missing certificate field",
-            );
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "missing certificate field");
             return;
         };
         let reason_u64 = body_val["reason"].as_u64().unwrap_or(0);
@@ -1915,37 +3848,23 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         }
         let reason_code = reason_u64 as u8;
         let Ok(cert_der) = URL_SAFE_NO_PAD.decode(cert_b64) else {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                400,
-                "urn:ietf:params:acme:error:malformed",
-                "invalid base64url certificate",
-            );
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "invalid base64url certificate");
             return;
         };
+        let (serial_be, cert_pk) = match verify_and_extract_x509_cert_serial_and_pk(
+            &cert_der,
+            &st.chain.ica_transcript.pk_bytes,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                return;
+            }
+        };
 
-        // MUST verify Issuing CA's ML-DSA-65 signature over `cert_der` to block forged-cert revocation!
-        let (serial_be, cert_pk) =
-            match verify_and_extract_x509_cert_serial_and_pk(&cert_der, &st.ica_transcript.pk_bytes)
-            {
-                Ok(v) => v,
-                Err(e) => {
-                    send_acme_problem(
-                        &mut stream,
-                        &mut st,
-                        403,
-                        "urn:ietf:params:acme:error:unauthorized",
-                        &e,
-                    );
-                    return;
-                }
-            };
-
-        // Enforce authorization for BOTH `jwk` (certificate key) AND `kid` (owning ACME account)!
-        match caller {
-            VerifiedJwsCaller::NewOrJwk { pk_bytes, .. } => {
-                if pk_bytes != cert_pk {
+        let billing_acct: Option<AcmeAccount> = match caller {
+            VerifiedJwsCaller::NewOrJwk { decoded, .. } => {
+                if decoded != DecodedAcmeKey::MlDsa65(cert_pk) {
                     send_acme_problem(
                         &mut stream,
                         &mut st,
@@ -1955,6 +3874,11 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     );
                     return;
                 }
+                // Emergency self-revocation by compromised cert key: bill owning account if known
+                st.cert_serial_to_account
+                    .get(&serial_be)
+                    .and_then(|aid| st.accounts.get(aid))
+                    .cloned()
             }
             VerifiedJwsCaller::ExistingAccount(acct) => {
                 if st.cert_serial_to_account.get(&serial_be) != Some(&acct.account_id) {
@@ -1967,25 +3891,23 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     );
                     return;
                 }
+                Some(acct)
             }
-        }
+        };
 
-        let smt_key = cert_smt_key(&st.ica_ski, &serial_be);
-        let new_height = st.smt_ct.block_height + 1;
-        let rev_utc = "261206110000Z";
-        let state_root = match st
-            .smt_ct
-            .revoke_certificate_at(&smt_key, reason_code, rev_utc, new_height)
-        {
+        let smt_key = cert_smt_key(&st.chain.ica_ski, &serial_be);
+        let target_height = st.chain.height + 1;
+        let rev_utc = x509_now_utc();
+        let prev_smt = st.chain.smt_ct.clone();
+        let state_root = match st.chain.smt_ct.revoke_certificate_at(
+            &smt_key,
+            reason_code,
+            &rev_utc,
+            target_height,
+        ) {
             Ok(r) => r,
             Err("certificate is already revoked") => {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    400,
-                    "urn:ietf:params:acme:error:alreadyRevoked",
-                    "certificate has already been revoked",
-                );
+                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:alreadyRevoked", "certificate has already been revoked");
                 return;
             }
             Err(e) => {
@@ -1994,61 +3916,51 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             }
         };
 
-        let active_cnt = st
-            .smt_ct
-            .records
-            .values()
-            .filter(|r| r.status == CertLifecycleStatus::Active)
-            .count();
-        let rev_cnt = st.smt_ct.records.len() - active_cnt;
-        st.blocks.push(PkiBlockHeader {
-            height: new_height,
-            smt_ct_state_root: state_root,
-            active_certs: active_cnt,
-            revoked_certs: rev_cnt,
-        });
-        st.certify_state_root_fast_plane(new_height, state_root);
-
-        let mut revoked_entries = Vec::new();
-        for (key, rec) in &st.smt_ct.records {
-            if let CertLifecycleStatus::Revoked { reason_code: rc } = rec.status {
-                let orig_date = st
-                    .smt_ct
-                    .revocation_dates
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_else(|| rev_utc.to_string());
-                revoked_entries.push(RevokedEntry {
-                    serial_be: rec.serial_bytes.clone(),
-                    revocation_utc: orig_date,
-                    reason_code: rc,
-                });
+        // Emergency key-compromise revocation always succeeds even if owner has 0 liquid QTN
+        // (public WebPKI safety rule: CA MUST NOT refuse revocation due to billing!),
+        // otherwise settle on-chain fee normally when balance/sponsor permits.
+        if let Some(ref ba) = billing_acct {
+            let sponsor = st.resolve_sponsor(ba);
+            let res = st.chain.settle_gateway_operation(
+                GATEWAY_PROPOSER_ACCOUNT,
+                ba.chain_account_id,
+                sponsor,
+                ENERGY_COST_REVOCATION,
+                FEE_REVOCATION_UQTN,
+                0,
+                &format!("acme-revoke:{}", hex::encode(&serial_be)),
+            );
+            if res.is_err() {
+                // Fall back to protocol-subsidized emergency block so revocation is NEVER blocked!
+                let _ = st.chain.settle_gateway_operation(
+                    GATEWAY_PROPOSER_ACCOUNT,
+                    ba.chain_account_id,
+                    None,
+                    0,
+                    0,
+                    0,
+                    &format!("acme-emergency-revoke:{}", hex::encode(&serial_be)),
+                );
             }
+        } else {
+            let _ = st.chain.produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![]);
         }
 
-        let tbs_crl = build_tbs_crl_der(
-            &st.ica_dn,
-            &st.ica_ski,
-            rev_utc,
-            "261213110000Z",
-            new_height,
-            &revoked_entries,
-        );
-        let signer_set: Vec<NodeId> = (1..=9).collect();
-        let (crl_sig, _) = match st.p2p_threshold_sign_tbs(&signer_set, &tbs_crl) {
-            Ok(s) => s,
-            Err(e) => {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    500,
-                    "urn:ietf:params:acme:error:serverInternal",
-                    &e,
-                );
-                return;
+        if let Err(e) = st.rebuild_and_sign_crl(&rev_utc, target_height) {
+            st.chain.smt_ct = prev_smt;
+            send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
+            return;
+        }
+        if let Some(ari_id) = st.cert_ari_by_serial.get(&serial_be).cloned() {
+            if let Some(meta) = st.cert_ari_by_id.get_mut(&ari_id) {
+                meta.revoked = true;
             }
-        };
-        st.latest_crl_der = assemble_x509_crl_der(&tbs_crl, &crl_sig);
+        }
+        st.sync_block_header_snapshot();
+        st.certify_smt_root(target_height, state_root);
+        st.roll_mtc_tree_head();
+        st.metrics_certs_revoked += 1;
+        st.persist_snapshot();
 
         let nonce = st.issue_nonce();
         write_http_response(
@@ -2068,6 +3980,6 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         &mut st,
         404,
         "urn:ietf:params:acme:error:malformed",
-        "unknown ACME endpoint",
+        "unknown endpoint",
     );
 }

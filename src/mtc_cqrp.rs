@@ -43,6 +43,8 @@ pub const MTC_COSIGN_CTX: &[u8] = b"quantumtrust.network/cqrp-mtc-mirror-cosig-v
 pub const CHROME_2027_MAX_VALIDITY_BLOCKS: u64 = 100 * 86_400 / 2;
 /// Standard 90-day leaf validity (`3,888,000` 2s blocks).
 pub const DEFAULT_LEAF_VALIDITY_BLOCKS: u64 = 90 * 86_400 / 2;
+/// Chrome CQRP short-lived 7-day leaf validity (`302,400` 2s blocks).
+pub const CHROME_CQRP_SHORTLIVED_BLOCKS: u64 = 7 * 86_400 / 2;
 /// Short-lived CQRP / IETF PLANTS recommended profile (`7 days` = `302,400` 2s blocks).
 pub const CQRP_SHORT_LIVED_VALIDITY_BLOCKS: u64 = 7 * 86_400 / 2;
 
@@ -300,6 +302,16 @@ pub struct MtcTlsHandshakeBundle {
 }
 
 impl MtcTlsHandshakeBundle {
+    /// Encodes this handshake inclusion bundle as deterministic RFC 8949 canonical CBOR (`cbor2`).
+    pub fn to_cbor_bytes(&self) -> Result<Vec<u8>, String> {
+        cbor2::to_canonical_vec(self).map_err(|e| format!("CBOR encode MTC bundle: {}", e))
+    }
+
+    /// Decodes an `MtcTlsHandshakeBundle` from RFC 8949 CBOR (`cbor2`).
+    pub fn from_cbor_bytes(bytes: &[u8]) -> Result<Self, String> {
+        cbor2::from_slice(bytes).map_err(|e| format!("CBOR decode MTC bundle: {}", e))
+    }
+
     /// Browser-side MTC verification against a cached `SignedMtcTreeHead`.
     /// Enforces origin, root signature, unforgeable Merkle-committed expiry, <= 100-day cap,
     /// active (non-expired) block height, and exact `cert_smt_key(issuer_ski, serial)` match.

@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -342,15 +342,30 @@ impl AuthenticatedP2pRpcEnvelope {
     }
 }
 
+fn default_allow_loopback() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum P2pRpcRequest {
     ProvisionNonceShare(WireNonceShare),
     VerifyHttp01 {
         order_id: String,
         domain: String,
+        /// Explicit `"host:port"` socket address OR `"AUTO_DNS"` to resolve `(domain, 80)` via DNS.
         http_target_addr: String,
         token: String,
         expected_key_auth: String,
+        #[serde(default = "default_allow_loopback")]
+        allow_loopback: bool,
+    },
+    /// RFC 8555 §8.4 DNS-01 challenge (`_acme-challenge.<base_domain>` TXT == `b64url(SHA256(keyAuth))`).
+    /// Supports wildcard identifiers (`*.example.com`).
+    VerifyDns01 {
+        order_id: String,
+        domain: String,
+        resolver_addr: String,
+        expected_txt_digest: String,
     },
     SignThresholdTbs {
         pub_bundle: WirePublicBundle,
@@ -443,6 +458,54 @@ pub fn is_safe_dns_name(domain: &str) -> bool {
         && !domain.contains("..")
 }
 
+/// Validates an ACME DNS identifier, optionally permitting a single leftmost wildcard (`*.example.com`)
+/// per RFC 8555 §7.1.3 (wildcards are restricted to `dns-01` challenges).
+pub fn is_safe_acme_dns_identifier(ident: &str) -> bool {
+    if let Some(base) = ident.strip_prefix("*.") {
+        base.contains('.') && is_safe_dns_name(base)
+    } else {
+        is_safe_dns_name(ident)
+    }
+}
+
+/// Returns `true` if `ip` is loopback, RFC 1918 private, link-local, CGNAT, unspecified,
+/// multicast, unique-local IPv6, or an IPv4-mapped form thereof (SSRF guard for public HTTP-01).
+pub fn is_private_or_loopback_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_non_public_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_non_public_v4(v4);
+            }
+            is_non_public_v6(v6)
+        }
+    }
+}
+
+fn is_non_public_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || (o[0] == 100 && (o[1] & 0b1100_0000) == 64) // RFC 6598 CGNAT 100.64.0.0/10
+        || (o[0] == 192 && o[1] == 0 && o[2] == 2) // TEST-NET-1
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100) // TEST-NET-2
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113) // TEST-NET-3
+        || o[0] >= 240 // Reserved
+}
+
+fn is_non_public_v6(v6: Ipv6Addr) -> bool {
+    let segs = v6.segments();
+    v6.is_loopback()
+        || v6.is_unspecified()
+        || v6.is_multicast()
+        || (segs[0] & 0xfe00) == 0xfc00 // fc00::/7 Unique Local
+        || (segs[0] & 0xffc0) == 0xfe80 // fe80::/10 Link Local
+}
+
 /// Validates RFC 8555 ACME challenge tokens (base64url charset only — blocks path traversal & CRLF).
 fn is_safe_acme_token(token: &str) -> bool {
     !token.is_empty()
@@ -452,16 +515,48 @@ fn is_safe_acme_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn fetch_http01_token(target_addr: &str, domain: &str, token: &str) -> Result<String, String> {
+fn fetch_http01_token(
+    target_addr: &str,
+    domain: &str,
+    token: &str,
+    allow_loopback: bool,
+) -> Result<String, String> {
     if !is_safe_dns_name(domain) {
-        return Err("HTTP-01 rejected: invalid domain characters".into());
+        return Err("HTTP-01 rejected: invalid domain characters (wildcards require dns-01)".into());
     }
     if !is_safe_acme_token(token) {
         return Err("HTTP-01 rejected: invalid ACME challenge token characters".into());
     }
-    let sock_addr: SocketAddr = target_addr
-        .parse()
-        .map_err(|e: std::net::AddrParseError| e.to_string())?;
+    let sock_addr: SocketAddr = if target_addr == "AUTO_DNS" {
+        let resolved: Vec<SocketAddr> = (domain, 80)
+            .to_socket_addrs()
+            .map_err(|e| format!("DNS resolution failed for '{}': {}", domain, e))?
+            .collect();
+        if resolved.is_empty() {
+            return Err(format!("DNS returned no A/AAAA records for '{}'", domain));
+        }
+        let chosen = resolved
+            .into_iter()
+            .find(|sa| allow_loopback || !is_private_or_loopback_ip(sa.ip()))
+            .ok_or_else(|| {
+                format!(
+                    "SSRF_BLOCKED: domain '{}' resolved exclusively to private/loopback IP",
+                    domain
+                )
+            })?;
+        chosen
+    } else {
+        let sa: SocketAddr = target_addr
+            .parse()
+            .map_err(|e: std::net::AddrParseError| e.to_string())?;
+        if !allow_loopback && is_private_or_loopback_ip(sa.ip()) {
+            return Err(format!(
+                "SSRF_BLOCKED: HTTP-01 target {} is a private/loopback address",
+                sa.ip()
+            ));
+        }
+        sa
+    };
     let mut stream =
         TcpStream::connect_timeout(&sock_addr, Duration::from_secs(3)).map_err(|e| e.to_string())?;
     stream
@@ -472,7 +567,7 @@ fn fetch_http01_token(target_addr: &str, domain: &str, token: &str) -> Result<St
         .map_err(|e| e.to_string())?;
 
     let req = format!(
-        "GET /.well-known/acme-challenge/{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: QuantumTrust-dACME-Validator/0.3.0\r\nConnection: close\r\n\r\n",
+        "GET /.well-known/acme-challenge/{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: QuantumTrust-dACME-Validator/0.4.0\r\nConnection: close\r\n\r\n",
         token, domain
     );
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
@@ -493,6 +588,147 @@ fn fetch_http01_token(target_addr: &str, domain: &str, token: &str) -> Result<St
         ));
     }
     Ok(body.trim().to_string())
+}
+
+fn skip_dns_name(packet: &[u8], mut pos: usize) -> Result<usize, String> {
+    let mut steps = 0usize;
+    while pos < packet.len() {
+        steps += 1;
+        if steps > 128 {
+            return Err("DNS name label limit exceeded".into());
+        }
+        let len = packet[pos];
+        if len == 0 {
+            return Ok(pos + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            if pos + 1 >= packet.len() {
+                return Err("truncated DNS compression pointer".into());
+            }
+            return Ok(pos + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return Err("invalid DNS label header bits".into());
+        }
+        let next = pos + 1 + (len as usize);
+        if next > packet.len() {
+            return Err("truncated DNS label".into());
+        }
+        pos = next;
+    }
+    Err("unterminated DNS name".into())
+}
+
+/// Zero-dependency RFC 1035 UDP DNS `TXT` record lookup (`QTYPE=16, QCLASS=1`).
+/// Concatenates multi-chunk character-strings inside each TXT RR per RFC 7208 / RFC 8555 §8.4.
+pub fn query_dns_txt_records(resolver_addr: &str, qname: &str) -> Result<Vec<String>, String> {
+    let clean = qname.trim_end_matches('.');
+    if clean.is_empty() || clean.len() > 253 {
+        return Err("invalid DNS qname length".into());
+    }
+    let txid: u16 = {
+        let mut b = [0u8; 2];
+        rand::RngExt::fill(&mut os_seeded_rng(), &mut b);
+        u16::from_be_bytes(b)
+    };
+    let mut query = Vec::with_capacity(64);
+    query.extend_from_slice(&txid.to_be_bytes());
+    query.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1 standard query
+    query.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    query.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
+    query.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
+    query.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+    for label in clean.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!("invalid DNS label '{}'", label));
+        }
+        query.push(label.len() as u8);
+        query.extend_from_slice(label.as_bytes());
+    }
+    query.push(0x00);
+    query.extend_from_slice(&16u16.to_be_bytes()); // QTYPE = TXT
+    query.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+
+    let resolver: SocketAddr = resolver_addr
+        .parse()
+        .map_err(|e: std::net::AddrParseError| format!("bad DNS resolver address: {}", e))?;
+    let bind_local = if resolver.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    };
+    let sock = UdpSocket::bind(bind_local).map_err(|e| format!("UDP bind failed: {}", e))?;
+    sock.set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+    sock.set_write_timeout(Some(Duration::from_secs(3)))
+        .map_err(|e| e.to_string())?;
+    sock.send_to(&query, resolver)
+        .map_err(|e| format!("DNS send failed: {}", e))?;
+
+    let mut buf = [0u8; 4096];
+    let (n, _) = sock
+        .recv_from(&mut buf)
+        .map_err(|e| format!("DNS recv timeout/error: {}", e))?;
+    let resp = &buf[..n];
+    if resp.len() < 12 {
+        return Err("truncated DNS header".into());
+    }
+    if u16::from_be_bytes([resp[0], resp[1]]) != txid {
+        return Err("DNS transaction ID mismatch".into());
+    }
+    let flags = u16::from_be_bytes([resp[2], resp[3]]);
+    if (flags & 0x8000) == 0 {
+        return Err("DNS packet is not a response".into());
+    }
+    let rcode = flags & 0x000F;
+    if rcode != 0 {
+        return Err(format!("DNS resolver returned RCODE {}", rcode));
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = skip_dns_name(resp, pos)?;
+        if pos + 4 > resp.len() {
+            return Err("truncated DNS question".into());
+        }
+        pos += 4;
+    }
+
+    let mut out = Vec::new();
+    for _ in 0..ancount {
+        pos = skip_dns_name(resp, pos)?;
+        if pos + 10 > resp.len() {
+            return Err("truncated DNS answer header".into());
+        }
+        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
+        let rclass = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > resp.len() {
+            return Err("truncated DNS answer RDATA".into());
+        }
+        if rtype == 16 && rclass == 1 {
+            let rdata = &resp[pos..pos + rdlen];
+            let mut rpos = 0usize;
+            let mut joined = Vec::new();
+            while rpos < rdata.len() {
+                let slen = rdata[rpos] as usize;
+                rpos += 1;
+                if rpos + slen > rdata.len() {
+                    return Err("truncated DNS TXT character-string".into());
+                }
+                joined.extend_from_slice(&rdata[rpos..rpos + slen]);
+                rpos += slen;
+            }
+            if let Ok(txt) = String::from_utf8(joined) {
+                out.push(txt);
+            }
+        }
+        pos += rdlen;
+    }
+    Ok(out)
 }
 
 fn load_wal_tombstones(path: &PathBuf) -> (BTreeSet<u64>, BTreeSet<u64>) {
@@ -571,7 +807,25 @@ pub fn spawn_replica_tcp_daemon(
     coordinator_pk_bytes: [u8; PK_BYTES],
     tombstone_wal_path: Option<PathBuf>,
 ) -> (SocketAddr, [u8; PK_BYTES]) {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("bind replica TCP socket");
+    spawn_replica_tcp_daemon_on(
+        "127.0.0.1:0",
+        transcript,
+        replica_state,
+        vetkd_share,
+        coordinator_pk_bytes,
+        tombstone_wal_path,
+    )
+}
+
+pub fn spawn_replica_tcp_daemon_on(
+    bind_addr: &str,
+    transcript: PqKeyTranscript,
+    replica_state: ReplicaState,
+    vetkd_share: Option<ReplicaVetKdShare>,
+    coordinator_pk_bytes: [u8; PK_BYTES],
+    tombstone_wal_path: Option<PathBuf>,
+) -> (SocketAddr, [u8; PK_BYTES]) {
+    let listener = TcpListener::bind(bind_addr).expect("bind replica TCP socket");
     let listen_addr = listener.local_addr().unwrap();
     let node_id = replica_state.node_id;
 
@@ -675,7 +929,8 @@ pub fn spawn_replica_tcp_daemon(
                         http_target_addr,
                         token,
                         expected_key_auth,
-                    } => match fetch_http01_token(&http_target_addr, &domain, &token) {
+                        allow_loopback,
+                    } => match fetch_http01_token(&http_target_addr, &domain, &token, allow_loopback) {
                         Ok(actual_body) if actual_body == expected_key_auth => {
                             let sk_bytes = vault_ref.lock().unwrap().node_auth_sk_bytes;
                             let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_bytes).unwrap();
@@ -698,6 +953,46 @@ pub fn spawn_replica_tcp_daemon(
                         )),
                         Err(e) => P2pRpcResponse::Error(e),
                     },
+                    P2pRpcRequest::VerifyDns01 {
+                        order_id,
+                        domain,
+                        resolver_addr,
+                        expected_txt_digest,
+                    } => {
+                        if !is_safe_acme_dns_identifier(&domain) {
+                            P2pRpcResponse::Error("DNS-01 rejected: invalid domain identifier".into())
+                        } else {
+                            let base_domain = domain.strip_prefix("*.").unwrap_or(&domain);
+                            let qname = format!("_acme-challenge.{}", base_domain);
+                            match query_dns_txt_records(&resolver_addr, &qname) {
+                                Ok(records) if records.iter().any(|r| r.trim() == expected_txt_digest) => {
+                                    let sk_bytes = vault_ref.lock().unwrap().node_auth_sk_bytes;
+                                    let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_bytes).unwrap();
+                                    let msg = dacme_statement_bytes(
+                                        node_id,
+                                        &order_id,
+                                        &domain,
+                                        &expected_txt_digest,
+                                    );
+                                    let sig = sk
+                                        .try_sign(&msg, b"qtn-dacme-v3")
+                                        .expect("ML-DSA-65 node DNS-01 attestation sign");
+                                    P2pRpcResponse::Http01Verified(SignedNodeAcmeAttestation {
+                                        node_id,
+                                        order_id,
+                                        domain,
+                                        verified_key_auth: expected_txt_digest,
+                                        node_sig_hex: hex::encode(sig),
+                                    })
+                                }
+                                Ok(records) => P2pRpcResponse::Error(format!(
+                                    "DNS-01 TXT mismatch for {}: expected '{}', saw {:?}",
+                                    qname, expected_txt_digest, records
+                                )),
+                                Err(e) => P2pRpcResponse::Error(e),
+                            }
+                        }
+                    }
                     P2pRpcRequest::SignThresholdTbs {
                         pub_bundle,
                         signer_set,
@@ -990,6 +1285,25 @@ impl NetworkedP2pCluster {
         token: &str,
         expected_key_auth: &str,
     ) -> Vec<SignedNodeAcmeAttestation> {
+        self.broadcast_verify_http01_mode(
+            order_id,
+            domain,
+            http_target_addr,
+            token,
+            expected_key_auth,
+            true,
+        )
+    }
+
+    pub fn broadcast_verify_http01_mode(
+        &self,
+        order_id: &str,
+        domain: &str,
+        http_target_addr: &str,
+        token: &str,
+        expected_key_auth: &str,
+        allow_loopback: bool,
+    ) -> Vec<SignedNodeAcmeAttestation> {
         let peers: Vec<(NodeId, SocketAddr)> =
             self.node_addrs.iter().map(|(&id, &a)| (id, a)).collect();
 
@@ -1002,6 +1316,7 @@ impl NetworkedP2pCluster {
                     http_target_addr: http_target_addr.to_string(),
                     token: token.to_string(),
                     expected_key_auth: expected_key_auth.to_string(),
+                    allow_loopback,
                 };
                 match call_p2p_rpc(addr, &self.coordinator_sk_bytes, self.alloc_nonce(), &req) {
                     Ok(P2pRpcResponse::Http01Verified(att)) if att.node_id == id => {
@@ -1012,6 +1327,49 @@ impl NetworkedP2pCluster {
                         let msg =
                             dacme_statement_bytes(id, order_id, domain, &att.verified_key_auth);
                         if att.verified_key_auth == expected_key_auth
+                            && pk.verify(&msg, &sig_arr, b"qtn-dacme-v3")
+                        {
+                            Some(att)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    /// Broadcasts an RFC 8555 §8.4 `dns-01` TXT verification request (`_acme-challenge.<domain>`)
+    /// across all P2P validator daemons and verifies their `ML-DSA-65` attestations.
+    pub fn broadcast_verify_dns01(
+        &self,
+        order_id: &str,
+        domain: &str,
+        resolver_addr: &str,
+        expected_txt_digest: &str,
+    ) -> Vec<SignedNodeAcmeAttestation> {
+        let peers: Vec<(NodeId, SocketAddr)> =
+            self.node_addrs.iter().map(|(&id, &a)| (id, a)).collect();
+
+        peers
+            .into_par_iter()
+            .filter_map(|(id, addr)| {
+                let req = P2pRpcRequest::VerifyDns01 {
+                    order_id: order_id.to_string(),
+                    domain: domain.to_string(),
+                    resolver_addr: resolver_addr.to_string(),
+                    expected_txt_digest: expected_txt_digest.to_string(),
+                };
+                match call_p2p_rpc(addr, &self.coordinator_sk_bytes, self.alloc_nonce(), &req) {
+                    Ok(P2pRpcResponse::Http01Verified(att)) if att.node_id == id => {
+                        let pk_bytes = self.node_auth_pks[&id];
+                        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes).ok()?;
+                        let sig_vec = hex::decode(&att.node_sig_hex).ok()?;
+                        let sig_arr: [u8; SIG_BYTES] = sig_vec.as_slice().try_into().ok()?;
+                        let msg =
+                            dacme_statement_bytes(id, order_id, domain, &att.verified_key_auth);
+                        if att.verified_key_auth == expected_txt_digest
                             && pk.verify(&msg, &sig_arr, b"qtn-dacme-v3")
                         {
                             Some(att)

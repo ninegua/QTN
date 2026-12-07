@@ -1,8 +1,8 @@
-# QuantumTrust Network Protocol, Cryptography & Tokenomics Specification (`v0.3.0`)
+# QuantumTrust Network Protocol, Cryptography & Tokenomics Specification (`v0.4.0`)
 
-**[English](QUANTUMTRUST_BLUEPRINT.md) | [简体中文](QUANTUMTRUST_BLUEPRINT.zh-CN.md)**
+**[English](QUANTUMTRUST_BLUEPRINT.md) | [简体中文](QUANTUMTRUST_BLUEPRINT.zh-CN.md)** · [User Guide](USER_GUIDE.md) · [API Reference](API_REFERENCE.md)
 
-> **Maturity Status**: `qtn-core v0.3.0` is a **single-host research prototype (PoC)**, NOT production mainnet software. Sections below explicitly distinguish between *(i) implemented in v0.3.0*, *(ii) simulated ideal-functionality boundaries*, and *(iii) mainnet launch prerequisites*.
+> **Maturity Status**: `qtn-core v0.4.0` is a **persistent single-host Devnet prototype**, NOT production mainnet software. Sections below explicitly distinguish between *(i) implemented in v0.4.0*, *(ii) simulated ideal-functionality boundaries*, and *(iii) mainnet launch prerequisites*.
 
 - **Canonical Domain & DNS `CAA` Identity**: `quantumtrust.network` (`0 issue "quantumtrust.network"`)
 - **Official Repository**: `https://github.com/quantumtrust-network/qtn-core`
@@ -119,13 +119,13 @@ Estimates below use the standard core-SVP BKZ primal uSVP / SIS methodology (`0.
 
 ## 5. Honest Prototype Boundaries & Mainnet Roadmap
 
-| Component | `v0.3.0` Prototype State | Mainnet Prerequisite |
+| Component | `v0.4.0` Prototype State | Mainnet Prerequisite |
 | :--- | :--- | :--- |
-| **BFT Consensus Engine** | In-process `FastConsensusPlane` (43-of-64) | Integrate Malachite / CometBFT / Commonware with independent validator processes & gossip |
-| **DKG & Nonce Truncation** | Single-process ideal-functionality mod-9 / `mpc_extract_w1_only` | Interactive distributed MPC (RSS/garbled circuits + SPDZ MACs / ZK range proofs) |
+| **BFT Consensus Engine** | In-process `FastConsensusPlane` (43-of-64, unified with ACME gateway & `/chain/*` RPC) | Integrate Malachite / CometBFT / Commonware with independent validator processes & gossip |
+| **DKG & Nonce Truncation** | Single-process ideal-functionality mod-9 / `mpc_extract_w1_only` with automatic pool refill | Interactive distributed MPC (RSS/garbled circuits + SPDZ MACs / ZK range proofs) |
 | **Transport Confidentiality** | Authenticated CBOR/`COSE_Sign1` on `127.0.0.1` | mTLS 1.3 with `X25519MLKEM768` / Noise_PQ across hosts |
-| **Persistence & Tombstones** | Optional `fsync` WAL for replica tombstones; in-memory chain state | Persistent KV/Merkle DB (RocksDB/MDBX) + HSM monotonic counters |
-| **MTC Tree Structure** | Uncompacted 256-level SHA3-256 Sparse Merkle Tree | IETF PLANTS append-only dense Merkle tree + TLS `TrustAnchorIdentifier` wire encoding |
-| **dACME Domain Validation** | Loopback HTTP-01 (`allow_loopback_http01_test_port`) | Multi-ASN authoritative DNS A/AAAA, DNS-01, and strict `CAA 0 issue "quantumtrust.network"` |
+| **Persistence & Tombstones** | `--data-dir` atomic canonical CBOR snapshot (`state.cbor`) + per-replica `fsync`ed WAL tombstones | Persistent KV/Merkle DB (RocksDB/MDBX) + HSM monotonic counters |
+| **MTC Tree Structure** | 256-level SHA3-256 Sparse Merkle Tree + automatic rolling `SignedMtcTreeHead` (JSON & CBOR) | IETF PLANTS append-only dense Merkle tree + TLS `TrustAnchorIdentifier` wire encoding |
+| **dACME Domain Validation** | Loopback & real DNS `--public-http01` (private-IP SSRF blocked) + pure-Rust RFC 1035 `dns-01` (wildcards) | Multi-ASN authoritative DNS A/AAAA, `TLS-ALPN-01`, and strict `CAA 0 issue "quantumtrust.network"` |
 | **Reusable-Key IBE** | ZK-bound ciphertext-specific threshold MLWE-KEM | Full distributed MP12 Gaussian-trapdoor sampling (`Amber / BCHK+`, ePrint 2026/021) |
 | **HSM Custody & Audit** | Software prototype (`fips_140_3_l3_hsm_attested = false`) | PKCS#11 / FIPS 140-3 Level 3 HSMs + independent cryptographic & WebTrust / ETSI audits |

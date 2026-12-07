@@ -15,18 +15,19 @@
 //!   Production CQRP deployments must migrate to persistent storage with radix path compression
 //!   and an **append-only dense IETF PLANTS Merkle tree** for public browser MTC windows.
 
+use serde::{Deserialize, Serialize};
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeMap;
 
 pub type Hash256 = [u8; 32];
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CertLifecycleStatus {
     Active,
     Revoked { reason_code: u8 },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CtCertRecord {
     pub serial_bytes: Vec<u8>,
     pub subject_dn: String,
@@ -186,6 +187,14 @@ impl CompressedSmtProof {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SmtTreeSnapshot {
+    pub block_height: u64,
+    pub expected_root: Hash256,
+    pub records: Vec<(Hash256, CtCertRecord)>,
+    pub revocation_dates: Vec<(Hash256, String)>,
+}
+
 #[derive(Clone)]
 pub struct SparseMerklePkiTree {
     pub empty_hashes: [Hash256; 257],
@@ -243,6 +252,40 @@ impl SparseMerklePkiTree {
             .nodes
             .get(&(0, [0u8; 32]))
             .unwrap_or(&self.empty_hashes[0])
+    }
+
+    /// Exports compact self-verifying snapshot entries (key -> record, revocation dates, height, root).
+    pub fn to_snapshot(&self) -> SmtTreeSnapshot {
+        SmtTreeSnapshot {
+            block_height: self.block_height,
+            expected_root: self.root(),
+            records: self
+                .records
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+            revocation_dates: self
+                .revocation_dates
+                .iter()
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+        }
+    }
+
+    /// Rebuilds the 256-level SMT deterministically from persisted leaf records and verifies root equality.
+    pub fn from_snapshot(snap: SmtTreeSnapshot) -> Result<Self, String> {
+        let mut tree = Self::new();
+        for (k, rec) in snap.records {
+            tree.upsert_record(k, rec, snap.block_height);
+        }
+        tree.block_height = snap.block_height;
+        for (k, dt) in snap.revocation_dates {
+            tree.revocation_dates.insert(k, dt);
+        }
+        if tree.root() != snap.expected_root {
+            return Err("SMT-CT snapshot integrity check failed: reconstructed root mismatch".into());
+        }
+        Ok(tree)
     }
 
     pub fn upsert_record(&mut self, key: Hash256, record: CtCertRecord, new_height: u64) -> Hash256 {

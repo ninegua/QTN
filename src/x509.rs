@@ -28,8 +28,11 @@ pub const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1D, 0x0F]; // 2.5.29.15 KeyUsage
 pub const OID_EXT_SAN: &[u8] = &[0x55, 0x1D, 0x11]; // 2.5.29.17 SubjectAltName
 pub const OID_EXT_BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1D, 0x13]; // 2.5.29.19 BasicConstraints
 pub const OID_EXT_CRL_REASON: &[u8] = &[0x55, 0x1D, 0x15]; // 2.5.29.21 CRLReason
+pub const OID_EXT_CDP: &[u8] = &[0x55, 0x1D, 0x1F]; // 2.5.29.31 CRLDistributionPoints
 pub const OID_EXT_AKI: &[u8] = &[0x55, 0x1D, 0x23]; // 2.5.29.35 AuthorityKeyIdentifier
 pub const OID_EXT_EKU: &[u8] = &[0x55, 0x1D, 0x25]; // 2.5.29.37 ExtendedKeyUsage
+pub const OID_EXT_AIA: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01]; // 1.3.6.1.5.5.7.1.1 AuthorityInfoAccess
+pub const OID_AD_CA_ISSUERS: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x02]; // 1.3.6.1.5.5.7.48.2 id-ad-caIssuers
 
 // Standard EKU Purpose OIDs
 pub const OID_KP_SERVER_AUTH: &[u8] = &[0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
@@ -220,13 +223,19 @@ impl DistinguishedName {
     }
 }
 
-/// Strict single-purpose X.509 certificate profiles aligned with Chrome Root Program EKU isolation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Strict X.509 certificate profiles aligned with Chrome Root Program EKU isolation
+/// (Track A public TLS uses pure `serverAuth`; Track B sovereign workloads may select
+/// `EndEntityTlsClient` or `EndEntityMtlsDual` with optional URI/SPIFFE SANs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CertProfile {
     RootCa { path_len: u8 },
     IntermediateCa { path_len: u8 },
     /// Dedicated public TLS server authentication profile (pure `id-kp-serverAuth` EKU).
     EndEntityTlsServer,
+    /// Dedicated TLS client / workload authentication profile (pure `id-kp-clientAuth` EKU).
+    EndEntityTlsClient,
+    /// Track B sovereign mutual-TLS (mTLS) profile (`serverAuth` + `clientAuth`, NOT for public WebPKI).
+    EndEntityMtlsDual,
     /// Dedicated S/MIME email protection profile (pure `id-kp-emailProtection` EKU).
     EndEntitySmime,
 }
@@ -244,6 +253,12 @@ pub struct TbsCertParams {
     pub profile: CertProfile,
     pub dns_sans: Vec<String>,
     pub email_sans: Vec<String>,
+    /// Optional RFC 5280 URI SANs (e.g. `spiffe://...` or `agent://...` for Track B mTLS).
+    pub uri_sans: Vec<String>,
+    /// Optional RFC 5280 CRL Distribution Point HTTP URL (`2.5.29.31`).
+    pub crl_dp_url: Option<String>,
+    /// Optional RFC 5280 Authority Information Access `id-ad-caIssuers` URL (`1.3.6.1.5.5.7.1.1`).
+    pub ca_issuers_url: Option<String>,
     pub smt_ct_proof_bytes: Option<Vec<u8>>,
 }
 
@@ -290,14 +305,20 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
         CertProfile::RootCa { path_len } | CertProfile::IntermediateCa { path_len } => {
             der_seq(&[der_bool(true), der_uint_u64(path_len as u64)])
         }
-        CertProfile::EndEntityTlsServer | CertProfile::EndEntitySmime => der_seq(&[]),
+        CertProfile::EndEntityTlsServer
+        | CertProfile::EndEntityTlsClient
+        | CertProfile::EndEntityMtlsDual
+        | CertProfile::EndEntitySmime => der_seq(&[]),
     };
     exts.push(encode_x509_ext(OID_EXT_BASIC_CONSTRAINTS, true, &bc_val));
 
     // 2. KeyUsage (critical)
     let ku_val = match params.profile {
         CertProfile::RootCa { .. } | CertProfile::IntermediateCa { .. } => encode_key_usage_ca(),
-        CertProfile::EndEntityTlsServer | CertProfile::EndEntitySmime => encode_key_usage_leaf(),
+        CertProfile::EndEntityTlsServer
+        | CertProfile::EndEntityTlsClient
+        | CertProfile::EndEntityMtlsDual
+        | CertProfile::EndEntitySmime => encode_key_usage_leaf(),
     };
     exts.push(encode_x509_ext(OID_EXT_KEY_USAGE, true, &ku_val));
 
@@ -335,6 +356,46 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
                 ));
             }
         }
+        CertProfile::EndEntityTlsClient => {
+            let eku_val = der_seq(&[der_oid(OID_KP_CLIENT_AUTH)]);
+            exts.push(encode_x509_ext(OID_EXT_EKU, false, &eku_val));
+
+            let mut general_names: Vec<Vec<u8>> = params
+                .dns_sans
+                .iter()
+                .map(|dns| der_tlv(0x82, dns.as_bytes()))
+                .collect();
+            for uri in &params.uri_sans {
+                general_names.push(der_tlv(0x86, uri.as_bytes()));
+            }
+            if !general_names.is_empty() {
+                exts.push(encode_x509_ext(
+                    OID_EXT_SAN,
+                    false,
+                    &der_seq(&general_names),
+                ));
+            }
+        }
+        CertProfile::EndEntityMtlsDual => {
+            let eku_val = der_seq(&[der_oid(OID_KP_SERVER_AUTH), der_oid(OID_KP_CLIENT_AUTH)]);
+            exts.push(encode_x509_ext(OID_EXT_EKU, false, &eku_val));
+
+            let mut general_names: Vec<Vec<u8>> = params
+                .dns_sans
+                .iter()
+                .map(|dns| der_tlv(0x82, dns.as_bytes()))
+                .collect();
+            for uri in &params.uri_sans {
+                general_names.push(der_tlv(0x86, uri.as_bytes()));
+            }
+            if !general_names.is_empty() {
+                exts.push(encode_x509_ext(
+                    OID_EXT_SAN,
+                    false,
+                    &der_seq(&general_names),
+                ));
+            }
+        }
         CertProfile::EndEntitySmime => {
             let eku_val = der_seq(&[der_oid(OID_KP_EMAIL_PROTECTION)]);
             exts.push(encode_x509_ext(OID_EXT_EKU, false, &eku_val));
@@ -353,6 +414,25 @@ pub fn build_tbs_certificate_der(params: &TbsCertParams) -> Vec<u8> {
             }
         }
         CertProfile::RootCa { .. } | CertProfile::IntermediateCa { .. } => {}
+    }
+
+    // 5b. RFC 5280 CRL Distribution Points (`2.5.29.31`) when configured
+    if let Some(ref cdp_url) = params.crl_dp_url {
+        let uri_gn = der_tlv(0x86, cdp_url.as_bytes());
+        let full_name = der_tlv(0xA0, &uri_gn);
+        let dp_name = der_tlv(0xA0, &full_name);
+        let cdp_val = der_seq(&[der_seq(&[dp_name])]);
+        exts.push(encode_x509_ext(OID_EXT_CDP, false, &cdp_val));
+    }
+
+    // 5c. RFC 5280 Authority Information Access `id-ad-caIssuers` (`1.3.6.1.5.5.7.1.1`) when configured
+    if let Some(ref aia_url) = params.ca_issuers_url {
+        let access_desc = der_seq(&[
+            der_oid(OID_AD_CA_ISSUERS),
+            der_tlv(0x86, aia_url.as_bytes()),
+        ]);
+        let aia_val = der_seq(&[access_desc]);
+        exts.push(encode_x509_ext(OID_EXT_AIA, false, &aia_val));
     }
 
     // 6. Embedded Sparse Merkle CT Inclusion Proof (experimental prototype OID)
@@ -475,4 +555,33 @@ pub fn to_pem(label: &str, der: &[u8]) -> String {
     }
     pem.push_str(&format!("-----END {}-----\n", label));
     pem
+}
+
+/// Decodes the first RFC 7468 PEM block into `(label, der_bytes)`.
+pub fn from_pem(pem: &str) -> Result<(String, Vec<u8>), String> {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    let mut label: Option<String> = None;
+    let mut b64 = String::new();
+    for line in pem.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("-----BEGIN ") {
+            if let Some(lbl) = rest.strip_suffix("-----") {
+                if label.is_none() {
+                    label = Some(lbl.to_string());
+                }
+                continue;
+            }
+        }
+        if let Some(ref lbl) = label {
+            if trimmed == format!("-----END {}-----", lbl) {
+                let der = STANDARD
+                    .decode(b64.as_bytes())
+                    .map_err(|e| format!("invalid PEM base64: {}", e))?;
+                return Ok((lbl.clone(), der));
+            }
+            b64.push_str(trimmed);
+        }
+    }
+    Err("no complete PEM block found".into())
 }

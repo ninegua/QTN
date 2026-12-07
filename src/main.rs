@@ -1,25 +1,28 @@
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes};
 use p256::ecdsa::SigningKey as P256SigningKey;
-use qtn_core::acme_server::start_networked_qtn_acme_cluster;
+use qtn_core::acme_server::{
+    start_gateway_with_config, start_networked_qtn_acme_cluster, GatewayConfig,
+};
 use qtn_core::chain_kernel::{
     compute_kernel_vetkd_scope, sign_passkey_tx, verify_finalized_block, CosePasskeyAlg,
-    PasskeyCredential, QuantumTrustChain, SystemPrimitivePayload, ThresholdSyscallReceipt,
-    ACCOUNT_STAKE_BOND_UQTN, MICRO_QTN,
+    PasskeyCredential, SystemPrimitivePayload, ThresholdSyscallReceipt, ACCOUNT_STAKE_BOND_UQTN,
+    MICRO_QTN,
 };
-use qtn_core::fast_plane::FastConsensusPlane;
 use qtn_core::mtc_cqrp::{issue_threshold_mtc_tree_head, MtcTlsHandshakeBundle};
 use qtn_core::pki_chain::{DAcmeReplicaAttestation, QuantumTrustPkiBlockchain};
 use qtn_core::pq_vetkd::{
     client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
 };
 use qtn_core::ring::os_seeded_rng;
+use qtn_core::time_util::x509_now_utc;
 use qtn_core::x509::{encode_spki_ml_dsa_65, to_pem, DistinguishedName};
 use rand::RngExt;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -85,8 +88,9 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
         )
         .unwrap();
 
+    let rev_utc = x509_now_utc();
     let (_, crl_der) = pki
-        .revoke_and_issue_crl(&leaf_revoked.serial_be, 1, "261206120000Z", &mut rng)
+        .revoke_and_issue_crl(&leaf_revoked.serial_be, 1, &rev_utc, &mut rng)
         .unwrap();
 
     // Issue Chrome 2027 CQRP MTC Signed Window Tree Head (`11-of-16` Root Quorum)
@@ -159,7 +163,12 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
     fs::write(
         "certs_out/mtc_tree_head.json",
         serde_json::to_vec_pretty(&serde_json::json!({
-            "version": "0.3.0-research-prototype",
+            "version": "0.4.0-devnet-prototype",
+            "rootPublicKeyHex": hex::encode(pki.root_ca.transcript.pk_bytes),
+            "mirrorWitnessPublicKeysHex": witness_pks
+                .iter()
+                .map(|(k, v)| (k.clone(), hex::encode(v)))
+                .collect::<BTreeMap<String, String>>(),
             "signedTreeHead": mtc_th,
             "sampleHandshakeBundle": mtc_bundle,
             "demoProofBytes": mtc_bundle.compact_smt_proof_bytes.len(),
@@ -167,6 +176,12 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
             "canonicalCborBytes": mtc_cbor.len(),
         }))
         .unwrap(),
+    )
+    .unwrap();
+    fs::write("certs_out/mtc_tree_head.cbor", &mtc_cbor).unwrap();
+    fs::write(
+        "certs_out/mtc_bundle.cbor",
+        mtc_bundle.to_cbor_bytes().unwrap(),
     )
     .unwrap();
 
@@ -179,34 +194,18 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
     );
 }
 
-fn run_quantumtrust_v3_simulation() {
+fn run_quantumtrust_v4_simulation() {
     println!("==========================================================================================");
-    println!(" QuantumTrust Network (qtn-core v0.3.0 — Research Prototype, NOT for production)");
+    println!(" QuantumTrust Network (qtn-core v0.4.0 — Devnet Prototype, NOT for production)");
     println!(" Domain: quantumtrust.network · GitHub: github.com/quantumtrust-network/qtn-core");
-    println!(" Features: PoS-BFT · CBOR/COSE (RFC 8949/9052/9964) · >=128b PQ · ZK-vetKD · Weighted Quota");
+    println!(" Features: PoS-BFT · CBOR/COSE (RFC 8949/9052/9964) · >=128b PQ · ZK-vetKD · Dynamic UTC");
     println!("==========================================================================================\n");
 
     export_quantumtrust_webpki_and_mtc_artifacts();
 
     let mut rng = os_seeded_rng();
     let (_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", 18881);
-    let mut chain = {
-        let mut st = shared_st.lock().unwrap();
-        let cluster = st.p2p_cluster.take_out();
-        let fast = FastConsensusPlane::bootstrap(43, 64, &mut rng);
-        QuantumTrustChain::new(
-            std::mem::take(&mut st.smt_ct),
-            fast,
-            cluster,
-            st.ica_transcript.clone(),
-            st.ica_dn.clone(),
-            st.ica_ski,
-            st.root_cert_der.clone(),
-            st.ica_cert_der.clone(),
-            st.vetkd_mpk.clone(),
-            std::mem::take(&mut st.public_bundle_queue),
-        )
-    };
+    let mut chain = shared_st.lock().unwrap().detach_chain_for_test();
 
     // Provision 13 L1 PoS multi-vantage dACME validator ML-DSA-65 signing keys
     let mut attestor_sks = BTreeMap::new();
@@ -423,7 +422,7 @@ fn run_quantumtrust_v3_simulation() {
             .unwrap();
 
     println!("\n------------------------------------------------------------------------------------------");
-    println!(" QuantumTrust v0.3.0 Sovereign PoS-BFT Ledger Audit (After Block #6)");
+    println!(" QuantumTrust v0.4.0 Sovereign PoS-BFT Ledger Audit (After Block #6)");
     println!("------------------------------------------------------------------------------------------");
     println!("  Alice ES256 COSE_Key CBOR     : {} B (RFC 9052 EC2 P-256)", alice_cose_key_len);
     println!("  Enforced System Syscall Scope : `{}` (ZK-proof verified)", enforced_scope);
@@ -458,21 +457,163 @@ fn run_quantumtrust_v3_simulation() {
     println!("==========================================================================================");
 }
 
+fn print_usage() {
+    println!(
+        r#"QuantumTrust Network Node (`qtn-core` v0.4.0 — Devnet Prototype)
+
+USAGE:
+  qtn-core                              Run local PoS-BFT simulation & export certs_out/*
+  qtn-core --serve [OPTIONS]            Start unified ACME v2 + Chain RPC + 13-node P2P cluster
+  qtn-core --serve <PORT> <HTTP01_PORT> Shorthand loopback devnet startup
+  qtn-core --help | -h                  Show this help message
+
+SERVE OPTIONS:
+  --bind <IP:PORT>              HTTP listen address (default: 127.0.0.1:18880)
+  --public-url <URL>            External base URL behind TLS reverse proxy (e.g. https://acme.example)
+  --http01-port <PORT>          Loopback HTTP-01 challenge port (default: 18881)
+  --public-http01               Resolve real public DNS port 80 & block private/loopback IPs (SSRF guard)
+  --dns-resolver <IP:PORT>      Enable RFC 8555 dns-01 TXT challenges via UDP resolver (e.g. 1.1.1.1:53)
+  --data-dir <PATH>             Enable atomic CBOR persistence (state.cbor, devnet_keys.cbor, wal/*.wal)
+  --strict-billing              Disable devnet ACME welcome grant (require faucet/tx funding or EAB)
+  --no-faucet                   Disable POST /chain/faucet endpoint
+  --sponsor-eab <KID:SECRET>    Register an extra RFC 8555 EAB HMAC-SHA256 sponsor (repeatable)
+
+TIP: Use `qtn-cli --help` to manage Passkey keys, stake, submit CBOR/COSE txs, verify MTC & run vetKD."#
+    );
+}
+
+fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
+    let mut cfg = GatewayConfig::default();
+    let mut i = 0usize;
+    // Support legacy positional shorthand: `--serve 18880 18881`
+    if let Some(first) = args.first() {
+        if !first.starts_with('-') {
+            let acme_port: u16 = first
+                .parse()
+                .map_err(|_| format!("invalid positional acme_port '{}'", first))?;
+            cfg.bind_addr = format!("127.0.0.1:{}", acme_port);
+            i += 1;
+            if let Some(second) = args.get(1) {
+                if !second.starts_with('-') {
+                    cfg.default_http01_port = second
+                        .parse()
+                        .map_err(|_| format!("invalid positional http01_port '{}'", second))?;
+                    i += 1;
+                }
+            }
+        }
+    }
+    while i < args.len() {
+        match args[i].as_str() {
+            "--bind" => {
+                i += 1;
+                cfg.bind_addr = args.get(i).ok_or("--bind requires <IP:PORT>")?.clone();
+            }
+            "--public-url" => {
+                i += 1;
+                cfg.public_base_url = Some(args.get(i).ok_or("--public-url requires <URL>")?.clone());
+            }
+            "--http01-port" => {
+                i += 1;
+                let s = args.get(i).ok_or("--http01-port requires <PORT>")?;
+                cfg.default_http01_port = s.parse().map_err(|_| format!("bad port '{}'", s))?;
+            }
+            "--public-http01" => {
+                cfg.allow_loopback_http01 = false;
+                cfg.default_http01_port = 80;
+            }
+            "--dns-resolver" => {
+                i += 1;
+                cfg.dns_resolver =
+                    Some(args.get(i).ok_or("--dns-resolver requires <IP:PORT>")?.clone());
+            }
+            "--data-dir" => {
+                i += 1;
+                cfg.data_dir =
+                    Some(PathBuf::from(args.get(i).ok_or("--data-dir requires <PATH>")?));
+            }
+            "--strict-billing" => cfg.auto_fund_devnet_acme = false,
+            "--no-faucet" => cfg.devnet_faucet_enabled = false,
+            "--sponsor-eab" => {
+                i += 1;
+                let pair = args.get(i).ok_or("--sponsor-eab requires <KID:SECRET>")?;
+                let (kid, secret) = pair
+                    .split_once(':')
+                    .ok_or("--sponsor-eab format must be <KID:SECRET>")?;
+                cfg.sponsor_eab_keys
+                    .insert(kid.to_string(), secret.as_bytes().to_vec());
+            }
+            "--help" | "-h" => {
+                print_usage();
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown option '{}'", other)),
+        }
+        i += 1;
+    }
+    Ok(cfg)
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() >= 2 && (args[1] == "--help" || args[1] == "-h") {
+        print_usage();
+        return;
+    }
+    if args.len() >= 2 && (args[1] == "--version" || args[1] == "-V") {
+        println!("qtn-core {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     if args.len() >= 2 && args[1] == "--serve" {
-        let acme_port: u16 = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(18880);
-        let http01_port: u16 = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(18881);
-        let bind = format!("127.0.0.1:{}", acme_port);
-        let (bound_addr, _shared_state) = start_networked_qtn_acme_cluster(&bind, http01_port);
-        println!(
-            "QuantumTrust Network Cluster v0.3.0 (research prototype) listening on http://{}",
-            bound_addr
-        );
+        let cfg = match parse_serve_config(&args[2..]) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("Error: {}\nRun `qtn-core --help` for usage.", e);
+                std::process::exit(2);
+            }
+        };
+        let persisted = cfg
+            .data_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "in-memory (ephemeral)".to_string());
+        let dns_info = cfg
+            .dns_resolver
+            .clone()
+            .unwrap_or_else(|| "disabled".to_string());
+        let http01_mode = if cfg.allow_loopback_http01 {
+            format!("loopback 127.0.0.1:{}", cfg.default_http01_port)
+        } else {
+            "public DNS port 80 (private-IP SSRF blocked)".to_string()
+        };
+        let billing_mode = if cfg.auto_fund_devnet_acme {
+            "devnet-welcome-grant (real Quota/QTN burn active)"
+        } else {
+            "strict (requires funded account or EAB sponsor)"
+        };
+        let (bound_addr, shared_state, _shutdown) = match start_gateway_with_config(cfg) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("Failed to start qtn-core cluster: {}", e);
+                std::process::exit(1);
+            }
+        };
+        let (base_url, height, mtc_win) = {
+            let st = shared_state.lock().unwrap();
+            (st.base_url.clone(), st.chain.height, st.mtc_window_id)
+        };
+        println!("==========================================================================================");
+        println!(" QuantumTrust Network Cluster v0.4.0 (Devnet Prototype — NOT for production)");
+        println!(" Listen URL    : http://{} (external base: {})", bound_addr, base_url);
+        println!(" Chain State   : height=#{} | MTC window=#{} | storage={}", height, mtc_win, persisted);
+        println!(" Challenges    : http-01 ({}) | dns-01 ({})", http01_mode, dns_info);
+        println!(" Billing Mode  : {}", billing_mode);
+        println!(" Endpoints     : /acme/directory · /chain/status · /pki/status · /metrics");
+        println!("==========================================================================================");
         loop {
             thread::sleep(Duration::from_secs(3600));
         }
     }
 
-    run_quantumtrust_v3_simulation();
+    run_quantumtrust_v4_simulation();
 }

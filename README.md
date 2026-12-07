@@ -1,8 +1,8 @@
-# QuantumTrust Network (`qtn-core` v0.3.0)
+# QuantumTrust Network (`qtn-core` v0.4.0)
 
-**[English](README.md) | [简体中文](README.zh-CN.md)**
+**[English](README.md) | [简体中文](README.zh-CN.md)** · [User Guide](docs/USER_GUIDE.md) · [API Reference](docs/API_REFERENCE.md) · [Blueprint Spec](docs/QUANTUMTRUST_BLUEPRINT.md)
 
-> **Research Prototype Notice (`v0.3.0`)**: `qtn-core` is currently an **early-stage, single-host research prototype (PoC)** designed to validate cryptographic flows, protocol economics, and WebPKI/ACME interoperability. **Do NOT use in production or custody real assets.** Multi-host BFT networking (e.g., Malachite / CometBFT), interactive distributed MPC DKG/truncation, persistent disk storage, TLS transport confidentiality (mTLS / `X25519MLKEM768`), live multi-ASN DNS/CAA resolution, and FIPS 140-3 Level 3 HSM integration are tracked on the mainnet roadmap (see [Blueprint §5](docs/QUANTUMTRUST_BLUEPRINT.md)).
+> **Devnet Prototype Notice (`v0.4.0`)**: `qtn-core` provides a complete, persistent **single-host Devnet prototype** implementing unified ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + `DNS-01` wildcards, `EAB` sponsor billing), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, `COSE_Sign1` Passkey transactions, CBOR/WAL persistence, and `qtn-cli`. **Do NOT use in production or custody real assets.** Multi-host BFT networking (e.g., Malachite / CometBFT), interactive distributed MPC DKG/truncation, encrypted P2P transport (mTLS / `X25519MLKEM768`), multi-ASN `CAA` checks, and FIPS 140-3 Level 3 HSM integration are tracked on the mainnet roadmap (see [Blueprint §5](docs/QUANTUMTRUST_BLUEPRINT.md)).
 
 **Self-Sustaining Sovereign Post-Quantum PKI & Confidential Key-Derivation Public Blockchain**
 
@@ -10,7 +10,7 @@
 - **Official Repository**: `https://github.com/quantumtrust-network/qtn-core`
 - **Authority Distinguished Names**: `O=QuantumTrust Authority, CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`
 - **Consensus & Settlement Model**: Service-Staked **PoS-BFT** (zero PoW electricity bleed) + **`QTN`** + **Sybil-Invariant Proportional Weighted `Quota` Energy**
-- **Wire & Auth Standards**: **NIST FIPS 204** (`ML-DSA-65`), **RFC 9881** (X.509 ML-DSA), **RFC 9964** (`COSE -49` / `AKP`), **RFC 9052 / 9053** (`COSE_Sign1` / `COSE_Key` via `cose2`), **RFC 8949** (canonical CBOR via `cbor2`), **RFC 8555** (ACME v2), **RFC 9773** (ARI stub)
+- **Wire & Auth Standards**: **NIST FIPS 204** (`ML-DSA-65`), **RFC 9881** (X.509 ML-DSA), **RFC 9964** (`COSE -49` / `AKP`), **RFC 9052 / 9053** (`COSE_Sign1` / `COSE_Key` via `cose2`), **RFC 8949** (canonical CBOR via `cbor2`), **RFC 8555** (ACME v2 + `ES256` + `EAB` + `keyChange` + `dns-01`), **RFC 9773** (dynamic ARI)
 - **License**: Apache-2.0
 
 ## Overview
@@ -40,50 +40,62 @@ qtn-core/
 │   ├── dkg.rs           # Ideal-functionality DKG (f+1 mod-9 uniform dealers, 6x6 blinding) & refresh
 │   ├── stash.rs         # Exact-uniform MPC PreSignatureStash (truncates to w_1 only, wipes raw w)
 │   ├── signer.rs        # Rejection-gated threshold ML-DSA-65 signing & ephemeral slot-mask audit
-│   ├── smt_ct.rs        # 256-level SHA3-256 SMT-CT tree with committed expiry & revocation dates
-│   ├── mtc_cqrp.rs      # CQRP MTC tree head (cbor2 CBOR), independent mirror cosigs, strict verifier
-│   ├── x509.rs          # RFC 9881 DER/PEM encoder, pure serverAuth EKU, 126-bit random serials
-│   ├── csr.rs           # Strict minimal-DER reader, CSR PoP verifier & issuer-verified cert parser
+│   ├── smt_ct.rs        # 256-level SHA3-256 SMT-CT tree, snapshots, committed expiry & revocation dates
+│   ├── mtc_cqrp.rs      # Rolling CQRP MTC tree head & bundle (cbor2 CBOR), mirror cosigs, verifier
+│   ├── x509.rs          # RFC 9881 DER/PEM encoder, serverAuth/clientAuth/mTLS/SMIME, AIA/CDP, URI SANs
+│   ├── csr.rs           # Strict minimal-DER reader, DNS/email/URI SANs, CSR PoP & issuer-verified parser
 │   ├── fast_plane.rs    # 43-of-64 52-bit NTT lattice BFT finality (N=2560, >=128b PQ) & PQ-ICCSA
 │   ├── pq_vetkd.rs      # 9-of-13 ZK-bound threshold MLWE-KEM (N=2560, 2^45 flooding, >=128b PQ)
-│   ├── p2p_node.rs      # 13-node CBOR + COSE_Sign1 authenticated TCP daemons & WAL tombstones
-│   ├── acme_server.rs   # Hardened RFC 8555 ACME v2 + ARI stub + JWS-authenticated MTC/vetKD gateway
+│   ├── p2p_node.rs      # 13-node CBOR + COSE_Sign1 daemons, WAL tombstones, SSRF guard & RFC 1035 DNS-01
+│   ├── time_util.rs     # Zero-dependency exact UTC clock (UTCTime/GeneralizedTime/RFC 3339/ARI)
+│   ├── storage.rs       # Atomic RFC 8949 canonical CBOR disk persistence (state.cbor + 0600 keystore)
+│   ├── acme_server.rs   # Unified ACME v2 (ML-DSA-65/ES256/EAB/keyChange/DNS-01) + Chain RPC + /metrics
 │   ├── pki_chain.rs     # Genesis 11-of-16 Root & 9-of-13 Issuing CA with multi-SAN signed dACME
-│   ├── chain_kernel.rs  # PoS-BFT kernel: COSE_Sign1 Passkeys, pq_lock, proportional Quota/QTN
-│   ├── lib.rs           # Library exports & cryptographic/security regression test suite
-│   └── main.rs          # v0.3.0 sovereign chain simulation, artifact exporter & cluster daemon
+│   ├── chain_kernel.rs  # PoS-BFT kernel: COSE_Sign1 Passkeys, staking/delegation, pq_lock, auto-refill
+│   ├── bin/qtn-cli.rs   # Zero-dependency user & developer CLI (keygen/tx/iccsa/mtc/vetkd/verify)
+│   ├── lib.rs           # Library exports & 18 cryptographic/security/persistence unit tests
+│   └── main.rs          # v0.4.0 sovereign chain simulation, artifact exporter & configurable node daemon
 ├── docs/
-│   ├── QUANTUMTRUST_BLUEPRINT.md                 # Protocol, Crypto & Tokenomics Spec (v0.3.0, EN)
-│   ├── QUANTUMTRUST_BLUEPRINT.zh-CN.md           # Protocol, Crypto & Tokenomics Spec (v0.3.0, ZH)
-│   ├── quantumtrust-network-blueprint.en.html    # Legacy visual HTML snapshot (pre-v0.3.0)
-│   └── quantumtrust-network-blueprint.zh-CN.html # Legacy visual HTML snapshot (pre-v0.3.0)
-├── verify_openssl.py    # Independent OpenSSL 4.1+ X.509v3 chain, EKU, serial & CRL verifier
-└── e2e_acme_client.py   # Live ACME v2 + 13-node CBOR/COSE P2P + security regression E2E suite
+│   ├── USER_GUIDE.md                   # Complete User & Developer Guide (v0.4.0, EN)
+│   ├── USER_GUIDE.zh-CN.md             # Complete User & Developer Guide (v0.4.0, ZH)
+│   ├── API_REFERENCE.md                # 36-Route HTTP API & CBOR/COSE CDDL Reference (v0.4.0)
+│   ├── QUANTUMTRUST_BLUEPRINT.md       # Protocol, Crypto & Tokenomics Spec (v0.4.0, EN)
+│   └── QUANTUMTRUST_BLUEPRINT.zh-CN.md # Protocol, Crypto & Tokenomics Spec (v0.4.0, ZH)
+├── verify_openssl.py    # Independent OpenSSL 4.1+ X.509v3 chain, EKU, AIA/CDP, serial & CRL verifier
+└── e2e_acme_client.py   # 16-stage live ACME v2 (PQ+ES256+EAB+DNS-01+mTLS) + persistence + CLI E2E suite
 ```
 
 ## Quick Start & Verification
 
 ```bash
-# 1. Run all unit & security regression tests
+# 1. Run all 18 unit, security regression, DNS-01 & persistence tests
 cargo test --release
 
-# 2. Build & run v0.3.0 PoS-BFT simulation + export WebPKI & MTC artifacts
-cargo build --release
+# 2. Build both binaries (`qtn-core` node & `qtn-cli` user CLI)
+cargo build --release --bins
+
+# 3. Run simulation + export WebPKI & MTC artifacts (`certs_out/*`)
 ./target/release/qtn-core
 
-# 3. Run independent OpenSSL 4.1+ & live 13-node ACME v2 + security regression E2E suite
+# 4. Or launch a persistent local devnet node (see docs/USER_GUIDE.md)
+./target/release/qtn-core --serve --data-dir ./my-qtn-devnet --dns-resolver 1.1.1.1:53
+
+# 5. Run independent OpenSSL 4.1+ & 16-stage live E2E + qtn-cli verification suite
 pip install "cryptography>=50.0"
 python3 verify_openssl.py
 python3 e2e_acme_client.py
 ```
 
-## Key Changes in `v0.3.0`
+## Key Changes in `v0.4.0` (Minimum Usable Devnet Loop)
 
-- **Cryptography**: Eliminated `PQ-vetKD` 2-query cross-contract & 15-query chosen-`u` master key extraction via mandatory replica-side Fiat-Shamir ZK proofs (`TAU=60`); fixed threshold `ML-DSA-65` raw `w` exposure, `6 × 5` Pedersen left-kernel leak (`→ 6 × 6` invertible `B`), dealer count `< f + 1`, non-uniform `BoundedDealerSum`, and permanent PRF seed opening; upgraded `fast_plane` from ~41-bit classical (`N=1024`) to **~144–146-bit classical / ~130–133-bit quantum** (`Q_C=2^52-4095` NTT, `N=2560`); replaced hardcoded RNG seeds with OS CSPRNG.
-- **CBOR / COSE & Passkeys**: Added `cbor2` (RFC 8949) and `cose2` (RFC 9052 / **RFC 9964**, correcting the prior `RFC 9864` typo); replaced simulated SHA-256 `ES256` with real `p256` ECDSA inside `COSE_Sign1`; completed `signing_digest()` over every payload field; hardened `pq_lock` to block **all** classical `COSE -7` transactions once locked.
-- **WebPKI / ACME / P2P**: Added `COSE_Sign1` RPC authentication & anti-overwrite nonce protection on P2P replicas; authenticated `/pki/vetkd/derive` and `/pki/iccsa/register`; blocked cross-account and forged-cert revocation on `/acme/revoke-cert`; committed `expires_at_height` in `CtCertRecord` and verified non-expiration; separated pure `serverAuth` EKU; enforced 126-bit random serials, 90-day leaf validity, multi-SAN signed dACME, preserved CRL revocation dates, and bounded HTTP body/header parsing.
-- **Economics**: Replaced PoW with Service-Staked PoS-BFT (`40/45/15` split + slashing/insurance pool) and replaced Sybil-exploitable fixed `1 Quota / block` with strictly linear weighted `Quota` energy + 14-day unbonding cooldown + mandatory floor burns.
+- **Unified Gateway & Chain Ledger**: `AcmeGatewayState` now directly owns `QuantumTrustChain` — every ACME issuance, revocation, `PQ-ICCSA` operation, and `PQ-vetKD` derivation settles real proportional `Quota` energy, burst/floor `QTN` burns, or **Web2 EAB (`HS256`) Sponsor buyback-burns** and seals a `43-of-64` PQ-finalized block.
+- **Dynamic UTC Clock, Auto-Replenishment & Rolling MTC**: Replaced all hardcoded timestamps (`src/time_util.rs`), implemented **dynamic RFC 9773 ARI** (shifting immediately upon revocation), automatic pre-signature bundle replenishment (never stalls after 15 certs), and automatic **rolling `SignedMtcTreeHead`** updates with `?format=cbor` support.
+- **Standard ACME Interoperability & Profiles**: Added **`ES256` (NIST P-256)** JWS account support alongside `ML-DSA-65`, **`POST /acme/key-change`** (`ES256 → ML-DSA-65` + optional `pqLock`), `POST /acme/acct/{id}` & `/orders`, pure-Rust RFC 1035 **`dns-01` UDP TXT queries** (enabling `*.example.com` wildcards), real DNS `--public-http01` with private-IP SSRF blocking, 4 profiles (`tls-server`, `shortlived`, `tls-client`, `mtls` + SPIFFE URI SANs), plus RFC 5280 **AIA** (`/pki/ica.pem`) and **CDP** (`/pki/crl.pem`) extensions.
+- **Atomic CBOR Persistence & Chain Ops**: Added `--data-dir` atomic canonical CBOR snapshots (`state.cbor`, `devnet_keys.cbor` `0600`) and wired per-replica `fsync`ed `wal/replica-*.wal` tombstones; added `BondStake`, `DelegateStake`, `UndelegateStake`, `RevokePasskey` (with lockout guards), `SetGuardianRecovery`, `RegisterAccount`, and `SponsorEabFeeBurn`.
+- **Chain RPC, Metrics & `qtn-cli`**: Exposed 36 total HTTP routes (`/acme/*`, `/pki/*`, `/chain/*` supporting CBOR/JSON txs, `/metrics`) and shipped zero-dependency **`qtn-cli`**, plus unified user & API documentation (removing stale pre-v0.3.0 HTML snapshots).
 
-## Bilingual Specifications
+## Documentation
 
-- **Markdown Specifications (`v0.3.0`)**: [English (`docs/QUANTUMTRUST_BLUEPRINT.md`)](docs/QUANTUMTRUST_BLUEPRINT.md) · [简体中文 (`docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md`)](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md)
+- **User & Developer Guide (`v0.4.0`)**: [English (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md) · [简体中文 (`docs/USER_GUIDE.zh-CN.md`)](docs/USER_GUIDE.zh-CN.md)
+- **HTTP / CBOR / COSE API Reference**: [`docs/API_REFERENCE.md`](docs/API_REFERENCE.md) (36 endpoints + RFC 8610 CDDL)
+- **Protocol, Crypto & Tokenomics Blueprint**: [English (`docs/QUANTUMTRUST_BLUEPRINT.md`)](docs/QUANTUMTRUST_BLUEPRINT.md) · [简体中文 (`docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md`)](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md)

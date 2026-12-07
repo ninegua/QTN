@@ -113,6 +113,34 @@ impl PqPreSignatureStash {
         self.available_public.is_empty()
     }
 
+    pub fn next_bundle_id(&self) -> u64 {
+        self.next_bundle_id
+    }
+
+    pub fn set_next_bundle_id(&mut self, next_id: u64) {
+        self.next_bundle_id = self.next_bundle_id.max(next_id);
+    }
+
+    /// Generates a single `(PreSignatureBundlePublic, per-node secret shares)` pair with an
+    /// explicit monotonically increasing `bundle_id` — enables automatic pool replenishment
+    /// without ever holding replica secret signing shares inside the coordinator/gateway!
+    pub fn generate_bundle_with_id<R: Rng>(
+        bundle_id: u64,
+        transcript: &PqKeyTranscript,
+        bundle_width: usize,
+        mode: NonceSamplingMode,
+        rng: &mut R,
+    ) -> (
+        PreSignatureBundlePublic,
+        BTreeMap<NodeId, ReplicaNonceBundleShare>,
+    ) {
+        let mut tmp = Self::new(transcript.num_parties);
+        tmp.next_bundle_id = bundle_id;
+        let empty = BTreeMap::new();
+        tmp.replenish_bundle(transcript, &empty, bundle_width, mode, rng);
+        tmp.consume_bundle().expect("freshly generated bundle")
+    }
+
     /// Generates one `PreSignatureBundle` of width `bundle_width` in parallel across slots using `rayon`.
     /// Only `w_1^{(b)} = HighBits(A * y^{(b)})` leaves the offline MPC boundary; raw `y` and `w` are wiped.
     pub fn replenish_bundle<R: Rng>(

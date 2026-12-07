@@ -19,6 +19,9 @@ use crate::smt_ct::{
     SparseMerklePkiTree,
 };
 use crate::stash::{NonceSamplingMode, PqPreSignatureStash};
+use crate::time_util::{
+    leaf_validity_window, x509_offset_days_utc, DEFAULT_LEAF_VALIDITY_DAYS,
+};
 use crate::x509::{
     assemble_x509_certificate_der, assemble_x509_crl_der, build_tbs_certificate_der,
     build_tbs_crl_der, compute_ski_20, encode_spki_ml_dsa_65, generate_random_serial_16,
@@ -27,13 +30,17 @@ use crate::x509::{
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use rand::{Rng, RngExt};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub const DEFAULT_PUBLIC_CRL_URL: &str = "https://pki.quantumtrust.network/crl.pem";
+pub const DEFAULT_PUBLIC_ICA_URL: &str = "https://pki.quantumtrust.network/ica.pem";
 
 const DACME_ATT_CTX: &[u8] = b"qtn-dacme-chain-attest-v3";
 
 /// Multi-vantage `dACME` domain validation attestation signed by validator `validator_id`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DAcmeReplicaAttestation {
     pub validator_id: NodeId,
     pub domain: String,
@@ -91,7 +98,7 @@ impl DAcmeReplicaAttestation {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PkiBlockHeader {
     pub height: u64,
     pub smt_ct_state_root: Hash256,
@@ -228,7 +235,7 @@ impl ThresholdCaCommittee {
 }
 
 /// Dual-root governance track distinguishing public WebPKI compliance from sovereign native PKI.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RootTrack {
     /// Track A: Public Chrome CQRP / CCADB compliance root (HSM-backed cosigning + IETF PLANTS MTC).
     PublicCqrpCompliant,
@@ -291,17 +298,24 @@ impl QuantumTrustPkiBlockchain {
             revoked_certs: 0,
         });
 
+        let ca_not_before = x509_offset_days_utc(-1);
+        let root_not_after = x509_offset_days_utc(10 * 365);
+        let ica_not_after = x509_offset_days_utc(5 * 365);
+
         let root_tbs = build_tbs_certificate_der(&TbsCertParams {
             serial_be: root_serial,
             issuer: root_ca.dn.clone(),
             subject: root_ca.dn.clone(),
-            not_before_utc: "261201000000Z".to_string(),
-            not_after_utc: "361201000000Z".to_string(),
+            not_before_utc: ca_not_before.clone(),
+            not_after_utc: root_not_after,
             subject_pk: root_ca.transcript.pk_bytes,
             issuer_ski: root_ca.ski,
             profile: CertProfile::RootCa { path_len: 1 },
             dns_sans: vec![],
             email_sans: vec![],
+            uri_sans: vec![],
+            crl_dp_url: None,
+            ca_issuers_url: None,
             smt_ct_proof_bytes: Some(root_proof.to_bytes()),
         });
         let root_quorum: Vec<NodeId> = (1..=11).collect();
@@ -335,13 +349,16 @@ impl QuantumTrustPkiBlockchain {
             serial_be: ica_serial,
             issuer: root_ca.dn.clone(),
             subject: ica_apac.dn.clone(),
-            not_before_utc: "261201000000Z".to_string(),
-            not_after_utc: "311201000000Z".to_string(),
+            not_before_utc: ca_not_before,
+            not_after_utc: ica_not_after,
             subject_pk: ica_apac.transcript.pk_bytes,
             issuer_ski: root_ca.ski,
             profile: CertProfile::IntermediateCa { path_len: 0 },
             dns_sans: vec![],
             email_sans: vec![],
+            uri_sans: vec![],
+            crl_dp_url: Some(DEFAULT_PUBLIC_CRL_URL.to_string()),
+            ca_issuers_url: None,
             smt_ct_proof_bytes: Some(ica_proof.to_bytes()),
         });
         let (ica_sig, _) = root_ca.threshold_sign_x509_tbs(&root_quorum, &ica_tbs, rng);
@@ -458,18 +475,22 @@ impl QuantumTrustPkiBlockchain {
             revoked_certs: revoked,
         });
 
-        // 3. Build RFC 9881 X.509v3 TBSCertificate (90-day lifetime <= 100-day Chrome 2027 cap, pure serverAuth)
+        // 3. Build RFC 9881 X.509v3 TBSCertificate (dynamic UTC, 90-day lifetime <= 100d Chrome cap, pure serverAuth)
+        let (_, _, not_before_utc, not_after_utc) = leaf_validity_window(DEFAULT_LEAF_VALIDITY_DAYS);
         let tbs_der = build_tbs_certificate_der(&TbsCertParams {
             serial_be: serial_be.clone(),
             issuer: self.ica_apac.dn.clone(),
             subject: subject_dn.clone(),
-            not_before_utc: "261205000000Z".to_string(),
-            not_after_utc: "270305000000Z".to_string(),
+            not_before_utc,
+            not_after_utc,
             subject_pk,
             issuer_ski: self.ica_apac.ski,
             profile: CertProfile::EndEntityTlsServer,
             dns_sans: normalized_sans,
             email_sans: vec![],
+            uri_sans: vec![],
+            crl_dp_url: Some(DEFAULT_PUBLIC_CRL_URL.to_string()),
+            ca_issuers_url: Some(DEFAULT_PUBLIC_ICA_URL.to_string()),
             smt_ct_proof_bytes: Some(smt_proof.to_bytes()),
         });
 
@@ -545,11 +566,12 @@ impl QuantumTrustPkiBlockchain {
             }
         }
 
+        let next_update_utc = x509_offset_days_utc(7);
         let tbs_crl = build_tbs_crl_der(
             &self.ica_apac.dn,
             &self.ica_apac.ski,
             revocation_utc,
-            "261213000000Z",
+            &next_update_utc,
             self.height,
             &revoked_entries,
         );

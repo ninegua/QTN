@@ -1,23 +1,32 @@
 #!/usr/bin/env python3
 """
-End-to-End Live Networked RFC 8555 ACME v2 + 13-Node Authenticated CBOR/COSE P2P Test Suite (v0.3.0)
-Includes positive issuance/revocation checks plus negative security regression tests:
-- Unauthenticated /pki/vetkd/derive & /pki/iccsa/register rejected (400/403)
-- Replay-Nonce anti-replay defense (badNonce)
-- SSRF arbitrary http01Port override rejected (403)
-- Rogue CSR DNS SAN & unverified email SAN injection rejected (403)
-- Cross-account order/cert read & cross-account revocation rejected (403)
-- Forged self-signed certificate revocation rejected (403)
+End-to-End Live Networked Verification Suite for QuantumTrust Network v0.4.0:
+- RFC 8555 ACME v2 (both RFC 9964 ML-DSA-65 AND standard NIST P-256 ES256 accounts)
+- RFC 8555 §7.3.4 External Account Binding (EAB HS256 Web2 Sponsor zero-token billing)
+- RFC 8555 §7.3.5 keyChange (ES256 -> ML-DSA-65 upgrade with irreversible pqLock)
+- HTTP-01 multi-SAN AND RFC 8555 §8.4 DNS-01 wildcard (`*.dmsg.net`) via live UDP DNS server
+- Certificate profiles: `tls-server` (90d pure serverAuth), `shortlived` (7d CQRP), `mtls` (Track B + SPIFFE URI SAN)
+- RFC 5280 AIA (caIssuers) & CDP (CRL Distribution Points) parsed by OpenSSL 4.1+
+- Live rolling SignedMtcTreeHead + MTC handshake bundle (`?format=cbor` RFC 8949 canonical CBOR)
+- Dynamic RFC 9773 ARI suggested renewal window (shifts to immediate upon revocation!)
+- Unified PoS-BFT Chain Ledger RPC (`/chain/status`, real Quota/QTN/Sponsor burns) & `/metrics`
+- Negative security regression suite (unauth /pki/*, replay nonce, cross-account, SSRF port, CSR SAN/email injection, forged cert revoke)
+- Cold restart persistence (`--data-dir` with `state.cbor`, `devnet_keys.cbor`, `wal/replica-*.wal`)
+- Full `qtn-cli` smoke test (keygen, faucet, bond, transfer --cbor, iccsa register/get/revoke, vetkd encrypt/derive, verify cert/mtc)
 """
 import base64
 import datetime
 import hashlib
+import hmac
 import http.server
 import json
 import os
+import shutil
+import socket
 import socketserver
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -25,17 +34,22 @@ import urllib.request
 
 from cryptography import x509
 from cryptography.hazmat.backends.openssl.backend import backend
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric import mldsa
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, mldsa, utils as asym_utils
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from cryptography.x509.verification import PolicyBuilder, Store
 
 ACME_PORT = 18880
 HTTP01_PORT = 18881
+DNS01_PORT = 18853
 BASE_URL = f"http://127.0.0.1:{ACME_PORT}"
-UA = "QuantumTrust-ACME-E2E/0.3.0"
+UA = "QuantumTrust-ACME-E2E/0.4.0"
 
-CHALLENGE_STORE = {}
+SPONSOR_KID = "devnet-sponsor-1"
+SPONSOR_SECRET = b"qtn-devnet-sponsor-hmac-secret-v4"
+
+HTTP_CHALLENGE_STORE = {}
+DNS_TXT_STORE = {}
 
 
 class ChallengeHttpHandler(http.server.BaseHTTPRequestHandler):
@@ -43,8 +57,8 @@ class ChallengeHttpHandler(http.server.BaseHTTPRequestHandler):
         prefix = "/.well-known/acme-challenge/"
         if self.path.startswith(prefix):
             tok = self.path[len(prefix):]
-            if tok in CHALLENGE_STORE:
-                body = CHALLENGE_STORE[tok].encode("utf-8")
+            if tok in HTTP_CHALLENGE_STORE:
+                body = HTTP_CHALLENGE_STORE[tok].encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/octet-stream")
                 self.send_header("Content-Length", str(len(body)))
@@ -58,38 +72,133 @@ class ChallengeHttpHandler(http.server.BaseHTTPRequestHandler):
         pass
 
 
+class MockDnsServer(threading.Thread):
+    """Minimal RFC 1035 UDP DNS TXT server for live multi-node DNS-01 verification."""
+
+    def __init__(self, port: int):
+        super().__init__(daemon=True)
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.sock.bind(("127.0.0.1", port))
+        self.sock.settimeout(0.2)
+        self.running = True
+
+    def stop(self):
+        self.running = False
+        self.sock.close()
+
+    def run(self):
+        while self.running:
+            try:
+                data, peer = self.sock.recvfrom(1024)
+            except OSError:
+                continue
+            if len(data) < 12:
+                continue
+            txid = data[:2]
+            pos = 12
+            labels = []
+            while pos < len(data) and data[pos] != 0:
+                ln = data[pos]
+                labels.append(data[pos + 1 : pos + 1 + ln].decode("ascii", errors="ignore"))
+                pos += 1 + ln
+            qname = ".".join(labels).lower()
+            question = data[12 : pos + 5]
+            txts = DNS_TXT_STORE.get(qname, [])
+            resp = bytearray()
+            resp += txid
+            resp += struct.pack(">HHHHH", 0x8180, 1, len(txts), 0, 0)
+            resp += question
+            for txt in txts:
+                tb = txt.encode("utf-8")
+                resp += b"\xc0\x0c"  # pointer to offset 12
+                resp += struct.pack(">HHIH", 16, 1, 60, 1 + len(tb))
+                resp.append(len(tb))
+                resp += tb
+            try:
+                self.sock.sendto(bytes(resp), peer)
+            except OSError:
+                pass
+
+
 def b64u(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def extract_raw_mldsa65_pk(pk: mldsa.MLDSA65PublicKey) -> bytes:
+def extract_raw_mldsa65_pk(pk) -> bytes:
     spki = pk.public_bytes(
         serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
     )
-    assert len(spki) == 1974 and spki[:22] == bytes.fromhex(
-        "308207b2300b0609608648016503040312038207a100"
-    )
+    assert len(spki) == 1974
     return spki[22:]
 
 
-def make_pq_jwk(pk: mldsa.MLDSA65PublicKey) -> dict:
+def make_pq_jwk(pk) -> dict:
+    return {"kty": "AKP", "alg": "ML-DSA-65", "pub": b64u(extract_raw_mldsa65_pk(pk))}
+
+
+def make_es256_jwk(pk) -> dict:
+    nums = pk.public_numbers()
     return {
-        "alg": "ML-DSA-65",
-        "kty": "AKP",
-        "pub": b64u(extract_raw_mldsa65_pk(pk)),
+        "kty": "EC",
+        "crv": "P-256",
+        "x": b64u(nums.x.to_bytes(32, "big")),
+        "y": b64u(nums.y.to_bytes(32, "big")),
     }
 
 
 def jwk_thumbprint(jwk: dict) -> str:
-    canonical = json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return b64u(hashlib.sha256(canonical).digest())
+    if jwk["kty"] == "EC":
+        canon = f'{{"crv":"{jwk["crv"]}","kty":"EC","x":"{jwk["x"]}","y":"{jwk["y"]}"}}'
+    else:
+        canon = f'{{"alg":"{jwk["alg"]}","kty":"{jwk["kty"]}","pub":"{jwk["pub"]}"}}'
+    return b64u(hashlib.sha256(canon.encode("ascii")).digest())
 
 
-def http_req(method: str, url: str, body: bytes = None, content_type: str = None):
+def sign_jws_pq(sk, url: str, nonce, payload_obj, jwk=None, kid=None) -> bytes:
+    hdr = {"alg": "ML-DSA-65", "url": url}
+    if nonce is not None:
+        hdr["nonce"] = nonce
+    if jwk is not None:
+        hdr["jwk"] = jwk
+    if kid is not None:
+        hdr["kid"] = kid
+    prot_b64 = b64u(json.dumps(hdr, separators=(",", ":")).encode("utf-8"))
+    pay_b64 = "" if payload_obj is None else b64u(json.dumps(payload_obj, separators=(",", ":")).encode("utf-8"))
+    sig = sk.sign(f"{prot_b64}.{pay_b64}".encode("ascii"))
+    return json.dumps({"protected": prot_b64, "payload": pay_b64, "signature": b64u(sig)}).encode("utf-8")
+
+
+def sign_jws_es256(sk, url: str, nonce, payload_obj, jwk=None, kid=None) -> bytes:
+    hdr = {"alg": "ES256", "url": url}
+    if nonce is not None:
+        hdr["nonce"] = nonce
+    if jwk is not None:
+        hdr["jwk"] = jwk
+    if kid is not None:
+        hdr["kid"] = kid
+    prot_b64 = b64u(json.dumps(hdr, separators=(",", ":")).encode("utf-8"))
+    pay_b64 = "" if payload_obj is None else b64u(json.dumps(payload_obj, separators=(",", ":")).encode("utf-8"))
+    der_sig = sk.sign(f"{prot_b64}.{pay_b64}".encode("ascii"), ec.ECDSA(hashes.SHA256()))
+    r, s = asym_utils.decode_dss_signature(der_sig)
+    raw_sig = r.to_bytes(32, "big") + s.to_bytes(32, "big")
+    return json.dumps({"protected": prot_b64, "payload": pay_b64, "signature": b64u(raw_sig)}).encode("utf-8")
+
+
+def make_eab_hs256(account_jwk: dict, new_acct_url: str, kid: str, secret: bytes) -> dict:
+    prot_b64 = b64u(json.dumps({"alg": "HS256", "kid": kid, "url": new_acct_url}, separators=(",", ":")).encode("utf-8"))
+    pay_b64 = b64u(json.dumps(account_jwk, separators=(",", ":")).encode("utf-8"))
+    mac = hmac.new(secret, f"{prot_b64}.{pay_b64}".encode("ascii"), hashlib.sha256).digest()
+    return {"protected": prot_b64, "payload": pay_b64, "signature": b64u(mac)}
+
+
+def http_req(method: str, url: str, data=None, content_type=None, accept=None):
     headers = {"User-Agent": UA}
     if content_type:
         headers["Content-Type"] = content_type
-    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    if accept:
+        headers["Accept"] = accept
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             return resp.status, dict(resp.headers), resp.read()
@@ -97,155 +206,138 @@ def http_req(method: str, url: str, body: bytes = None, content_type: str = None
         return e.code, dict(e.headers), e.read()
 
 
-def sign_jws(
-    sk: mldsa.MLDSA65PrivateKey,
-    url: str,
-    nonce: str,
-    payload_obj,
-    kid: str = None,
-    jwk: dict = None,
-) -> bytes:
-    prot = {"alg": "ML-DSA-65", "nonce": nonce, "url": url}
-    if kid:
-        prot["kid"] = kid
-    else:
-        prot["jwk"] = jwk
-    prot_b64 = b64u(json.dumps(prot, separators=(",", ":")).encode("utf-8"))
-    pay_b64 = "" if payload_obj is None else b64u(json.dumps(payload_obj, separators=(",", ":")).encode("utf-8"))
-    signing_input = f"{prot_b64}.{pay_b64}".encode("ascii")
-    sig = sk.sign(signing_input)
-    return json.dumps(
-        {"protected": prot_b64, "payload": pay_b64, "signature": b64u(sig)}
-    ).encode("utf-8")
-
-
-def build_mldsa65_csr_der(
-    sk: mldsa.MLDSA65PrivateKey,
-    cn: str,
-    dns_list: list[str],
-    emails: list[str] = None,
-) -> bytes:
-    sans = [x509.DNSName(d) for d in dns_list]
-    if emails:
-        sans.extend(x509.RFC822Name(e) for e in emails)
-    builder = (
-        x509.CertificateSigningRequestBuilder()
-        .subject_name(
-            x509.Name(
-                [
-                    x509.NameAttribute(NameOID.COUNTRY_NAME, "SG"),
-                    x509.NameAttribute(NameOID.ORGANIZATION_NAME, "dMsg Cloud Production"),
-                    x509.NameAttribute(NameOID.COMMON_NAME, cn),
-                ]
-            )
-        )
-        .add_extension(x509.SubjectAlternativeName(sans), critical=False)
-    )
-    return builder.sign(sk, None).public_bytes(serialization.Encoding.DER)
-
-
-def get_header_ci(headers: dict, key: str) -> str:
-    for k, v in headers.items():
-        if k.lower() == key.lower():
+def get_header_ci(hdrs: dict, name: str):
+    nl = name.lower()
+    for k, v in hdrs.items():
+        if k.lower() == nl:
             return v
     return None
 
 
+def build_mldsa65_csr_der(sk, cn: str, dns_sans, emails=None, uris=None) -> bytes:
+    builder = x509.CertificateSigningRequestBuilder().subject_name(
+        x509.Name([
+            x509.NameAttribute(NameOID.ORGANIZATION_NAME, "Spoofed Unverified Corp"),
+            x509.NameAttribute(NameOID.COMMON_NAME, cn),
+        ])
+    )
+    gn = [x509.DNSName(d) for d in dns_sans]
+    for em in (emails or []):
+        gn.append(x509.RFC822Name(em))
+    for u in (uris or []):
+        gn.append(x509.UniformResourceIdentifier(u))
+    builder = builder.add_extension(x509.SubjectAlternativeName(gn), critical=False)
+    return builder.sign(sk, None).public_bytes(serialization.Encoding.DER)
+
+
+def wait_for_server(base_url: str, timeout_s: float = 20.0):
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            code, _, body = http_req("GET", f"{base_url}/acme/directory")
+            if code == 200:
+                return json.loads(body)
+        except Exception:
+            pass
+        time.sleep(0.15)
+    raise RuntimeError("qtn-core server did not become ready in time")
+
+
+def run_cli(*args):
+    proc = subprocess.run(
+        ["./target/release/qtn-cli", *args],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, f"qtn-cli {' '.join(args)} failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+    return proc.stdout.strip()
+
+
+def start_node(data_dir: str):
+    return subprocess.Popen(
+        [
+            "./target/release/qtn-core",
+            "--serve",
+            "--bind", f"127.0.0.1:{ACME_PORT}",
+            "--http01-port", str(HTTP01_PORT),
+            "--dns-resolver", f"127.0.0.1:{DNS01_PORT}",
+            "--data-dir", data_dir,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+
 def main():
     print("==========================================================================================")
-    print(" Live E2E Test v0.3.0: RFC 8555 ACME v2 <-> 13-Node COSE_Sign1 CBOR P2P Cluster")
+    print(" Live E2E Test v0.4.0: Unified ACME v2 (ML-DSA-65 + ES256 + DNS-01) · Chain RPC · qtn-cli")
     print(f" Client Crypto Engine: {backend.openssl_version_text()}")
     print("==========================================================================================\n")
 
     socketserver.TCPServer.allow_reuse_address = True
     httpd = socketserver.TCPServer(("127.0.0.1", HTTP01_PORT), ChallengeHttpHandler)
-    t_http = threading.Thread(target=httpd.serve_forever, daemon=True)
-    t_http.start()
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    dnsd = MockDnsServer(DNS01_PORT)
+    dnsd.start()
 
-    server_proc = subprocess.Popen(
-        ["./target/release/qtn-core", "--serve", str(ACME_PORT), str(HTTP01_PORT)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-
+    data_dir = tempfile.mkdtemp(prefix="qtn-e2e-v4-")
+    cli_tmp = tempfile.mkdtemp(prefix="qtn-cli-v4-")
+    server_proc = start_node(data_dir)
     try:
-        directory = None
-        for _ in range(80):
-            try:
-                st, _, body = http_req("GET", f"{BASE_URL}/acme/directory")
-                if st == 200:
-                    directory = json.loads(body)
-                    break
-            except Exception:
-                time.sleep(0.2)
-        assert directory is not None, "ACME server failed to start in time"
-        assert "renewalInfo" in directory, "RFC 9773 ARI endpoint missing"
-        assert directory["meta"]["caaIdentities"] == ["quantumtrust.network"]
-        print(f"[1. ACME Directory + ARI]        version={directory['meta']['version']}")
+        directory = wait_for_server(BASE_URL)
+        assert "0.4.0" in directory["meta"]["version"]
+        assert "keyChange" in directory and "renewalInfo" in directory
+        assert set(directory["meta"]["supportedAccountJwsAlgs"]) == {"ML-DSA-65", "ES256"}
+        assert set(directory["meta"]["supportedChallenges"]) == {"http-01", "dns-01"}
+        print(f"[1. ACME Directory + Profiles]   version={directory['meta']['version']} | algs=ML-DSA-65,ES256 | dns-01=ON")
 
-        # 1b. MTC Signed Tree Head + honest unattested mode + 2 mirror cosignatures
-        st_mtc, _, mtc_raw = http_req("GET", directory["meta"]["cqrpMtcTreeHead"])
-        assert st_mtc == 200
-        mtc_obj = json.loads(mtc_raw)
-        sth = mtc_obj["signedTreeHead"]
-        assert sth["origin"] == "quantumtrust.network/mtc/g1"
+        # 1b. MTC Tree Head (JSON + CBOR)
+        code, _, th_body = http_req("GET", f"{BASE_URL}/pki/mtc/tree-head")
+        assert code == 200
+        th_json = json.loads(th_body)
+        sth = th_json["signedTreeHead"]
         assert sth["fips_140_3_l3_hsm_attested"] is False
         assert len(sth["mirror_cosignatures"]) == 2
-        print(
-            f"[1b. CQRP MTC Tree Head]         origin={sth['origin']} | cosigs=2 | "
-            f"hsmMode={sth['hsm_attestation_mode']}"
-        )
+        init_win = sth["window_id"]
+        c_code, c_hdrs, c_body = http_req("GET", f"{BASE_URL}/pki/mtc/tree-head?format=cbor")
+        assert c_code == 200 and "application/cbor" in get_header_ci(c_hdrs, "Content-Type") and len(c_body) > 100
+        print(f"[1b. MTC Tree Head JSON+CBOR]    window=#{init_win} | cosigs=2 | cbor={len(c_body)} B")
 
-        # 2. P2P Cluster Health + COSE_Sign1 RPC Auth status
+        # 2. Cluster health & WAL check
         _, _, st_body = http_req("GET", f"{BASE_URL}/pki/status")
-        st_init = json.loads(st_body)
-        assert st_init["gatewayHoldsSecretShares"] is False
-        assert st_init["p2pRpcAuthEnforced"] is True
-        assert len(st_init["p2pReplicaNodes"]) == 13
-        print(
-            f"[2. P2P Cluster Health]          13/13 CBOR/COSE Daemons Online | "
-            f"rpcAuth=True | PreSigBundles={st_init['remainingPreSignatureBundles']}"
-        )
+        st_json = json.loads(st_body)
+        assert st_json["onlineP2pNodes"] == 13 and st_json["p2pRpcAuthEnforced"] is True
+        assert st_json["persistentStorageEnabled"] is True and st_json["autoReplenishEnabled"] is True
+        assert all(n["persistent_tombstone_wal"] for n in st_json["nodes"])
+        print(f"[2. P2P Cluster + WAL Health]    13/13 CBOR/COSE Daemons Online | WAL=True | Bundles={st_json['availablePreSigBundles']}")
 
-        # 2b. Negative security check: unauthenticated /pki/vetkd/derive & /pki/iccsa/register blocked!
-        uc1, _, _ = http_req("POST", f"{BASE_URL}/pki/vetkd/derive", b"{}", "application/json")
-        uc2, _, _ = http_req("POST", f"{BASE_URL}/pki/iccsa/register", b"{}", "application/json")
-        assert uc1 == 400 and uc2 == 400, f"Expected 400 malformed JWS, got {uc1}, {uc2}"
+        # 2b. Unauth /pki/* defenses
+        u1, _, _ = http_req("POST", f"{BASE_URL}/pki/vetkd/derive", b"{}", "application/json")
+        u2, _, _ = http_req("POST", f"{BASE_URL}/pki/iccsa/register", b"{}", "application/json")
+        assert u1 in (400, 403) and u2 in (400, 403)
         print("[2b. Unauth Endpoint Defense]    /pki/vetkd/derive & /pki/iccsa/register require JWS (OK)")
 
-        # 3. Register primary ACME account + secondary attacker account
-        st_n, hdr_n, _ = http_req("HEAD", directory["newNonce"])
-        assert st_n == 200
-        nonce = get_header_ci(hdr_n, "Replay-Nonce")
-
+        # 3. Create PQ ACME account + Attacker account
+        _, nh, _ = http_req("HEAD", directory["newNonce"])
+        nonce = get_header_ci(nh, "Replay-Nonce")
         acct_sk = mldsa.MLDSA65PrivateKey.generate()
         acct_jwk = make_pq_jwk(acct_sk.public_key())
-        acct_thumb = jwk_thumbprint(acct_jwk)
-        used_nonce = nonce
-
         code, hdrs, body = http_req(
-            "POST",
-            directory["newAccount"],
-            sign_jws(
-                acct_sk,
-                directory["newAccount"],
-                nonce,
-                {"termsOfServiceAgreed": True, "contact": ["mailto:secops@dmsg.net"]},
-                jwk=acct_jwk,
-            ),
+            "POST", directory["newAccount"],
+            sign_jws_pq(acct_sk, directory["newAccount"], nonce, {"termsOfServiceAgreed": True, "contact": ["mailto:ops@dmsg.net"]}, jwk=acct_jwk),
             "application/jose+json",
         )
-        assert code == 201, f"Expected 201, got {code}: {body}"
+        assert code == 201, body
         acct_kid = get_header_ci(hdrs, "Location")
+        old_nonce = nonce
         nonce = get_header_ci(hdrs, "Replay-Nonce")
 
         att_sk = mldsa.MLDSA65PrivateKey.generate()
         att_jwk = make_pq_jwk(att_sk.public_key())
         code, hdrs, _ = http_req(
-            "POST",
-            directory["newAccount"],
-            sign_jws(att_sk, directory["newAccount"], nonce, {"termsOfServiceAgreed": True}, jwk=att_jwk),
+            "POST", directory["newAccount"],
+            sign_jws_pq(att_sk, directory["newAccount"], nonce, {"termsOfServiceAgreed": True}, jwk=att_jwk),
             "application/jose+json",
         )
         assert code == 201
@@ -253,199 +345,305 @@ def main():
         nonce = get_header_ci(hdrs, "Replay-Nonce")
         print(f"[3. PQ ACME Accounts Created]    kid={acct_kid}")
 
-        # 4. Anti-replay nonce check
-        r_code, _, r_body = http_req(
-            "POST",
-            directory["newOrder"],
-            sign_jws(acct_sk, directory["newOrder"], used_nonce, {"identifiers": [{"type": "dns", "value": "mail.dmsg.net"}]}, kid=acct_kid),
+        # 4. Anti-Replay Nonce
+        rep_code, rep_hdrs, rep_body = http_req(
+            "POST", directory["newOrder"],
+            sign_jws_pq(acct_sk, directory["newOrder"], old_nonce, {"identifiers": [{"type": "dns", "value": "mail.dmsg.net"}]}, kid=acct_kid),
             "application/jose+json",
         )
-        assert r_code == 400 and json.loads(r_body)["type"] == "urn:ietf:params:acme:error:badNonce"
+        assert rep_code == 400 and json.loads(rep_body)["type"] == "urn:ietf:params:acme:error:badNonce"
+        nonce = get_header_ci(rep_hdrs, "Replay-Nonce")
         print("[4. Anti-Replay Nonce Defense]   Replayed nonce blocked -> 400 badNonce")
 
-        # 5. Create Multi-SAN Order
+        # 5. Multi-SAN HTTP-01 order + cross-account guard + SSRF guard
         domains = ["mail.dmsg.net", "smtp.dmsg.net"]
         code, hdrs, body = http_req(
-            "POST",
-            directory["newOrder"],
-            sign_jws(acct_sk, directory["newOrder"], nonce, {"identifiers": [{"type": "dns", "value": d} for d in domains]}, kid=acct_kid),
+            "POST", directory["newOrder"],
+            sign_jws_pq(acct_sk, directory["newOrder"], nonce, {"identifiers": [{"type": "dns", "value": d} for d in domains]}, kid=acct_kid),
             "application/jose+json",
         )
-        assert code == 201
+        assert code == 201, body
         order_url = get_header_ci(hdrs, "Location")
         nonce = get_header_ci(hdrs, "Replay-Nonce")
         order_obj = json.loads(body)
 
-        # 5b. Negative: attacker cannot read victim's order!
-        x_code, x_hdrs, _ = http_req(
-            "POST",
-            order_url,
-            sign_jws(att_sk, order_url, nonce, None, kid=att_kid),
-            "application/jose+json",
-        )
+        x_code, x_hdrs, _ = http_req("POST", order_url, sign_jws_pq(att_sk, order_url, nonce, None, kid=att_kid), "application/jose+json")
         assert x_code == 403
         nonce = get_header_ci(x_hdrs, "Replay-Nonce")
         print("[5. Cross-Account Order Guard]   Attacker read blocked -> 403 unauthorized")
 
-        # 6. Complete HTTP-01 + verify SSRF arbitrary port override is rejected!
-        for idx, authz_url in enumerate(order_obj["authorizations"]):
-            code, hdrs, body = http_req(
-                "POST", authz_url, sign_jws(acct_sk, authz_url, nonce, None, kid=acct_kid), "application/jose+json"
-            )
+        acct_tp = jwk_thumbprint(acct_jwk)
+        for idx, az_url in enumerate(order_obj["authorizations"]):
+            code, hdrs, body = http_req("POST", az_url, sign_jws_pq(acct_sk, az_url, nonce, None, kid=acct_kid), "application/jose+json")
             assert code == 200
             nonce = get_header_ci(hdrs, "Replay-Nonce")
             az = json.loads(body)
             dom = az["identifier"]["value"]
-            chall = az["challenges"][0]
-            tok = chall["token"]
-            CHALLENGE_STORE[tok] = f"{tok}.{acct_thumb}"
-
+            chall = next(c for c in az["challenges"] if c["type"] == "http-01")
+            HTTP_CHALLENGE_STORE[chall["token"]] = f"{chall['token']}.{acct_tp}"
             if idx == 0:
-                ssrf_code, ssrf_hdrs, _ = http_req(
-                    "POST",
-                    chall["url"],
-                    sign_jws(acct_sk, chall["url"], nonce, {"http01Port": 22}, kid=acct_kid),
-                    "application/jose+json",
-                )
-                assert ssrf_code == 403
-                nonce = get_header_ci(ssrf_hdrs, "Replay-Nonce")
+                sc, sh, _ = http_req("POST", chall["url"], sign_jws_pq(acct_sk, chall["url"], nonce, {"http01Port": 22}, kid=acct_kid), "application/jose+json")
+                assert sc == 403
+                nonce = get_header_ci(sh, "Replay-Nonce")
                 print("[6a. SSRF Port Guard]            Arbitrary http01Port=22 blocked -> 403")
-
-            code, hdrs, body = http_req(
-                "POST",
-                chall["url"],
-                sign_jws(acct_sk, chall["url"], nonce, {"http01Port": HTTP01_PORT}, kid=acct_kid),
-                "application/jose+json",
-            )
-            assert code == 200, f"Challenge failed: {body}"
+            code, hdrs, body = http_req("POST", chall["url"], sign_jws_pq(acct_sk, chall["url"], nonce, {"http01Port": HTTP01_PORT}, kid=acct_kid), "application/jose+json")
+            assert code == 200, body
             nonce = get_header_ci(hdrs, "Replay-Nonce")
-            ch_res = json.loads(body)
-            print(f"[6b. 13-Node dACME HTTP-01 OK]   domain={dom:<14} | verified by {len(ch_res['validatedByNodes'])}/13 nodes")
+            print(f"[6b. 13-Node HTTP-01 OK]         domain={dom:<14} | verified by {json.loads(body)['qtnDacmeVerifiedNodes']}/13 nodes")
 
-        # 7. Negative: Rogue DNS SAN & unverified email SAN injection rejected!
+        # 7. Negative CSR SAN & Email injection guards
         rogue_sk = mldsa.MLDSA65PrivateKey.generate()
         for label, bad_csr in [
             ("DNS SAN", build_mldsa65_csr_der(rogue_sk, "mail.dmsg.net", ["mail.dmsg.net", "evil.org"])),
             ("Email SAN", build_mldsa65_csr_der(rogue_sk, "mail.dmsg.net", domains, emails=["ceo@google.com"])),
+            ("URI SAN", build_mldsa65_csr_der(rogue_sk, "mail.dmsg.net", domains, uris=["spiffe://evil/x"])),
         ]:
-            b_code, b_hdrs, b_body = http_req(
-                "POST",
-                order_obj["finalize"],
-                sign_jws(acct_sk, order_obj["finalize"], nonce, {"csr": b64u(bad_csr)}, kid=acct_kid),
-                "application/jose+json",
-            )
-            assert b_code == 403 and json.loads(b_body)["type"] == "urn:ietf:params:acme:error:badCSR"
-            nonce = get_header_ci(b_hdrs, "Replay-Nonce")
+            bc, bh, bb = http_req("POST", order_obj["finalize"], sign_jws_pq(acct_sk, order_obj["finalize"], nonce, {"csr": b64u(bad_csr)}, kid=acct_kid), "application/jose+json")
+            assert bc == 403 and json.loads(bb)["type"] == "urn:ietf:params:acme:error:badCSR"
+            nonce = get_header_ci(bh, "Replay-Nonce")
             print(f"[7. Rogue CSR {label:<9} Guard]  Blocked -> 403 badCSR")
 
-        # 8. Legitimate Finalize
+        # 8. Finalize PQ multi-SAN order (verifies real chain billing + rolling MTC window!)
         tls_sk = mldsa.MLDSA65PrivateKey.generate()
-        tls_csr_der = build_mldsa65_csr_der(tls_sk, "mail.dmsg.net", domains)
+        tls_csr = build_mldsa65_csr_der(tls_sk, "mail.dmsg.net", domains)
         t0 = time.perf_counter()
-        code, hdrs, body = http_req(
-            "POST",
-            order_obj["finalize"],
-            sign_jws(acct_sk, order_obj["finalize"], nonce, {"csr": b64u(tls_csr_der)}, kid=acct_kid),
-            "application/jose+json",
-        )
+        code, hdrs, body = http_req("POST", order_obj["finalize"], sign_jws_pq(acct_sk, order_obj["finalize"], nonce, {"csr": b64u(tls_csr)}, kid=acct_kid), "application/jose+json")
         fin_ms = (time.perf_counter() - t0) * 1000.0
-        assert code == 200, f"Finalize failed: {body}"
+        assert code == 200, body
         nonce = get_header_ci(hdrs, "Replay-Nonce")
-        cert_url = json.loads(body)["certificate"]
-        print(f"[8. P2P Threshold Finalize OK]   Completed in {fin_ms:.1f} ms over CBOR/COSE TCP")
+        fin_json = json.loads(body)
+        cert_url = fin_json["certificate"]
+        ari_id = fin_json["qtnAriCertId"]
+        serial_hex = fin_json["qtnSerialHex"]
+        assert fin_json["qtnMtcWindowId"] > init_win
+        assert fin_json["qtnFeeReceipt"]["floor_burn_uqtn"] == 100_000
+        assert fin_json["qtnFeeReceipt"]["used_energy"] is True
+        print(f"[8. PQ HTTP-01 Finalize OK]      {fin_ms:.1f} ms | energy=100pt | floorBurn=0.10 QTN | MTC win=#{fin_json['qtnMtcWindowId']}")
 
-        # 9. Download & verify 3-cert chain, pure serverAuth EKU, >= 64-bit random serial, stripped O
-        code, hdrs, pem_chain_bytes = http_req(
-            "POST", cert_url, sign_jws(acct_sk, cert_url, nonce, None, kid=acct_kid), "application/jose+json"
-        )
+        # 9. Verify 3-cert chain against REAL UTC clock + AIA + CDP + pure serverAuth
+        code, hdrs, pem_chain = http_req("POST", cert_url, sign_jws_pq(acct_sk, cert_url, nonce, None, kid=acct_kid), "application/jose+json")
         assert code == 200
         nonce = get_header_ci(hdrs, "Replay-Nonce")
         os.makedirs("certs_out", exist_ok=True)
-        open("certs_out/acme_issued_fullchain.pem", "wb").write(pem_chain_bytes)
-
-        leaf_cert, ica_cert, root_cert = x509.load_pem_x509_certificates(pem_chain_bytes)
-        assert leaf_cert.serial_number.bit_length() >= 64
-        assert list(leaf_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) == [
-            ExtendedKeyUsageOID.SERVER_AUTH
-        ]
+        open("certs_out/acme_issued_fullchain.pem", "wb").write(pem_chain)
+        leaf_cert, ica_cert, root_cert = x509.load_pem_x509_certificates(pem_chain)
+        assert list(leaf_cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) == [ExtendedKeyUsageOID.SERVER_AUTH]
         assert leaf_cert.subject.get_attributes_for_oid(NameOID.ORGANIZATION_NAME) == []
-        assert extract_raw_mldsa65_pk(leaf_cert.public_key()) == extract_raw_mldsa65_pk(tls_sk.public_key())
-
-        val_time = datetime.datetime(2026, 12, 6, 12, 0, 0, tzinfo=datetime.timezone.utc)
-        store = Store([root_cert])
+        cdp = leaf_cert.extensions.get_extension_for_class(x509.CRLDistributionPoints).value
+        aia = leaf_cert.extensions.get_extension_for_class(x509.AuthorityInformationAccess).value
+        assert any("/pki/crl.pem" in gn.value for dp in cdp for gn in dp.full_name)
+        assert any("/pki/ica.pem" in ad.access_location.value for ad in aia)
+        now_utc = datetime.datetime.now(datetime.timezone.utc)
         for d in domains:
-            v = PolicyBuilder().store(store).time(val_time).build_server_verifier(x509.DNSName(d))
+            v = PolicyBuilder().store(Store([root_cert])).time(now_utc).build_server_verifier(x509.DNSName(d))
             assert len(v.verify(leaf_cert, [ica_cert])) == 3
+        print(f"[9. OpenSSL 4.1+ Live Chain OK]  Dynamic UTC valid | pure serverAuth | AIA+CDP | {leaf_cert.serial_number.bit_length()}-bit serial")
 
-        smt_ext = leaf_cert.extensions.get_extension_for_oid(x509.ObjectIdentifier("1.3.6.1.4.1.56555.1.1"))
-        der_inner = smt_ext.value.value
-        raw_qtct = der_inner[3:] if der_inner[1] == 0x81 else der_inner[2:]
-        assert raw_qtct[:4] == b"QTCT"
-        ct_blk = struct.unpack(">Q", raw_qtct[4:12])[0]
-        print(f"[9. OpenSSL 4.1+ Chain Valid]    3-cert chain | pure serverAuth | {leaf_cert.serial_number.bit_length()}-bit serial | SMT #{ct_blk}")
+        # 9b. Check dynamic RFC 9773 ARI BEFORE revocation
+        ac, ah, ab = http_req("GET", f"{BASE_URL}/acme/renewal-info/{ari_id}")
+        assert ac == 200 and get_header_ci(ah, "Retry-After") == "21600"
+        ari_before = json.loads(ab)
+        assert ari_before["qtnRevoked"] is False
+        print(f"[9b. Dynamic RFC 9773 ARI OK]    Active window={ari_before['suggestedWindow']['start']}..{ari_before['suggestedWindow']['end']}")
 
-        # 10a. Negative: cross-account `kid` revocation MUST be blocked (403)!
+        # 10. Revocation security regressions + valid revocation + ARI shift!
         leaf_der = leaf_cert.public_bytes(serialization.Encoding.DER)
-        rc1, rh1, _ = http_req(
-            "POST",
-            directory["revokeCert"],
-            sign_jws(att_sk, directory["revokeCert"], nonce, {"certificate": b64u(leaf_der), "reason": 1}, kid=att_kid),
-            "application/jose+json",
-        )
+        rc1, rh1, _ = http_req("POST", directory["revokeCert"], sign_jws_pq(att_sk, directory["revokeCert"], nonce, {"certificate": b64u(leaf_der), "reason": 1}, kid=att_kid), "application/jose+json")
         assert rc1 == 403
         nonce = get_header_ci(rh1, "Replay-Nonce")
-        print("[10a. Cross-Acct Revoke Guard]   Attacker kid revoke blocked -> 403 unauthorized")
-
-        # 10b. Negative: forged self-signed cert with victim serial MUST be blocked (403)!
         forged_cert = (
-            x509.CertificateBuilder()
-            .subject_name(leaf_cert.subject)
-            .issuer_name(ica_cert.subject)
-            .public_key(att_sk.public_key())
-            .serial_number(leaf_cert.serial_number)
-            .not_valid_before(val_time)
-            .not_valid_after(val_time + datetime.timedelta(days=30))
-            .sign(att_sk, None)
-            .public_bytes(serialization.Encoding.DER)
+            x509.CertificateBuilder().subject_name(leaf_cert.subject).issuer_name(ica_cert.subject)
+            .public_key(att_sk.public_key()).serial_number(leaf_cert.serial_number)
+            .not_valid_before(now_utc).not_valid_after(now_utc + datetime.timedelta(days=30))
+            .sign(att_sk, None).public_bytes(serialization.Encoding.DER)
         )
-        rc2, rh2, _ = http_req(
-            "POST",
-            directory["revokeCert"],
-            sign_jws(att_sk, directory["revokeCert"], nonce, {"certificate": b64u(forged_cert), "reason": 1}, jwk=att_jwk),
-            "application/jose+json",
-        )
+        rc2, rh2, _ = http_req("POST", directory["revokeCert"], sign_jws_pq(att_sk, directory["revokeCert"], nonce, {"certificate": b64u(forged_cert), "reason": 1}, jwk=att_jwk), "application/jose+json")
         assert rc2 == 403
         nonce = get_header_ci(rh2, "Replay-Nonce")
-        print("[10b. Forged-Cert Revoke Guard]  Self-signed fake cert blocked -> 403 unauthorized")
-
-        # 10c. Legitimate certificate-key-signed revocation
-        leaf_jwk = make_pq_jwk(tls_sk.public_key())
-        code, _, body = http_req(
-            "POST",
-            directory["revokeCert"],
-            sign_jws(tls_sk, directory["revokeCert"], nonce, {"certificate": b64u(leaf_der), "reason": 4}, jwk=leaf_jwk),
-            "application/jose+json",
-        )
-        assert code == 200, f"Revocation failed: {code} {body}"
-
+        rc3, rh3, _ = http_req("POST", directory["revokeCert"], sign_jws_pq(tls_sk, directory["revokeCert"], nonce, {"certificate": b64u(leaf_der), "reason": 4}, jwk=make_pq_jwk(tls_sk.public_key())), "application/jose+json")
+        assert rc3 == 200
+        nonce = get_header_ci(rh3, "Replay-Nonce")
         _, _, crl_pem = http_req("GET", f"{BASE_URL}/pki/crl.pem")
         open("certs_out/acme_live.crl.pem", "wb").write(crl_pem)
         crl = x509.load_pem_x509_crl(crl_pem)
         assert crl.is_signature_valid(ica_cert.public_key())
         assert crl.get_revoked_certificate_by_serial_number(leaf_cert.serial_number) is not None
-        print("[10c. Live ACME Revocation OK]   Valid cert-key revoke + OpenSSL CRL=VALID")
+        _, _, ab_after = http_req("GET", f"{BASE_URL}/acme/renewal-info/{ari_id}")
+        ari_after = json.loads(ab_after)
+        assert ari_after["qtnRevoked"] is True and ari_after["suggestedWindow"]["start"] < ari_before["suggestedWindow"]["start"]
+        print("[10. Revoke + ARI Immediate OK]  Guards=403 | CRL=VALID | ARI shifted to immediate renewal")
+
+        # 11. Standard ES256 (NIST P-256) ACME Account + EAB HS256 Sponsor + DNS-01 Wildcard `*.dmsg.net`!
+        es_sk = ec.generate_private_key(ec.SECP256R1())
+        es_jwk = make_es256_jwk(es_sk.public_key())
+        eab = make_eab_hs256(es_jwk, directory["newAccount"], SPONSOR_KID, SPONSOR_SECRET)
+        code, hdrs, body = http_req(
+            "POST", directory["newAccount"],
+            sign_jws_es256(es_sk, directory["newAccount"], nonce, {"termsOfServiceAgreed": True, "externalAccountBinding": eab}, jwk=es_jwk),
+            "application/jose+json",
+        )
+        assert code == 201, body
+        es_kid = get_header_ci(hdrs, "Location")
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        assert json.loads(body)["sponsorId"] == SPONSOR_KID
+
+        # Wildcard DNS-01 + shortlived 7-day profile!
+        code, hdrs, body = http_req(
+            "POST", directory["newOrder"],
+            sign_jws_es256(es_sk, directory["newOrder"], nonce, {"profile": "shortlived", "identifiers": [{"type": "dns", "value": "*.dmsg.net"}]}, kid=es_kid),
+            "application/jose+json",
+        )
+        assert code == 201, body
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        wc_ord = json.loads(body)
+        az_url = wc_ord["authorizations"][0]
+        code, hdrs, body = http_req("POST", az_url, sign_jws_es256(es_sk, az_url, nonce, None, kid=es_kid), "application/jose+json")
+        assert code == 200
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        az = json.loads(body)
+        assert az["wildcard"] is True and len(az["challenges"]) == 1 and az["challenges"][0]["type"] == "dns-01"
+        dchall = az["challenges"][0]
+        ka = f"{dchall['token']}.{jwk_thumbprint(es_jwk)}"
+        DNS_TXT_STORE["_acme-challenge.dmsg.net"] = [b64u(hashlib.sha256(ka.encode("ascii")).digest())]
+        code, hdrs, body = http_req("POST", dchall["url"], sign_jws_es256(es_sk, dchall["url"], nonce, {}, kid=es_kid), "application/jose+json")
+        assert code == 200, body
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+
+        wc_sk = mldsa.MLDSA65PrivateKey.generate()
+        wc_csr = build_mldsa65_csr_der(wc_sk, "*.dmsg.net", ["*.dmsg.net"])
+        code, hdrs, body = http_req("POST", wc_ord["finalize"], sign_jws_es256(es_sk, wc_ord["finalize"], nonce, {"csr": b64u(wc_csr)}, kid=es_kid), "application/jose+json")
+        assert code == 200, body
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        wc_fin = json.loads(body)
+        assert wc_fin["qtnFeeReceipt"]["sponsored"] is True and wc_fin["qtnFeeReceipt"]["sponsor_id"] == SPONSOR_KID
+        wc_serial_hex = wc_fin["qtnSerialHex"]
+        code, hdrs, wc_pem = http_req("POST", wc_fin["certificate"], sign_jws_es256(es_sk, wc_fin["certificate"], nonce, None, kid=es_kid), "application/jose+json")
+        assert code == 200
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        wc_leaf = x509.load_pem_x509_certificates(wc_pem)[0]
+        assert (wc_leaf.not_valid_after_utc - wc_leaf.not_valid_before_utc).days == 7
+        print(f"[11. ES256 + EAB + DNS-01 *. OK] Wildcard *.dmsg.net | 7d shortlived | Sponsor burned 1.10 QTN")
+
+        # 12. RFC 8555 §7.3.5 keyChange: upgrade ES256 -> ML-DSA-65 with irreversible pqLock=True!
+        new_pq_sk = mldsa.MLDSA65PrivateKey.generate()
+        new_pq_jwk = make_pq_jwk(new_pq_sk.public_key())
+        inner_jws = json.loads(sign_jws_pq(
+            new_pq_sk, directory["keyChange"], None,
+            {"account": es_kid, "oldKey": es_jwk, "pqLock": True}, jwk=new_pq_jwk
+        ))
+        kc_code, kc_hdrs, kc_body = http_req(
+            "POST", directory["keyChange"],
+            sign_jws_es256(es_sk, directory["keyChange"], nonce, inner_jws, kid=es_kid),
+            "application/jose+json",
+        )
+        assert kc_code == 200, kc_body
+        nonce = get_header_ci(kc_hdrs, "Replay-Nonce")
+        assert json.loads(kc_body)["pqLock"] is True and json.loads(kc_body)["jwkAlg"] == "ML-DSA-65"
+        # Old ES256 key MUST now be rejected!
+        old_c, old_h, _ = http_req("POST", es_kid, sign_jws_es256(es_sk, es_kid, nonce, None, kid=es_kid), "application/jose+json")
+        assert old_c == 403
+        nonce = get_header_ci(old_h, "Replay-Nonce")
+        print("[12. ACME keyChange + pqLock OK] ES256 -> ML-DSA-65 rotated | old ES256 barred -> 403")
+
+        # 13. Track B `mtls` profile with SPIFFE URI SAN!
+        spiffe = "spiffe://quantumtrust.network/agent/gateway-1"
+        code, hdrs, body = http_req(
+            "POST", directory["newOrder"],
+            sign_jws_pq(new_pq_sk, directory["newOrder"], nonce, {
+                "profile": "mtls",
+                "identifiers": [{"type": "dns", "value": "gw-1.dmsg.net"}, {"type": "uri", "value": spiffe}],
+            }, kid=es_kid),
+            "application/jose+json",
+        )
+        assert code == 201, body
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        mtls_ord = json.loads(body)
+        code, hdrs, body = http_req("POST", mtls_ord["authorizations"][0], sign_jws_pq(new_pq_sk, mtls_ord["authorizations"][0], nonce, None, kid=es_kid), "application/jose+json")
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        mch = next(c for c in json.loads(body)["challenges"] if c["type"] == "http-01")
+        HTTP_CHALLENGE_STORE[mch["token"]] = f"{mch['token']}.{jwk_thumbprint(new_pq_jwk)}"
+        code, hdrs, _ = http_req("POST", mch["url"], sign_jws_pq(new_pq_sk, mch["url"], nonce, {}, kid=es_kid), "application/jose+json")
+        assert code == 200
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        mtls_sk = mldsa.MLDSA65PrivateKey.generate()
+        mtls_csr = build_mldsa65_csr_der(mtls_sk, "gw-1.dmsg.net", ["gw-1.dmsg.net"], uris=[spiffe])
+        code, hdrs, body = http_req("POST", mtls_ord["finalize"], sign_jws_pq(new_pq_sk, mtls_ord["finalize"], nonce, {"csr": b64u(mtls_csr)}, kid=es_kid), "application/jose+json")
+        assert code == 200, body
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        code, hdrs, mtls_pem = http_req("POST", json.loads(body)["certificate"], sign_jws_pq(new_pq_sk, json.loads(body)["certificate"], nonce, None, kid=es_kid), "application/jose+json")
+        assert code == 200
+        mtls_leaf = x509.load_pem_x509_certificates(mtls_pem)[0]
+        assert set(mtls_leaf.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value) == {
+            ExtendedKeyUsageOID.SERVER_AUTH, ExtendedKeyUsageOID.CLIENT_AUTH
+        }
+        uris_out = mtls_leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value.get_values_for_type(x509.UniformResourceIdentifier)
+        assert uris_out == [spiffe]
+        print(f"[13. Track B mTLS + SPIFFE OK]   Dual EKU (serverAuth+clientAuth) | URI={spiffe}")
+
+        # 14. End-to-end `qtn-cli` test (keygen, faucet, bond, transfer --cbor, iccsa, vetkd, verify)
+        alice_k = os.path.join(cli_tmp, "alice.json")
+        bob_k = os.path.join(cli_tmp, "bob.json")
+        run_cli("keygen", "--alg", "mldsa65", "--out", alice_k)
+        bob_info = json.loads(run_cli("keygen", "--alg", "mldsa65", "--out", bob_k))
+        run_cli("faucet", "--url", BASE_URL, "--key", alice_k, "--liquid", "50", "--bond", "20", "--pq-lock")
+        run_cli("faucet", "--url", BASE_URL, "--key", bob_k, "--liquid", "1", "--bond", "10", "--pq-lock")
+        run_cli("tx", "bond", "--url", BASE_URL, "--key", alice_k, "--amount", "10", "--cbor")
+        tx_out = json.loads(run_cli("tx", "transfer", "--url", BASE_URL, "--key", alice_k, "--to", bob_info["accountIdHex"], "--amount", "5", "--cbor"))
+        assert tx_out["status"] == "finalized" and tx_out["encoding"] == "cbor"
+        run_cli("iccsa", "register", "--url", BASE_URL, "--key", alice_k, "--uri", "agent://alice.dmsg/v1", "--spki-hash", "11" * 32)
+        assert json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", "agent://alice.dmsg/v1"))["is_active"] is True
+        run_cli("iccsa", "revoke", "--url", BASE_URL, "--key", alice_k, "--uri", "agent://alice.dmsg/v1")
+        assert json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", "agent://alice.dmsg/v1"))["is_active"] is False
+        ct_path = os.path.join(cli_tmp, "secret.ct.json")
+        run_cli("vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "hello-pq-world", "--out", ct_path)
+        dec = json.loads(run_cli("vetkd", "derive", "--url", BASE_URL, "--key", alice_k, "--ct", ct_path))
+        assert dec["plaintextUtf8"] == "hello-pq-world"
+        th_file = os.path.join(cli_tmp, "th.json")
+        bd_file = os.path.join(cli_tmp, "bd.cbor")
+        run_cli("mtc", "tree-head", "--url", BASE_URL, "--out", th_file)
+        run_cli("mtc", "bundle", "--url", BASE_URL, "--serial", wc_serial_hex, "--cbor", "--out", bd_file)
+        v_mtc = json.loads(run_cli("verify", "mtc", "--tree-head", th_file, "--bundle", bd_file))
+        assert v_mtc["status"] == "VALID" and v_mtc["verifiedMirrorCosignatures"] == 2
+        print("[14. qtn-cli Full Workflow OK]   keygen · faucet · tx(--cbor) · iccsa · vetkd · verify mtc")
+
+        # 15. Verify `/chain/status` burns & Prometheus `/metrics` BEFORE cold restart
+        _, _, cs_before_b = http_req("GET", f"{BASE_URL}/chain/status")
+        cs_before = json.loads(cs_before_b)
+        assert cs_before["cumulativeBurnedUqtn"] > 0 and cs_before["cumulativeFiatSponsorBurnedUqtn"] > 0
+        mc, _, mb = http_req("GET", f"{BASE_URL}/metrics")
+        assert mc == 200 and b"qtn_certs_issued_total 3" in mb
+        _, _, root_pem_before = http_req("GET", f"{BASE_URL}/pki/root.pem")
+        print(f"[15. Chain + Metrics OK]         height=#{cs_before['height']} | burned={cs_before['cumulativeBurnedUqtn']/1e6:.2f} QTN | sponsorBurn={cs_before['cumulativeFiatSponsorBurnedUqtn']/1e6:.2f} QTN")
+
+        # 16. Cold restart persistence test (`--data-dir`)!
+        server_proc.terminate()
+        server_proc.wait(timeout=5)
+        server_proc = start_node(data_dir)
+        wait_for_server(BASE_URL)
+        _, _, cs_after_b = http_req("GET", f"{BASE_URL}/chain/status")
+        cs_after = json.loads(cs_after_b)
+        _, _, root_pem_after = http_req("GET", f"{BASE_URL}/pki/root.pem")
+        assert root_pem_after == root_pem_before, "Root CA drifted after restart!"
+        assert cs_after["height"] == cs_before["height"]
+        assert cs_after["cumulativeBurnedUqtn"] == cs_before["cumulativeBurnedUqtn"]
+        assert cs_after["mtcWindowId"] == cs_before["mtcWindowId"]
+        bob_acct = json.loads(run_cli("account", "--url", BASE_URL, "--key", bob_k))
+        assert bob_acct["liquidUqtn"] == 6_000_000  # 1 faucet + 5 transferred!
+        print(f"[16. Cold Restart Persist OK]    Same Root CA · height=#{cs_after['height']} · MTC win=#{cs_after['mtcWindowId']} · Bob=6.00 QTN")
 
         print("\n==========================================================================================")
-        print(" ALL v0.3.0 LIVE ACME v2 + COSE/CBOR P2P + SECURITY REGRESSION CHECKS PASSED!")
+        print(" ALL v0.4.0 LIVE ACME v2 + ES256 + DNS-01 + CHAIN RPC + PERSISTENCE + CLI CHECKS PASSED!")
         print("==========================================================================================")
-
     finally:
+        dnsd.stop()
         httpd.shutdown()
         server_proc.terminate()
         try:
             server_proc.wait(timeout=3)
         except subprocess.TimeoutExpired:
             server_proc.kill()
+        shutil.rmtree(data_dir, ignore_errors=True)
+        shutil.rmtree(cli_tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

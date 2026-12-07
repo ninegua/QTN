@@ -1,8 +1,8 @@
-# QuantumTrust Network (`qtn-core` v0.3.0)
+# QuantumTrust Network (`qtn-core` v0.4.0)
 
-**[English](README.md) | [简体中文](README.zh-CN.md)**
+**[English](README.md) | [简体中文](README.zh-CN.md)** · [用户与开发者指南](docs/USER_GUIDE.zh-CN.md) · [API 参考](docs/API_REFERENCE.md) · [协议蓝图](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md)
 
-> **研究型原型声明（`v0.3.0`）**：`qtn-core` 当前处于**早期单机研究原型（Research PoC）阶段**，用于验证密码学流程、经济模型守恒性与 WebPKI/ACME 互操作性，**严禁直接用于生产环境或托管真实资产**。多主机 BFT 共识网络（如 Malachite / CometBFT）、交互式分布式 MPC DKG/截断协议、磁盘持久化、传输层加密（mTLS / `X25519MLKEM768`）、真实多 ASN DNS/CAA 核验及 FIPS 140-3 Level 3 HSM 集成均在主网路线图中（详见[架构蓝图 §5](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md)）。
+> **本地测试网原型声明（`v0.4.0`）**：`qtn-core` 当前提供完整的**单机持久化本地测试网（Devnet）**最小可用闭环，支持统一 ACME v2（`ML-DSA-65` + `ES256`、`HTTP-01` + `DNS-01` 泛域名、`EAB` 赞助代付）、Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`、`COSE_Sign1` Passkey 交易、CBOR/WAL 磁盘持久化与 `qtn-cli` 命令行工具。**严禁直接用于生产环境或托管真实资产。** 多主机 BFT 共识网络（Malachite / CometBFT）、交互式分布式 MPC DKG/截断协议、P2P 传输层加密（mTLS / `X25519MLKEM768`）、多 ASN `CAA` 核验及 FIPS 140-3 Level 3 HSM 集成均在主网路线图中（详见[架构蓝图 §5](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md)）。
 
 **可自我造血的主权后量子 PKI 与机密密钥派生公链**
 
@@ -10,7 +10,7 @@
 - **官方代码仓库**：`https://github.com/quantumtrust-network/qtn-core`
 - **根证书与签发机构标识**：`O=QuantumTrust Authority, CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`
 - **共识与经济模型**：服务质押型 **PoS-BFT**（移除 PoW 电力失血）+ **`QTN`** + **抗女巫按质押比例加权 `Quota` 能量池**
-- **线缆与认证标准**：**NIST FIPS 204**（`ML-DSA-65`）、**RFC 9881**（X.509 ML-DSA）、**RFC 9964**（`COSE -49` / `AKP`）、**RFC 9052 / 9053**（`COSE_Sign1` / `COSE_Key`，基于 `cose2`）、**RFC 8949**（规范 CBOR，基于 `cbor2`）、**RFC 8555**（ACME v2）、**RFC 9773**（ARI 接口）
+- **线缆与认证标准**：**NIST FIPS 204**（`ML-DSA-65`）、**RFC 9881**（X.509 ML-DSA）、**RFC 9964**（`COSE -49` / `AKP`）、**RFC 9052 / 9053**（`COSE_Sign1` / `COSE_Key`，基于 `cose2`）、**RFC 8949**（规范 CBOR，基于 `cbor2`）、**RFC 8555**（ACME v2 + `ES256` + `EAB` + `keyChange` + `dns-01`）、**RFC 9773**（动态 ARI）
 - **开源协议**：Apache-2.0
 
 ## 项目概述
@@ -40,50 +40,62 @@ qtn-core/
 │   ├── dkg.rs           # 理想功能 DKG（f+1 模 9 均匀 dealer、6x6 满秩盲化）与分片刷新
 │   ├── stash.rs         # 精确均匀 MPC 预签名池（仅导出 w_1，立即擦除原始 w）
 │   ├── signer.rs        # 拒绝采样门控门限 ML-DSA-65 签名与一次性单槽掩码追责
-│   ├── smt_ct.rs        # 256 层 SHA3-256 SMT-CT 树（提交过期高度与独立吊销时间）
-│   ├── mtc_cqrp.rs      # CQRP MTC 树头（cbor2 CBOR）、独立镜像共签与严格验证器
-│   ├── x509.rs          # RFC 9881 DER/PEM 编码器、纯 serverAuth EKU 与 126-bit 随机序列号
-│   ├── csr.rs           # 严格最短 DER 解析器、CSR 持有证明与 CA 验签证书提取器
+│   ├── smt_ct.rs        # 256 层 SHA3-256 SMT-CT 树、自校验快照、过期高度与历史吊销时间
+│   ├── mtc_cqrp.rs      # 滚动 CQRP MTC 树头与握手包（cbor2 CBOR）、独立镜像共签与验证器
+│   ├── x509.rs          # RFC 9881 DER/PEM、serverAuth/clientAuth/mTLS/SMIME、AIA/CDP、URI SAN
+│   ├── csr.rs           # 严格最短 DER 解析器、DNS/邮箱/URI SAN、CSR 持有证明与 CA 验签提取
 │   ├── fast_plane.rs    # 43-of-64 52-bit NTT 格 BFT 终局（N=2560，>=128b 量子安全）
 │   ├── pq_vetkd.rs      # 9-of-13 ZK 绑定门限 MLWE-KEM（N=2560，2^45 淹没噪声）
-│   ├── p2p_node.rs      # 13 节点 CBOR + COSE_Sign1 鉴权 TCP 守护进程与持久化 WAL 墓碑
-│   ├── acme_server.rs   # 加固版 RFC 8555 ACME v2 + ARI 接口 + JWS 鉴权 MTC/vetKD 网关
+│   ├── p2p_node.rs      # 13 节点 CBOR + COSE_Sign1 守护进程、WAL 墓碑、SSRF 防护与 RFC 1035 DNS-01
+│   ├── time_util.rs     # 零依赖精确 UTC 时钟（UTCTime / GeneralizedTime / RFC 3339 / ARI）
+│   ├── storage.rs       # 原子规范 CBOR 磁盘持久化（state.cbor + 0600 devnet_keys.cbor）
+│   ├── acme_server.rs   # 统一 ACME v2（ML-DSA-65/ES256/EAB/keyChange/DNS-01）+ Chain RPC + /metrics
 │   ├── pki_chain.rs     # 创世 11-of-16 根与 9-of-13 签发 CA（全 SAN 签名 dACME 校验）
-│   ├── chain_kernel.rs  # PoS-BFT 内核：COSE_Sign1 Passkey、pq_lock、比例加权 Quota/QTN
-│   ├── lib.rs           # 核心模块导出与密码学/安全回归单元测试套件
-│   └── main.rs          # v0.3.0 主权公链仿真、产物导出与集群启动入口
+│   ├── chain_kernel.rs  # PoS-BFT 内核：COSE_Sign1 Passkey、质押/委托、pq_lock 与自动补池
+│   ├── bin/qtn-cli.rs   # 零依赖用户与开发者 CLI（keygen / tx / iccsa / mtc / vetkd / verify）
+│   ├── lib.rs           # 核心模块导出与 18 项密码学/安全/持久化单元测试
+│   └── main.rs          # v0.4.0 主权公链仿真、产物导出与可配置节点守护进程
 ├── docs/
-│   ├── QUANTUMTRUST_BLUEPRINT.md                 # 英文协议、密码学与经济规范（v0.3.0）
-│   ├── QUANTUMTRUST_BLUEPRINT.zh-CN.md           # 中文协议、密码学与经济规范（v0.3.0）
-│   ├── quantumtrust-network-blueprint.en.html    # 历史静态 HTML 快照（v0.3.0 之前）
-│   └── quantumtrust-network-blueprint.zh-CN.html # 历史静态 HTML 快照（v0.3.0 之前）
-├── verify_openssl.py    # 基于 OpenSSL 4.1+ 的独立 X.509v3 链、EKU、序列号与 CRL 验证器
-└── e2e_acme_client.py   # 实时联网 ACME v2 + 13 节点 CBOR/COSE P2P + 安全回归端到端测试
+│   ├── USER_GUIDE.zh-CN.md             # 完整用户与开发者技术文档（v0.4.0，中文）
+│   ├── USER_GUIDE.md                   # 完整用户与开发者技术文档（v0.4.0，EN）
+│   ├── API_REFERENCE.md                # 36 路由 HTTP API 与 CBOR/COSE CDDL 规范（v0.4.0）
+│   ├── QUANTUMTRUST_BLUEPRINT.zh-CN.md # 中文协议、密码学与经济规范（v0.4.0）
+│   └── QUANTUMTRUST_BLUEPRINT.md       # 英文协议、密码学与经济规范（v0.4.0）
+├── verify_openssl.py    # 基于 OpenSSL 4.1+ 的独立 X.509v3 链、EKU、AIA/CDP、序列号与 CRL 验证器
+└── e2e_acme_client.py   # 16 阶段实时 ACME v2（PQ+ES256+EAB+DNS-01+mTLS）+ 持久化 + CLI 端到端测试
 ```
 
 ## 快速编译与全链路验证
 
 ```bash
-# 1. 运行全部密码学、经济模型与安全回归单元测试
+# 1. 运行全部 18 项密码学、经济模型、DNS-01 与持久化单元测试
 cargo test --release
 
-# 2. 编译并运行 v0.3.0 PoS-BFT 仿真及 WebPKI / MTC 产物导出
-cargo build --release
+# 2. 编译节点 qtn-core 与用户命令行工具 qtn-cli
+cargo build --release --bins
+
+# 3. 运行 PoS-BFT 仿真并导出 certs_out/ 产物
 ./target/release/qtn-core
 
-# 3. 运行独立 OpenSSL 4.1+ 验证与 13 节点联网 ACME v2 + 安全回归端到端测试
+# 4. 或启动持久化本地测试网节点（详见 docs/USER_GUIDE.zh-CN.md）
+./target/release/qtn-core --serve --data-dir ./my-qtn-devnet --dns-resolver 1.1.1.1:53
+
+# 5. 运行独立 OpenSSL 4.1+ 与 16 阶段联网 E2E + qtn-cli 测试套件
 pip install "cryptography>=50.0"
 python3 verify_openssl.py
 python3 e2e_acme_client.py
 ```
 
-## `v0.3.0` 主要安全与架构更新
+## `v0.4.0` 主要更新（最小可用本地测试网闭环）
 
-- **密码学加固**：为 `PQ-vetKD` 加入强制副本端 Fiat-Shamir 短向量 ZK 证明（`TAU=60`），阻断 2-查询跨合约解密与 15-查询选择 `u` 主私钥提取；修复门限 `ML-DSA-65` 原始 `w` 暴露、`6 × 5` Pedersen 承诺左核泄露（改为可逆 `6 × 6`）、dealer 数 `< f + 1`、非均匀 `BoundedDealerSum` 与长期 PRF 种子泄露；将 `fast_plane` 从 ~41 bit 经典（`N=1024`）升级至 **~144–146 bit 经典 / ~130–133 bit 量子**（52-bit NTT，`N=2560`）；全库移除硬编码 RNG 种子，改用 OS CSPRNG。
-- **引入 `cbor2` 与 `cose2`**：全面采用 RFC 8949 二进制 CBOR 与 RFC 9052 / **RFC 9964**（修正原 `RFC 9864` 笔误）`COSE_Sign1` / `COSE_Key`；用真实 `p256` ECDSA 替换原 SHA-256 `ES256` 占位；补全交易 `signing_digest()` 对全部载荷字段与长度前缀的覆盖；`pq_lock = true` 后禁止经典 `COSE -7` 执行**一切**交易。
-- **WebPKI / ACME / P2P 加固**：P2P RPC 强制 `COSE_Sign1` 鉴权、防重放与防预签名覆盖；`/pki/vetkd/derive` 与 `/pki/iccsa/register` 强制 JWS 鉴权；`/acme/revoke-cert` 强制校验 CA 签名与账户归属；`CtCertRecord` 提交 `expires_at_height` 并校验未过期；分离纯 `serverAuth` EKU；采用 126-bit 随机序列号、90 天叶证有效期、全 SAN 签名 dACME、保留 CRL 历史吊销日期，并补齐 HTTP 请求体/头/超时/并发上限。
-- **经济模型重构**：移除 PoW 40% 失血项，转为服务质押型 PoS-BFT（`40/45/15` 分配 + slashing 误签保险池）；将可拆号白嫖的固定 `1 Quota / 块` 改为严格线性按质押比例加权 `Quota` 能量 + 14 天解押冷静期 + 重型操作底价硬销毁。
+- **网关与公链账本彻底打通**：`AcmeGatewayState` 直接持有 `QuantumTrustChain`，所有 ACME 签发/吊销、`PQ-ICCSA` 生命周期与 `PQ-vetKD` 派生均真实结算按比例加权 `Quota` 能量、突发/底价 `QTN` 销毁或 **Web2 EAB（`HS256`）Sponsor 代付回购销毁**，并产出 `43-of-64` 后量子终局区块。
+- **动态 UTC 时钟、自动补池与滚动 MTC**：移除全部硬编码时间戳（[src/time_util.rs](src/time_util.rs)），实现**动态 RFC 9773 ARI**（证书吊销后立即切换为即时续期窗口）、预签名池自动补充（不再在第 15 张证书耗尽）以及每次发证/吊销自动滚动签发 `SignedMtcTreeHead`（支持 `?format=cbor`）。
+- **标准 ACME 互操作与多 Profile**：支持 **`ES256`（NIST P-256）** 与 `ML-DSA-65` 双算法 ACME 账户、`POST /acme/key-change`（`ES256 → ML-DSA-65` + 可选 `pqLock`）、`POST /acme/acct/{id}` 与 `/orders`、纯 Rust RFC 1035 **`dns-01` UDP TXT 查询**（支持 `*.example.com` 泛域名）、`--public-http01` 真实 DNS 解析与私网 IP SSRF 屏蔽、4 种证书 Profile（`tls-server` / `shortlived` / `tls-client` / `mtls` + SPIFFE URI SAN），以及 RFC 5280 **AIA**（`/pki/ica.pem`）与 **CDP**（`/pki/crl.pem`）扩展。
+- **原子 CBOR 持久化与完整账户/质押交易**：支持 `--data-dir` 原子规范 CBOR 快照（`state.cbor`、`0600` 权限 `devnet_keys.cbor`）并真正接通每副本 `fsync` 磁盘 `wal/replica-*.wal` 墓碑；链内核新增 `BondStake`、`DelegateStake`、`UndelegateStake`、`RevokePasskey`（带防锁死保护）、`SetGuardianRecovery`、`RegisterAccount` 与 `SponsorEabFeeBurn`。
+- **Chain RPC、监控指标与 `qtn-cli`**：开放共 36 个 HTTP 端点（`/acme/*`、`/pki/*`、支持 CBOR/JSON 交易的 `/chain/*` 与 Prometheus `/metrics`），提供零依赖 **`qtn-cli`** 与统一的用户技术文档套件（已移除过时的 pre-v0.3.0 HTML 快照）。
 
-## 中英双语协议规范
+## 文档导航
 
-- **Markdown 协议规范（`v0.3.0`）**：[简体中文 (`docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md`)](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md) · [English (`docs/QUANTUMTRUST_BLUEPRINT.md`)](docs/QUANTUMTRUST_BLUEPRINT.md)
+- **用户与开发者技术文档（`v0.4.0`）**：[简体中文 (`docs/USER_GUIDE.zh-CN.md`)](docs/USER_GUIDE.zh-CN.md) · [English (`docs/USER_GUIDE.md`)](docs/USER_GUIDE.md)
+- **HTTP / CBOR / COSE API 参考**：[`docs/API_REFERENCE.md`](docs/API_REFERENCE.md)（36 个端点 + RFC 8610 CDDL）
+- **协议、密码学与经济蓝图**：[简体中文 (`docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md`)](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md) · [English (`docs/QUANTUMTRUST_BLUEPRINT.md`)](docs/QUANTUMTRUST_BLUEPRINT.md)

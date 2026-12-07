@@ -21,7 +21,7 @@ OID_QTN_SMT_EXT = x509.ObjectIdentifier("1.3.6.1.4.1.56555.1.1")
 
 def main():
     print("==========================================================================================")
-    print(f" Independent External X.509v3 + CRL Validator (v0.3.0) | cryptography {cryptography.__version__}")
+    print(f" Independent External X.509v3 + CRL Validator (v0.4.0) | cryptography {cryptography.__version__}")
     print(f" Underlying Crypto Backend                             | {backend.openssl_version_text()}")
     print("==========================================================================================\n")
 
@@ -42,12 +42,18 @@ def main():
             f"| params=ABSENT | serialBits={cert.serial_number.bit_length()} | KeyType={pk_type}"
         )
 
-    # 1b. Verify Chrome Root Program EKU Isolation (pure id-kp-serverAuth) & <= 100-day lifetime
+    # 1b. Verify Chrome Root Program EKU Isolation (pure id-kp-serverAuth), <= 100-day lifetime, AIA & CDP
     eku = list(leaf_active.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)
     assert eku == [ExtendedKeyUsageOID.SERVER_AUTH], f"Expected pure serverAuth EKU, got {eku}"
     lifetime = leaf_active.not_valid_after_utc - leaf_active.not_valid_before_utc
     assert lifetime.days <= 100, f"Leaf validity {lifetime.days}d exceeds Chrome 2027 100-day cap"
+    cdp = leaf_active.extensions.get_extension_for_class(x509.CRLDistributionPoints).value
+    cdp_uris = [gn.value for dp in cdp for gn in dp.full_name]
+    aia = leaf_active.extensions.get_extension_for_class(x509.AuthorityInformationAccess).value
+    aia_uris = [ad.access_location.value for ad in aia]
+    assert len(cdp_uris) >= 1 and len(aia_uris) >= 1, "Missing CDP/AIA extensions on leaf cert"
     print(f"[Chrome Policy]  Leaf EKU=pure serverAuth | Validity={lifetime.days} days (<= 100d OK)")
+    print(f"[RFC 5280 Exts]  CDP={cdp_uris[0]} | AIA={aia_uris[0]}")
 
     # 2. Direct Cryptographic Signature Checks via OpenSSL 4.1+
     root.verify_directly_issued_by(root)
@@ -56,8 +62,8 @@ def main():
     leaf_revoked.verify_directly_issued_by(ica)
     print("\n[OpenSSL 4.1+ Signature Checks]   Root->Root, Root->ICA, ICA->Leafs : ALL PASSED")
 
-    # 3. Full RFC 5280 TLS Server Certificate Chain Path Validation
-    validation_time = datetime.datetime(2026, 12, 6, 12, 0, 0, tzinfo=datetime.timezone.utc)
+    # 3. Full RFC 5280 TLS Server Certificate Chain Path Validation against REAL current UTC clock!
+    validation_time = datetime.datetime.now(datetime.timezone.utc)
     store = Store([root])
     for dns_target in ["mail.dmsg.net", "pki.quantumtrust.network"]:
         verifier = (

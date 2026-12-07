@@ -12,6 +12,8 @@ pub mod shamir;
 pub mod signer;
 pub mod smt_ct;
 pub mod stash;
+pub mod storage;
+pub mod time_util;
 pub mod x509;
 
 #[cfg(test)]
@@ -82,23 +84,7 @@ mod tests {
     fn boot_test_sovereign_chain() -> (QuantumTrustChain, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
         let mut rng = ChaCha20Rng::seed_from_u64(909);
         let (_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", 19999);
-        let mut st = shared_st.lock().unwrap();
-        let cluster = st.p2p_cluster.take_out();
-        let fast = FastConsensusPlane::bootstrap(43, 64, &mut rng);
-        let smt = std::mem::take(&mut st.smt_ct);
-        let bundles = std::mem::take(&mut st.public_bundle_queue);
-        let mut chain = QuantumTrustChain::new(
-            smt,
-            fast,
-            cluster,
-            st.ica_transcript.clone(),
-            st.ica_dn.clone(),
-            st.ica_ski,
-            st.root_cert_der.clone(),
-            st.ica_cert_der.clone(),
-            st.vetkd_mpk.clone(),
-            bundles,
-        );
+        let mut chain = shared_st.lock().unwrap().detach_chain_for_test();
         let mut sks = BTreeMap::new();
         let mut pks = BTreeMap::new();
         for id in 1..=13u32 {
@@ -1119,5 +1105,479 @@ mod tests {
             )
             .unwrap_err()
             .contains("MTC_CERTIFICATE_EXPIRED"));
+    }
+
+    #[test]
+    fn test_time_util_utc_generalized_leap_and_dynamic_ari() {
+        use crate::time_util::{
+            compute_ari_window_rfc3339, format_rfc3339_from_unix, format_x509_time_from_unix,
+            leaf_validity_window,
+        };
+        // 2028-02-29T12:34:56Z (leap day, UTCTime 13 chars)
+        let leap_ts: u64 = 1_835_440_496;
+        assert_eq!(format_x509_time_from_unix(leap_ts), "280229123456Z");
+        assert_eq!(format_rfc3339_from_unix(leap_ts), "2028-02-29T12:34:56Z");
+        // 2050-01-01T00:00:00Z (RFC 5280 GeneralizedTime 15 chars)
+        let y2050: u64 = 2_524_608_000;
+        assert_eq!(format_x509_time_from_unix(y2050), "20500101000000Z");
+
+        let (nb, na, nb_s, na_s) = leaf_validity_window(90);
+        assert_eq!(na - nb, 90 * 86_400);
+        assert!(nb_s.ends_with('Z') && na_s.ends_with('Z'));
+
+        let (s_ok, e_ok) = compute_ari_window_rfc3339(nb, na, false);
+        assert!(s_ok < e_ok);
+        let (s_rev, e_rev) = compute_ari_window_rfc3339(nb, na, true);
+        assert!(s_rev < e_rev && s_rev < s_ok);
+    }
+
+    #[test]
+    fn test_x509_mtls_client_auth_uri_san_aia_cdp_and_pem_roundtrip() {
+        use crate::x509::{
+            assemble_x509_certificate_der, build_tbs_certificate_der, compute_ski_20, from_pem,
+            generate_random_serial_16, to_pem, CertProfile, TbsCertParams, OID_EXT_AIA,
+            OID_EXT_CDP, OID_KP_CLIENT_AUTH, OID_KP_SERVER_AUTH,
+        };
+        use fips204::traits::Signer;
+        let mut rng = ChaCha20Rng::seed_from_u64(404_040);
+        let (ca_pk, ca_sk) = keygen_ml_dsa_65(&mut rng);
+        let (leaf_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let ca_pk_b = ca_pk.into_bytes();
+        let leaf_pk_b = leaf_pk.into_bytes();
+        let uri = "spiffe://quantumtrust.network/ns/prod/agent/router-1";
+        let cdp = "https://pki.quantumtrust.network/crl.pem";
+        let aia = "https://pki.quantumtrust.network/ica.pem";
+
+        let tbs = build_tbs_certificate_der(&TbsCertParams {
+            serial_be: generate_random_serial_16(&mut rng),
+            issuer: DistinguishedName {
+                country: "SG".into(),
+                organization: "QuantumTrust Authority".into(),
+                common_name: "QuantumTrust Issuing CA G1".into(),
+            },
+            subject: DistinguishedName {
+                country: String::new(),
+                organization: String::new(),
+                common_name: "router-1.internal".into(),
+            },
+            not_before_utc: crate::time_util::x509_offset_secs_utc(-60),
+            not_after_utc: crate::time_util::x509_offset_days_utc(90),
+            subject_pk: leaf_pk_b,
+            issuer_ski: compute_ski_20(&ca_pk_b),
+            profile: CertProfile::EndEntityMtlsDual,
+            dns_sans: vec!["router-1.internal".into()],
+            email_sans: vec![],
+            uri_sans: vec![uri.into()],
+            crl_dp_url: Some(cdp.into()),
+            ca_issuers_url: Some(aia.into()),
+            smt_ct_proof_bytes: None,
+        });
+        assert!(tbs.windows(OID_KP_SERVER_AUTH.len()).any(|w| w == OID_KP_SERVER_AUTH));
+        assert!(tbs.windows(OID_KP_CLIENT_AUTH.len()).any(|w| w == OID_KP_CLIENT_AUTH));
+        assert!(tbs.windows(OID_EXT_CDP.len()).any(|w| w == OID_EXT_CDP));
+        assert!(tbs.windows(OID_EXT_AIA.len()).any(|w| w == OID_EXT_AIA));
+        assert!(tbs.windows(uri.len()).any(|w| w == uri.as_bytes()));
+
+        let sig = ca_sk.try_sign(&tbs, b"").unwrap();
+        let cert_der = assemble_x509_certificate_der(&tbs, &sig);
+        let pem = to_pem("CERTIFICATE", &cert_der);
+        let (lbl, decoded) = from_pem(&pem).unwrap();
+        assert_eq!(lbl, "CERTIFICATE");
+        assert_eq!(decoded, cert_der);
+        let (_, extracted_pk) =
+            crate::csr::verify_and_extract_x509_cert_serial_and_pk(&decoded, &ca_pk_b).unwrap();
+        assert_eq!(extracted_pk, leaf_pk_b);
+    }
+
+    #[test]
+    fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_account() {
+        let mut rng = ChaCha20Rng::seed_from_u64(40_404);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let alice = [0x31; 32];
+        let val = [0x32; 32];
+        let bob = [0x33; 32];
+
+        let (a_pk1, a_sk1) = keygen_ml_dsa_65(&mut rng);
+        let (a_pk2, a_sk2) = keygen_ml_dsa_65(&mut rng);
+        let (a_es_pk, _) = keygen_p256(&mut rng);
+        let (v_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let (b_pk, _) = keygen_ml_dsa_65(&mut rng);
+
+        chain
+            .register_passkey_account(
+                alice,
+                PasskeyCredential {
+                    cred_id: "pq-1".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: a_pk1.into_bytes().to_vec(),
+                },
+                true,
+                10 * MICRO_QTN,
+                100 * MICRO_QTN,
+            )
+            .unwrap();
+        chain
+            .register_passkey_account(
+                val,
+                PasskeyCredential {
+                    cred_id: "val-1".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: v_pk.into_bytes().to_vec(),
+                },
+                true,
+                50 * MICRO_QTN,
+                0,
+            )
+            .unwrap();
+
+        // 1. Lockout guard: cannot revoke last remaining Passkey credential!
+        let tx_bad_rev = sign_passkey_tx(
+            alice,
+            "pq-1",
+            1,
+            SystemPrimitivePayload::RevokePasskey {
+                cred_id: "pq-1".into(),
+            },
+            Some(&a_sk1),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val, vec![tx_bad_rev])
+            .unwrap_err()
+            .contains("LOCKOUT_GUARD"));
+
+        // 2. Even adding a classical ES256 key, under pq_lock we STILL cannot revoke the last COSE -49 key!
+        let tx_add_es = sign_passkey_tx(
+            alice,
+            "pq-1",
+            1,
+            SystemPrimitivePayload::RotateOrAddPasskey {
+                new_cred: PasskeyCredential {
+                    cred_id: "legacy-es".into(),
+                    alg: CosePasskeyAlg::Es256Classical,
+                    public_key_bytes: a_es_pk,
+                },
+                enable_pq_lock: false,
+            },
+            Some(&a_sk1),
+            None,
+        );
+        chain.produce_and_finalize_block(val, vec![tx_add_es]).unwrap();
+        let tx_bad_rev_pq = sign_passkey_tx(
+            alice,
+            "pq-1",
+            2,
+            SystemPrimitivePayload::RevokePasskey {
+                cred_id: "pq-1".into(),
+            },
+            Some(&a_sk1),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(val, vec![tx_bad_rev_pq])
+            .unwrap_err()
+            .contains("LOCKOUT_GUARD"));
+
+        // 3. Add backup PQ key -> revoke old PQ key -> BondStake -> Delegate -> Undelegate -> RegisterAccount -> SponsorBurn
+        let tx_add_pq2 = sign_passkey_tx(
+            alice,
+            "pq-1",
+            2,
+            SystemPrimitivePayload::RotateOrAddPasskey {
+                new_cred: PasskeyCredential {
+                    cred_id: "pq-2".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: a_pk2.into_bytes().to_vec(),
+                },
+                enable_pq_lock: true,
+            },
+            Some(&a_sk1),
+            None,
+        );
+        let tx_rev_pq1 = sign_passkey_tx(
+            alice,
+            "pq-2",
+            3,
+            SystemPrimitivePayload::RevokePasskey {
+                cred_id: "pq-1".into(),
+            },
+            Some(&a_sk2),
+            None,
+        );
+        let tx_bond = sign_passkey_tx(
+            alice,
+            "pq-2",
+            4,
+            SystemPrimitivePayload::BondStake {
+                amount_uqtn: 15 * MICRO_QTN,
+            },
+            Some(&a_sk2),
+            None,
+        );
+        let tx_del = sign_passkey_tx(
+            alice,
+            "pq-2",
+            5,
+            SystemPrimitivePayload::DelegateStake {
+                validator_account: val,
+                amount_uqtn: 20 * MICRO_QTN,
+            },
+            Some(&a_sk2),
+            None,
+        );
+        let tx_undel = sign_passkey_tx(
+            alice,
+            "pq-2",
+            6,
+            SystemPrimitivePayload::UndelegateStake {
+                validator_account: val,
+                amount_uqtn: 5 * MICRO_QTN,
+            },
+            Some(&a_sk2),
+            None,
+        );
+        let tx_reg_bob = sign_passkey_tx(
+            alice,
+            "pq-2",
+            7,
+            SystemPrimitivePayload::RegisterAccount {
+                new_account_id: bob,
+                initial_cred: PasskeyCredential {
+                    cred_id: "bob-pq".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: b_pk.into_bytes().to_vec(),
+                },
+                pq_lock: true,
+                initial_bond_uqtn: 10 * MICRO_QTN,
+                initial_liquid_uqtn: 5 * MICRO_QTN,
+            },
+            Some(&a_sk2),
+            None,
+        );
+        let tx_guard = sign_passkey_tx(
+            alice,
+            "pq-2",
+            8,
+            SystemPrimitivePayload::SetGuardianRecovery {
+                guardian_account: Some(bob),
+            },
+            Some(&a_sk2),
+            None,
+        );
+        let tx_sburn = sign_passkey_tx(
+            alice,
+            "pq-2",
+            9,
+            SystemPrimitivePayload::SponsorEabFeeBurn {
+                sponsor_ref: "invoice-2026-001".into(),
+                amount_uqtn: 2 * MICRO_QTN,
+            },
+            Some(&a_sk2),
+            None,
+        );
+
+        let blk = chain
+            .produce_and_finalize_block(
+                val,
+                vec![
+                    tx_add_pq2, tx_rev_pq1, tx_bond, tx_del, tx_undel, tx_reg_bob, tx_guard,
+                    tx_sburn,
+                ],
+            )
+            .unwrap();
+        assert_eq!(blk.tx_count, 8);
+        assert_eq!(chain.accounts[&alice].locked_bond_uqtn, 25 * MICRO_QTN);
+        assert_eq!(chain.accounts[&alice].delegated_uqtn, 15 * MICRO_QTN);
+        assert_eq!(chain.accounts[&alice].unbonding_uqtn, 5 * MICRO_QTN);
+        assert_eq!(chain.accounts[&alice].guardian_account, Some(bob));
+        assert!(!chain.accounts[&alice].credentials.contains_key("pq-1"));
+        assert_eq!(chain.validator_delegated_stake_uqtn(&val), 15 * MICRO_QTN);
+        assert_eq!(chain.accounts[&bob].locked_bond_uqtn, 10 * MICRO_QTN);
+        assert_eq!(chain.accounts[&bob].liquid_uqtn, 5 * MICRO_QTN);
+        assert_eq!(chain.cumulative_fiat_sponsor_burned_uqtn, 2 * MICRO_QTN);
+
+        // Strict total supply conservation across every account & pool!
+        let sum_all: u64 = chain
+            .accounts
+            .values()
+            .map(|a| a.liquid_uqtn + a.locked_bond_uqtn + a.delegated_uqtn + a.unbonding_uqtn)
+            .sum();
+        assert_eq!(sum_all, chain.total_liquid_and_locked_supply_uqtn);
+
+        // Verify SignedPasskeyTx canonical CBOR roundtrip via cbor2!
+        let cbor_tx = sign_passkey_tx(
+            alice,
+            "pq-2",
+            10,
+            SystemPrimitivePayload::TransferQtn {
+                to: bob,
+                amount_uqtn: MICRO_QTN,
+            },
+            Some(&a_sk2),
+            None,
+        );
+        let wire = cbor2::to_canonical_vec(&cbor_tx).unwrap();
+        let decoded: crate::chain_kernel::SignedPasskeyTx = cbor2::from_slice(&wire).unwrap();
+        assert!(chain.produce_and_finalize_block(val, vec![decoded]).is_ok());
+    }
+
+    #[test]
+    fn test_p2p_ssrf_ip_guard_and_rfc1035_dns01_txt_query() {
+        use crate::p2p_node::{
+            is_private_or_loopback_ip, is_safe_acme_dns_identifier, query_dns_txt_records,
+        };
+        use std::net::{IpAddr, UdpSocket};
+
+        assert!(is_private_or_loopback_ip("127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_loopback_ip("10.0.0.5".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_loopback_ip("172.16.1.1".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_loopback_ip("192.168.1.10".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_loopback_ip("169.254.169.254".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_loopback_ip("100.64.0.1".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_loopback_ip("::1".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_loopback_ip("::ffff:127.0.0.1".parse::<IpAddr>().unwrap()));
+        assert!(is_private_or_loopback_ip("fc00::1".parse::<IpAddr>().unwrap()));
+        assert!(!is_private_or_loopback_ip("1.1.1.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_private_or_loopback_ip("2606:4700:4700::1111".parse::<IpAddr>().unwrap()));
+
+        assert!(is_safe_acme_dns_identifier("*.dmsg.net"));
+        assert!(!is_safe_acme_dns_identifier("*.com"));
+        assert!(!is_safe_acme_dns_identifier("*.*.dmsg.net"));
+
+        // Minimal local UDP DNS server replying with a compressed TXT RR
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let expected_txt = "qtn-dns01-digest-token-abc123XYZ";
+        let handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, peer) = srv.recv_from(&mut buf).unwrap();
+            let mut resp = Vec::new();
+            resp.extend_from_slice(&buf[0..2]); // TxID
+            resp.extend_from_slice(&0x8180u16.to_be_bytes()); // QR=1 RD=1 RA=1 NOERROR
+            resp.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+            resp.extend_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&0u16.to_be_bytes());
+            resp.extend_from_slice(&buf[12..n]); // Echo Question
+            resp.extend_from_slice(&[0xC0, 0x0C]); // Name compression pointer to offset 12
+            resp.extend_from_slice(&16u16.to_be_bytes()); // TXT
+            resp.extend_from_slice(&1u16.to_be_bytes()); // IN
+            resp.extend_from_slice(&60u32.to_be_bytes()); // TTL
+            let rdlen = (1 + expected_txt.len()) as u16;
+            resp.extend_from_slice(&rdlen.to_be_bytes());
+            resp.push(expected_txt.len() as u8);
+            resp.extend_from_slice(expected_txt.as_bytes());
+            srv.send_to(&resp, peer).unwrap();
+        });
+
+        let records =
+            query_dns_txt_records(&srv_addr.to_string(), "_acme-challenge.dmsg.net").unwrap();
+        handle.join().unwrap();
+        assert_eq!(records, vec![expected_txt.to_string()]);
+    }
+
+    #[test]
+    fn test_presig_pool_auto_replenishment() {
+        let (mut chain, _) = boot_test_sovereign_chain();
+        chain.public_bundle_queue.clear();
+        let prev_next = chain.next_bundle_id;
+        let added = chain.ensure_presig_bundles(2, 3).unwrap();
+        assert_eq!(added, 3);
+        assert_eq!(chain.public_bundle_queue.len(), 3);
+        assert_eq!(chain.next_bundle_id, prev_next + 3);
+    }
+
+    #[test]
+    fn test_persistent_cbor_and_wal_restart_preserves_ca_accounts_and_state() {
+        use crate::acme_server::{start_gateway_with_config, GatewayConfig};
+        let mut dir = std::env::temp_dir();
+        let unique: u64 = {
+            let mut b = [0u8; 8];
+            crate::ring::os_seeded_rng().fill(&mut b);
+            u64::from_le_bytes(b)
+        };
+        dir.push(format!("qtn-core-persist-test-{}", unique));
+
+        let mut rng = ChaCha20Rng::seed_from_u64(55_555);
+        let (u_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let u_acct = [0x77; 32];
+
+        let (root_der_1, ica_der_1, height_1, next_bid_1, mtc_win_1);
+        {
+            let cfg = GatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                data_dir: Some(dir.clone()),
+                ..GatewayConfig::default()
+            };
+            let (_, st_arc, shutdown) = start_gateway_with_config(cfg).unwrap();
+            {
+                let mut st = st_arc.lock().unwrap();
+                st.chain
+                    .faucet_credit_devnet(
+                        u_acct,
+                        Some(PasskeyCredential {
+                            cred_id: "u-pq".into(),
+                            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                            public_key_bytes: u_pk.into_bytes().to_vec(),
+                        }),
+                        true,
+                        40 * MICRO_QTN,
+                        25 * MICRO_QTN,
+                    )
+                    .unwrap();
+                st.chain
+                    .settle_gateway_operation(
+                        [0xBB; 32],
+                        u_acct,
+                        None,
+                        10,
+                        200_000,
+                        0,
+                        "persist-test-op",
+                    )
+                    .unwrap();
+                st.roll_mtc_tree_head();
+                st.persist_snapshot();
+                root_der_1 = st.chain.root_cert_der.clone();
+                ica_der_1 = st.chain.ica_cert_der.clone();
+                height_1 = st.chain.height;
+                next_bid_1 = st.chain.next_bundle_id;
+                mtc_win_1 = st.mtc_window_id;
+            }
+            shutdown.stop();
+        }
+
+        // Verify WAL directory + state.cbor + devnet_keys.cbor exist on disk
+        assert!(dir.join("devnet_keys.cbor").exists());
+        assert!(dir.join("state.cbor").exists());
+        assert!(dir.join("wal").join("replica-1.wal").exists());
+
+        // Cold restart pointing at the exact same `--data-dir`!
+        {
+            let cfg = GatewayConfig {
+                bind_addr: "127.0.0.1:0".into(),
+                data_dir: Some(dir.clone()),
+                ..GatewayConfig::default()
+            };
+            let (_, st_arc, shutdown) = start_gateway_with_config(cfg).unwrap();
+            {
+                let st = st_arc.lock().unwrap();
+                assert_eq!(st.chain.root_cert_der, root_der_1);
+                assert_eq!(st.chain.ica_cert_der, ica_der_1);
+                assert_eq!(st.chain.height, height_1);
+                assert_eq!(st.mtc_window_id, mtc_win_1);
+                assert!(st.chain.next_bundle_id >= next_bid_1);
+                let restored = &st.chain.accounts[&u_acct];
+                assert_eq!(restored.locked_bond_uqtn, 40 * MICRO_QTN);
+                assert_eq!(restored.liquid_uqtn, 25 * MICRO_QTN);
+                assert_eq!(restored.energy_spent_in_epoch, 10);
+                // Check replicas actually loaded WAL mode
+                let health = st.chain.p2p_cluster.query_cluster_health();
+                assert!(health.iter().all(|h| h.persistent_tombstone_wal));
+            }
+            shutdown.stop();
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

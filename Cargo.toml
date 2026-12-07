@@ -1,11 +1,11 @@
 [package]
 name = "qtn-core"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 homepage = "https://quantumtrust.network"
 repository = "https://github.com/quantumtrust-network/qtn-core"
 license = "Apache-2.0"
-description = "QuantumTrust Network (qtn-core) Research Prototype: Self-Sustaining PoS-BFT Post-Quantum PKI Public Blockchain, Dual-Root CQRP MTC, Threshold ML-DSA-65 CA, ZK-Bound PQ-vetKD, and Proportional Quota/QTN Tokenomics"
+description = "QuantumTrust Network (qtn-core) Devnet Prototype: Self-Sustaining PoS-BFT Post-Quantum PKI Public Blockchain, Dual-Root CQRP MTC, Threshold ML-DSA-65 CA, ZK-Bound PQ-vetKD, ACME v2 (ML-DSA-65 + ES256), CBOR/COSE Persistence, and qtn-cli"
 
 [dependencies]
 fips204 = "0.5"

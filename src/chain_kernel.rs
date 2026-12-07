@@ -36,7 +36,9 @@ use crate::dkg::PqKeyTranscript;
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, FastConsensusPlane};
 use crate::mtc_cqrp::DEFAULT_LEAF_VALIDITY_BLOCKS;
 use crate::p2p_node::{is_safe_dns_name, NetworkedP2pCluster};
-use crate::pki_chain::{DAcmeReplicaAttestation, RootTrack};
+use crate::pki_chain::{
+    DAcmeReplicaAttestation, RootTrack, DEFAULT_PUBLIC_CRL_URL, DEFAULT_PUBLIC_ICA_URL,
+};
 use crate::pq_vetkd::{
     verify_ciphertext_zk_proof, AggregatedEncryptedVetKdShare, PqTransportPublicKey,
     PqVetKdCiphertext, PqVetKdMasterPublicKey,
@@ -45,9 +47,10 @@ use crate::ring::{os_seeded_rng, PK_BYTES, SIG_BYTES};
 use crate::shamir::NodeId;
 use crate::signer::aggregate_bundle_and_finalize;
 use crate::smt_ct::{
-    cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256, SparseMerklePkiTree,
+    cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256, SmtTreeSnapshot, SparseMerklePkiTree,
 };
-use crate::stash::PreSignatureBundlePublic;
+use crate::stash::{NonceSamplingMode, PqPreSignatureStash, PreSignatureBundlePublic};
+use crate::time_util::{leaf_validity_window, DEFAULT_LEAF_VALIDITY_DAYS};
 use crate::x509::{
     assemble_x509_certificate_der, build_tbs_certificate_der, encode_spki_ml_dsa_65,
     generate_random_serial_16, CertProfile, DistinguishedName, TbsCertParams,
@@ -66,7 +69,22 @@ use sha2::Sha256;
 use sha3::Sha3_256;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-pub const DEFAULT_CHAIN_ID: &str = "qtn-sovereign-testnet-3";
+pub const DEFAULT_CHAIN_ID: &str = "qtn-sovereign-devnet-4";
+
+mod serde_pk_bytes {
+    use crate::ring::PK_BYTES;
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(pk: &[u8; PK_BYTES], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(pk)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; PK_BYTES], D::Error> {
+        let v: Vec<u8> = serde::Deserialize::deserialize(d)?;
+        v.try_into()
+            .map_err(|_| serde::de::Error::custom("expected 1952-byte ML-DSA-65 public key"))
+    }
+}
 
 /// Fixed-point token precision: `1 QTN = 1_000_000 micro-QTN (uQTN)`.
 pub const MICRO_QTN: u64 = 1_000_000;
@@ -125,7 +143,7 @@ pub enum CosePasskeyAlg {
     MlDsa65PostQuantum = -49,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PasskeyCredential {
     pub cred_id: String,
     pub alg: CosePasskeyAlg,
@@ -244,7 +262,7 @@ impl PasskeyCredential {
 
 /// Passkey Account Abstraction State with Irreversible Quantum Ratchet (`pq_lock`),
 /// Proportional Weighted `Quota` Energy, and 14-Day Unbonding Queue.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PasskeyAccountState {
     pub account_id: AccountId,
     pub credentials: BTreeMap<String, PasskeyCredential>,
@@ -252,8 +270,11 @@ pub struct PasskeyAccountState {
     pub pq_lock: bool,
     pub key_epoch: u64,
     pub tx_nonce: u64,
-    /// Active bonded stake earning proportional energy points each 24h epoch.
+    /// Active self-bonded stake earning proportional energy points each 24h epoch.
     pub locked_bond_uqtn: u64,
+    /// Active stake delegated to L1 PoS-BFT validators (earns staking yield, 14-day unbond cooldown).
+    #[serde(default)]
+    pub delegated_uqtn: u64,
     /// Stake currently cooling down for 14 days (earns ZERO energy).
     pub unbonding_uqtn: u64,
     pub unbond_unlock_height: u64,
@@ -263,6 +284,9 @@ pub struct PasskeyAccountState {
     pub last_energy_epoch: u64,
     /// Weighted energy points already consumed in `last_energy_epoch`.
     pub energy_spent_in_epoch: u64,
+    /// Optional recovery guardian account (protects `pq_lock` users against sole-device loss).
+    #[serde(default)]
+    pub guardian_account: Option<AccountId>,
 }
 
 impl PasskeyAccountState {
@@ -305,11 +329,19 @@ impl PasskeyAccountState {
         sha3::Digest::update(&mut h, self.key_epoch.to_be_bytes());
         sha3::Digest::update(&mut h, self.tx_nonce.to_be_bytes());
         sha3::Digest::update(&mut h, self.locked_bond_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, self.delegated_uqtn.to_be_bytes());
         sha3::Digest::update(&mut h, self.unbonding_uqtn.to_be_bytes());
         sha3::Digest::update(&mut h, self.unbond_unlock_height.to_be_bytes());
         sha3::Digest::update(&mut h, self.liquid_uqtn.to_be_bytes());
         sha3::Digest::update(&mut h, self.last_energy_epoch.to_be_bytes());
         sha3::Digest::update(&mut h, self.energy_spent_in_epoch.to_be_bytes());
+        match self.guardian_account {
+            Some(g) => {
+                sha3::Digest::update(&mut h, [1u8]);
+                sha3::Digest::update(&mut h, g);
+            }
+            None => sha3::Digest::update(&mut h, [0u8]),
+        }
         sha3::Digest::update(&mut h, (self.credentials.len() as u32).to_be_bytes());
         for (cid, cred) in &self.credentials {
             sha3::Digest::update(&mut h, (cid.len() as u32).to_be_bytes());
@@ -324,19 +356,53 @@ impl PasskeyAccountState {
 
 /// First-class On-Chain System Primitives (`sys::qtn`).
 /// Calling module scope (`caller_module_id`) is kernel-injected — never user-spoofable.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum SystemPrimitivePayload {
     /// Adds/rotates a Passkey credential or irreversibly enables `pq_lock`.
     RotateOrAddPasskey {
         new_cred: PasskeyCredential,
         enable_pq_lock: bool,
     },
+    /// Revokes a lost/compromised Passkey credential (refuses to remove the last credential, or the
+    /// last `COSE -49 ML-DSA-65` credential when `pq_lock == true`).
+    RevokePasskey { cred_id: String },
+    /// Configures or clears an optional recovery guardian account.
+    SetGuardianRecovery {
+        guardian_account: Option<AccountId>,
+    },
+    /// Opens and funds a brand-new Passkey account directly from `sender`'s liquid balance
+    /// (zero unbacked inflation; strict supply conservation).
+    RegisterAccount {
+        new_account_id: AccountId,
+        initial_cred: PasskeyCredential,
+        pq_lock: bool,
+        initial_bond_uqtn: u64,
+        initial_liquid_uqtn: u64,
+    },
     /// Transfers liquid `QTN` tokens.
     TransferQtn { to: AccountId, amount_uqtn: u64 },
+    /// Moves liquid `QTN` into bonded stake (`locked_bond_uqtn`), immediately increasing
+    /// proportional `Quota` energy (`2 pt / QTN / 24h epoch`).
+    BondStake { amount_uqtn: u64 },
+    /// Delegates liquid `QTN` to an L1 PoS-BFT validator account.
+    DelegateStake {
+        validator_account: AccountId,
+        amount_uqtn: u64,
+    },
+    /// Undelegates stake from a validator into the 14-day unbonding cooldown queue.
+    UndelegateStake {
+        validator_account: AccountId,
+        amount_uqtn: u64,
+    },
     /// Initiates refundable bond withdrawal (enters 14-day cooldown; stops earning energy immediately).
     InitiateUnbond { amount_uqtn: u64 },
     /// Claims cooled-down unbonded `QTN` once `height >= unbond_unlock_height`.
     ClaimUnbonded,
+    /// Web2 fiat/USDC sponsor buyback-and-burn transaction permanently burning `amount_uqtn`.
+    SponsorEabFeeBurn {
+        sponsor_ref: String,
+        amount_uqtn: u64,
+    },
     /// Invokes `sys::pq_vetkd_derive` scoped to `"sys:vetkd::dmsg-vault"` (requires valid ZK proof).
     CallAppVaultDerive {
         identity_suffix: String,
@@ -366,6 +432,7 @@ pub enum SystemPrimitivePayload {
     RequestThresholdX509Cert {
         common_name: String,
         dns_sans: Vec<String>,
+        #[serde(with = "serde_pk_bytes")]
         subject_pk: [u8; PK_BYTES],
         dacme_attestations: Vec<DAcmeReplicaAttestation>,
     },
@@ -414,7 +481,7 @@ fn hash_vetkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqVetKdCiphertext, tpk: &PqTrans
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedPasskeyTx {
     pub chain_id: String,
     pub sender: AccountId,
@@ -445,9 +512,59 @@ impl SignedPasskeyTx {
                 hash_bytes(&mut h, &new_cred.public_key_bytes);
                 sha3::Digest::update(&mut h, [u8::from(*enable_pq_lock)]);
             }
+            SystemPrimitivePayload::RevokePasskey { cred_id } => {
+                sha3::Digest::update(&mut h, [0x0A]);
+                hash_str(&mut h, cred_id);
+            }
+            SystemPrimitivePayload::SetGuardianRecovery { guardian_account } => {
+                sha3::Digest::update(&mut h, [0x0B]);
+                match guardian_account {
+                    Some(g) => {
+                        sha3::Digest::update(&mut h, [1u8]);
+                        sha3::Digest::update(&mut h, g);
+                    }
+                    None => sha3::Digest::update(&mut h, [0u8]),
+                }
+            }
+            SystemPrimitivePayload::RegisterAccount {
+                new_account_id,
+                initial_cred,
+                pq_lock,
+                initial_bond_uqtn,
+                initial_liquid_uqtn,
+            } => {
+                sha3::Digest::update(&mut h, [0x0C]);
+                sha3::Digest::update(&mut h, new_account_id);
+                hash_str(&mut h, &initial_cred.cred_id);
+                sha3::Digest::update(&mut h, (initial_cred.alg as i32).to_be_bytes());
+                hash_bytes(&mut h, &initial_cred.public_key_bytes);
+                sha3::Digest::update(&mut h, [u8::from(*pq_lock)]);
+                sha3::Digest::update(&mut h, initial_bond_uqtn.to_be_bytes());
+                sha3::Digest::update(&mut h, initial_liquid_uqtn.to_be_bytes());
+            }
             SystemPrimitivePayload::TransferQtn { to, amount_uqtn } => {
                 sha3::Digest::update(&mut h, [0x02]);
                 sha3::Digest::update(&mut h, to);
+                sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            }
+            SystemPrimitivePayload::BondStake { amount_uqtn } => {
+                sha3::Digest::update(&mut h, [0x0D]);
+                sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            }
+            SystemPrimitivePayload::DelegateStake {
+                validator_account,
+                amount_uqtn,
+            } => {
+                sha3::Digest::update(&mut h, [0x0E]);
+                sha3::Digest::update(&mut h, validator_account);
+                sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
+            }
+            SystemPrimitivePayload::UndelegateStake {
+                validator_account,
+                amount_uqtn,
+            } => {
+                sha3::Digest::update(&mut h, [0x0F]);
+                sha3::Digest::update(&mut h, validator_account);
                 sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
             }
             SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
@@ -456,6 +573,14 @@ impl SignedPasskeyTx {
             }
             SystemPrimitivePayload::ClaimUnbonded => {
                 sha3::Digest::update(&mut h, [0x04]);
+            }
+            SystemPrimitivePayload::SponsorEabFeeBurn {
+                sponsor_ref,
+                amount_uqtn,
+            } => {
+                sha3::Digest::update(&mut h, [0x10]);
+                hash_str(&mut h, sponsor_ref);
+                sha3::Digest::update(&mut h, amount_uqtn.to_be_bytes());
             }
             SystemPrimitivePayload::CallAppVaultDerive {
                 identity_suffix,
@@ -609,7 +734,7 @@ fn tx_cose_aad(chain_id: &str, sender: &AccountId, nonce: u64) -> Vec<u8> {
 
 /// Signs a transaction into a standards-compliant **RFC 9052 `COSE_Sign1`** byte envelope
 /// (`cose2::Sign1Message`) using either real **`COSE -49 (ML-DSA-65, RFC 9964)`** or real
-/// **`COSE -7 (ES256 / NIST P-256 ECDSA, RFC 9053)`**!
+/// **`COSE -7 (ES256 / NIST P-256 ECDSA, RFC 9053)`** bound to `DEFAULT_CHAIN_ID`.
 pub fn sign_passkey_tx(
     sender: AccountId,
     cred_id: &str,
@@ -618,8 +743,29 @@ pub fn sign_passkey_tx(
     mldsa_sk: Option<&ml_dsa_65::PrivateKey>,
     p256_sk: Option<&P256SigningKey>,
 ) -> SignedPasskeyTx {
+    sign_passkey_tx_for_chain(
+        DEFAULT_CHAIN_ID,
+        sender,
+        cred_id,
+        nonce,
+        payload,
+        mldsa_sk,
+        p256_sk,
+    )
+}
+
+/// Signs a `COSE_Sign1` Passkey transaction explicitly bound to `chain_id`.
+pub fn sign_passkey_tx_for_chain(
+    chain_id: &str,
+    sender: AccountId,
+    cred_id: &str,
+    nonce: u64,
+    payload: SystemPrimitivePayload,
+    mldsa_sk: Option<&ml_dsa_65::PrivateKey>,
+    p256_sk: Option<&P256SigningKey>,
+) -> SignedPasskeyTx {
     let mut tx = SignedPasskeyTx {
-        chain_id: DEFAULT_CHAIN_ID.to_string(),
+        chain_id: chain_id.to_string(),
         sender,
         cred_id: cred_id.to_string(),
         nonce,
@@ -719,7 +865,7 @@ impl QueuedThresholdSyscall {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum ThresholdSyscallReceipt {
     VetKdDerived {
         call_id: u64,
@@ -782,13 +928,103 @@ impl ThresholdSyscallReceipt {
 }
 
 /// Service-Staked PoS-BFT Block Proposal Seal (replaces v0.2.1 PoW energy bleed!).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ServiceStakedPosSeal {
     pub proposer_account: AccountId,
     pub epoch: u64,
     pub view_round: u64,
     pub total_active_stake_uqtn: u64,
     pub base_emission_uqtn: u64,
+}
+
+/// Compact serializable block header summary returned by `GET /chain/blocks` and stored in snapshots.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct FinalizedBlockSummary {
+    pub chain_id: String,
+    pub height: u64,
+    pub header_hash_hex: String,
+    pub prev_block_hash_hex: String,
+    pub smt_ct_root_hex: String,
+    pub accounts_root_hex: String,
+    pub block_state_root_hex: String,
+    pub tx_count: usize,
+    pub energy_covered_txs: usize,
+    pub paid_burst_txs: usize,
+    pub total_energy_consumed: u64,
+    pub floor_burned_uqtn: u64,
+    pub burst_burned_uqtn: u64,
+    pub burned_uqtn: u64,
+    pub validator_pool_uqtn: u64,
+    pub signer_pool_uqtn: u64,
+    pub archive_pool_uqtn: u64,
+    pub total_supply_uqtn: u64,
+    pub cumulative_burned_uqtn: u64,
+    pub finality_c_tilde_hex: String,
+    pub receipt_count: usize,
+    pub note: String,
+}
+
+/// Result returned when the unified HTTP ACME / PKI gateway settles a service fee against `QuantumTrustChain`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct GatewayFeeReceipt {
+    pub payer_account_hex: String,
+    pub sponsored: bool,
+    pub sponsor_id: Option<String>,
+    pub used_energy: bool,
+    pub energy_consumed: u64,
+    pub burst_fee_uqtn: u64,
+    pub floor_burn_uqtn: u64,
+    pub total_burned_uqtn: u64,
+    pub block_height: u64,
+}
+
+/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`v0.4.0` persistence).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ChainLedgerSnapshot {
+    pub chain_id: String,
+    pub height: u64,
+    pub total_liquid_and_locked_supply_uqtn: u64,
+    pub cumulative_burned_uqtn: u64,
+    pub cumulative_fiat_sponsor_burned_uqtn: u64,
+    pub cumulative_slashed_uqtn: u64,
+    pub accounts: Vec<PasskeyAccountState>,
+    pub delegations: Vec<(AccountId, AccountId, u64)>,
+    pub cert_owners: Vec<(Vec<u8>, AccountId)>,
+    pub smt_snapshot: SmtTreeSnapshot,
+    pub next_call_id: u64,
+    pub next_bundle_id: u64,
+    pub last_block_header_hash: Hash256,
+    pub block_summaries: Vec<FinalizedBlockSummary>,
+    pub completed_receipts: Vec<(u64, ThresholdSyscallReceipt)>,
+}
+
+/// Derives a deterministic 32-byte `AccountId` from a credential algorithm tag and public key bytes.
+pub fn derive_account_id(alg: CosePasskeyAlg, public_key_bytes: &[u8]) -> AccountId {
+    let mut h = <Sha3_256 as sha3::Digest>::new();
+    sha3::Digest::update(&mut h, b"QTN-ACCOUNT-ID-V4|");
+    sha3::Digest::update(&mut h, (alg as i32).to_be_bytes());
+    sha3::Digest::update(&mut h, (public_key_bytes.len() as u32).to_be_bytes());
+    sha3::Digest::update(&mut h, public_key_bytes);
+    sha3::Digest::finalize(h).into()
+}
+
+fn validate_passkey_credential(cred: &PasskeyCredential) -> Result<(), String> {
+    if cred.cred_id.is_empty() || cred.cred_id.len() > 128 {
+        return Err("cred_id must be 1..=128 bytes".into());
+    }
+    if cred.alg == CosePasskeyAlg::MlDsa65PostQuantum {
+        let pk_arr: [u8; PK_BYTES] = cred
+            .public_key_bytes
+            .as_slice()
+            .try_into()
+            .map_err(|_| "bad ML-DSA-65 PK length (expected 1952 B)")?;
+        ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
+            .map_err(|_| "malformed ML-DSA-65 public key")?;
+    } else {
+        P256VerifyingKey::from_sec1_bytes(&cred.public_key_bytes)
+            .map_err(|_| "malformed NIST P-256 SEC1 public key")?;
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -855,6 +1091,33 @@ impl FinalizedPublicBlock {
         sha3::Digest::update(&mut h, self.pos_seal.proposer_account);
         sha3::Digest::update(&mut h, self.pos_seal.view_round.to_be_bytes());
         sha3::Digest::finalize(h).into()
+    }
+
+    pub fn to_summary(&self, note: impl Into<String>) -> FinalizedBlockSummary {
+        FinalizedBlockSummary {
+            chain_id: self.chain_id.clone(),
+            height: self.height,
+            header_hash_hex: hex::encode(self.header_hash()),
+            prev_block_hash_hex: hex::encode(self.prev_block_hash),
+            smt_ct_root_hex: hex::encode(self.smt_ct_root),
+            accounts_root_hex: hex::encode(self.accounts_root),
+            block_state_root_hex: hex::encode(self.block_state_root),
+            tx_count: self.tx_count,
+            energy_covered_txs: self.energy_covered_txs,
+            paid_burst_txs: self.paid_burst_txs,
+            total_energy_consumed: self.total_energy_consumed,
+            floor_burned_uqtn: self.floor_burned_uqtn,
+            burst_burned_uqtn: self.burst_burned_uqtn,
+            burned_uqtn: self.burned_uqtn,
+            validator_pool_uqtn: self.validator_pool_uqtn,
+            signer_pool_uqtn: self.signer_pool_uqtn,
+            archive_pool_uqtn: self.archive_pool_uqtn,
+            total_supply_uqtn: self.total_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            finality_c_tilde_hex: hex::encode(self.fast_plane_finality_sig.c_tilde),
+            receipt_count: self.delivered_receipts.len(),
+            note: note.into(),
+        }
     }
 }
 
@@ -950,6 +1213,8 @@ pub struct QuantumTrustChain {
     pub archive_pool_account: AccountId,
     /// On-chain PKI Misissuance Insurance Pool funded by 50% of validator slashing events.
     pub insurance_pool_account: AccountId,
+    /// Maps `(delegator_account, validator_account)` -> actively delegated `uQTN`.
+    pub delegations: BTreeMap<(AccountId, AccountId), u64>,
     /// Maps certificate `serial_be` -> owning `AccountId` (authorizes on-chain `RevokeCert`).
     pub cert_owners: BTreeMap<Vec<u8>, AccountId>,
     pub smt_ct: SparseMerklePkiTree,
@@ -964,10 +1229,14 @@ pub struct QuantumTrustChain {
     pub ica_cert_der: Vec<u8>,
     pub vetkd_mpk: PqVetKdMasterPublicKey,
     pub public_bundle_queue: VecDeque<PreSignatureBundlePublic>,
+    /// Monotonic pre-signature bundle ID counter for automatic pool replenishment (never reuses WAL IDs).
+    pub next_bundle_id: u64,
     /// Requests committed in finalized Block `h`, executed post-finality in Block `h + 1`!
     pub pending_syscalls: Vec<QueuedThresholdSyscall>,
     pub completed_receipts: BTreeMap<u64, ThresholdSyscallReceipt>,
     pub finalized_chain: Vec<FinalizedPublicBlock>,
+    pub block_summaries: Vec<FinalizedBlockSummary>,
+    pub last_block_header_hash: Hash256,
     next_call_id: u64,
     rng: ChaCha20Rng,
 }
@@ -1004,16 +1273,23 @@ impl QuantumTrustChain {
                     key_epoch: 1,
                     tx_nonce: 0,
                     locked_bond_uqtn: 0,
+                    delegated_uqtn: 0,
                     unbonding_uqtn: 0,
                     unbond_unlock_height: 0,
                     liquid_uqtn: 0,
                     last_energy_epoch: 0,
                     energy_spent_in_epoch: 0,
+                    guardian_account: None,
                 },
             );
         }
 
         let start_height = smt_ct.block_height;
+        let max_existing_bundle = public_bundle_queue
+            .iter()
+            .map(|b| b.bundle_id)
+            .max()
+            .unwrap_or(0);
         let dacme_attestor_pks = p2p_cluster.node_auth_pks.clone();
         Self {
             chain_id: DEFAULT_CHAIN_ID.to_string(),
@@ -1026,6 +1302,7 @@ impl QuantumTrustChain {
             signer_pool_account,
             archive_pool_account,
             insurance_pool_account,
+            delegations: BTreeMap::new(),
             cert_owners: BTreeMap::new(),
             smt_ct,
             fast_consensus,
@@ -1038,9 +1315,12 @@ impl QuantumTrustChain {
             ica_cert_der,
             vetkd_mpk,
             public_bundle_queue,
+            next_bundle_id: max_existing_bundle.saturating_add(1).max(1),
             pending_syscalls: Vec::new(),
             completed_receipts: BTreeMap::new(),
             finalized_chain: Vec::new(),
+            block_summaries: Vec::new(),
+            last_block_header_hash: [0u8; 32],
             next_call_id: 1,
             rng: os_seeded_rng(),
         }
@@ -1077,13 +1357,401 @@ impl QuantumTrustChain {
                 key_epoch: 1,
                 tx_nonce: 0,
                 locked_bond_uqtn,
+                delegated_uqtn: 0,
                 unbonding_uqtn: 0,
                 unbond_unlock_height: 0,
                 liquid_uqtn: initial_liquid_uqtn,
                 last_energy_epoch: 0,
                 energy_spent_in_epoch: 0,
+                guardian_account: None,
             },
         );
+        Ok(())
+    }
+
+    /// **Devnet Faucet helper**: registers a new Passkey account if absent, or tops up an existing
+    /// account's `liquid_uqtn` and `locked_bond_uqtn` while maintaining strict supply accounting.
+    pub fn faucet_credit_devnet(
+        &mut self,
+        account_id: AccountId,
+        initial_cred: Option<PasskeyCredential>,
+        pq_lock: bool,
+        add_bond_uqtn: u64,
+        add_liquid_uqtn: u64,
+    ) -> Result<&PasskeyAccountState, String> {
+        let added = add_bond_uqtn
+            .checked_add(add_liquid_uqtn)
+            .ok_or("faucet supply overflow")?;
+        if let Some(acct) = self.accounts.get_mut(&account_id) {
+            if let Some(cred) = initial_cred {
+                validate_passkey_credential(&cred)?;
+                acct.credentials.entry(cred.cred_id.clone()).or_insert(cred);
+            }
+            acct.locked_bond_uqtn = acct
+                .locked_bond_uqtn
+                .checked_add(add_bond_uqtn)
+                .ok_or("bond overflow")?;
+            acct.liquid_uqtn = acct
+                .liquid_uqtn
+                .checked_add(add_liquid_uqtn)
+                .ok_or("liquid overflow")?;
+            self.total_liquid_and_locked_supply_uqtn = self
+                .total_liquid_and_locked_supply_uqtn
+                .checked_add(added)
+                .ok_or("total supply overflow")?;
+        } else {
+            let cred = initial_cred.ok_or("initial_cred required when creating a new account")?;
+            validate_passkey_credential(&cred)?;
+            if pq_lock && cred.alg != CosePasskeyAlg::MlDsa65PostQuantum {
+                return Err("cannot create pq_lock account with classical COSE -7 credential".into());
+            }
+            self.register_passkey_account(
+                account_id,
+                cred,
+                pq_lock,
+                add_bond_uqtn,
+                add_liquid_uqtn,
+            )?;
+        }
+        Ok(&self.accounts[&account_id])
+    }
+
+    /// Automatically replenishes the `9-of-13` threshold `ML-DSA-65` pre-signature bundle queue
+    /// over authenticated CBOR / `COSE_Sign1` TCP RPC whenever available bundles drop below
+    /// `min_available`. Guarantees continuous issuance without ever stalling after 15 certs!
+    pub fn ensure_presig_bundles(
+        &mut self,
+        min_available: usize,
+        refill_batch: usize,
+    ) -> Result<usize, String> {
+        if self.public_bundle_queue.len() >= min_available {
+            return Ok(0);
+        }
+        let min_dealers = (self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1;
+        let to_generate = refill_batch.max(min_available - self.public_bundle_queue.len());
+        let mut generated = 0usize;
+        for _ in 0..to_generate {
+            let bid = self.next_bundle_id;
+            self.next_bundle_id = self.next_bundle_id.checked_add(1).ok_or("bundle_id overflow")?;
+            let (pub_b, mut shares) = PqPreSignatureStash::generate_bundle_with_id(
+                bid,
+                &self.ica_transcript,
+                18,
+                NonceSamplingMode::MpcUniformDealerSum {
+                    num_dealers: min_dealers,
+                },
+                &mut self.rng,
+            );
+            for id in 1..=(self.ica_transcript.num_parties as u32) {
+                let secret_nonce = shares.remove(&id).unwrap();
+                self.p2p_cluster.provision_nonce_share(id, &secret_nonce)?;
+            }
+            self.public_bundle_queue.push_back(pub_b);
+            generated += 1;
+        }
+        Ok(generated)
+    }
+
+    /// Charges a unified gateway service operation (ACME X.509 finalize, revoke, ICCSA, `vetKD`)
+    /// directly against `QuantumTrustChain`, honoring proportional weighted `Quota` energy,
+    /// EIP-1559 50% burst burn, 100% heavy floor burn, and optional Web2 EAB Sponsor buyback-burn,
+    /// then seals a finalized PoS-BFT block with `43-of-64` PQ consensus signature!
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_gateway_operation(
+        &mut self,
+        proposer_account: AccountId,
+        payer_account: AccountId,
+        sponsor: Option<(AccountId, String)>,
+        energy_cost: u64,
+        burst_price: u64,
+        floor_burn: u64,
+        note: &str,
+    ) -> Result<(FinalizedPublicBlock, GatewayFeeReceipt), String> {
+        let new_height = self.height.checked_add(1).ok_or("height overflow")?;
+        let prev_block_hash = self
+            .finalized_chain
+            .last()
+            .map(FinalizedPublicBlock::header_hash)
+            .unwrap_or(self.last_block_header_hash);
+
+        let mut staged_accounts = self.accounts.clone();
+        let (
+            used_energy,
+            energy_consumed,
+            burst_fee_charged,
+            floor_burn_charged,
+            sponsor_burn_added,
+            sponsored,
+            sponsor_id,
+            billed_acct,
+        ) = if let Some((sponsor_acct_id, sid)) = sponsor {
+            let total_sponsor_burn = burst_price
+                .checked_add(floor_burn)
+                .ok_or("sponsor fee overflow")?;
+            let sa = staged_accounts
+                .get_mut(&sponsor_acct_id)
+                .ok_or("unknown EAB sponsor account")?;
+            if sa.liquid_uqtn < total_sponsor_burn {
+                return Err(format!(
+                    "INSUFFICIENT_SPONSOR_QTN: sponsor '{}' needs {} uQTN, has {}",
+                    sid, total_sponsor_burn, sa.liquid_uqtn
+                ));
+            }
+            sa.liquid_uqtn -= total_sponsor_burn;
+            (
+                false,
+                0,
+                0,
+                total_sponsor_burn,
+                total_sponsor_burn,
+                true,
+                Some(sid),
+                sponsor_acct_id,
+            )
+        } else {
+            let pa = staged_accounts
+                .get_mut(&payer_account)
+                .ok_or("unknown payer account (fund via faucet, bond stake, or attach EAB sponsor)")?;
+            let can_use_energy = energy_cost > 0 && pa.available_energy_at(new_height) >= energy_cost;
+            let fee_debit = if can_use_energy {
+                floor_burn
+            } else {
+                burst_price
+                    .checked_add(floor_burn)
+                    .ok_or("fee overflow")?
+            };
+            if pa.liquid_uqtn < fee_debit {
+                return Err(format!(
+                    "INSUFFICIENT_LIQUID_QTN: need {} uQTN (energy_covered={}), have {} uQTN",
+                    fee_debit, can_use_energy, pa.liquid_uqtn
+                ));
+            }
+            if can_use_energy {
+                let ok = pa.consume_energy(new_height, energy_cost);
+                debug_assert!(ok);
+            }
+            pa.liquid_uqtn -= fee_debit;
+            (
+                can_use_energy,
+                if can_use_energy { energy_cost } else { 0 },
+                if can_use_energy { 0 } else { burst_price },
+                floor_burn,
+                0,
+                false,
+                None,
+                payer_account,
+            )
+        };
+
+        let base_emission = block_base_emission_uqtn(new_height);
+        let burst_burned_uqtn = burst_fee_charged / 2;
+        let fee_to_pool = burst_fee_charged - burst_burned_uqtn;
+        let burned_uqtn = burst_burned_uqtn
+            .checked_add(floor_burn_charged)
+            .ok_or("burn overflow")?;
+        let distributable = base_emission
+            .checked_add(fee_to_pool)
+            .ok_or("pool overflow")?;
+        let validator_pool_uqtn = distributable * 40 / 100;
+        let signer_pool_uqtn = distributable * 45 / 100;
+        let archive_pool_uqtn = distributable - validator_pool_uqtn - signer_pool_uqtn;
+
+        let prop = staged_accounts
+            .entry(proposer_account)
+            .or_insert(PasskeyAccountState {
+                account_id: proposer_account,
+                credentials: BTreeMap::new(),
+                pq_lock: true,
+                key_epoch: 1,
+                tx_nonce: 0,
+                locked_bond_uqtn: 0,
+                delegated_uqtn: 0,
+                unbonding_uqtn: 0,
+                unbond_unlock_height: 0,
+                liquid_uqtn: 0,
+                last_energy_epoch: 0,
+                energy_spent_in_epoch: 0,
+                guardian_account: None,
+            });
+        prop.liquid_uqtn = prop
+            .liquid_uqtn
+            .checked_add(validator_pool_uqtn)
+            .ok_or("validator reward overflow")?;
+        staged_accounts
+            .get_mut(&self.signer_pool_account)
+            .unwrap()
+            .liquid_uqtn += signer_pool_uqtn;
+        staged_accounts
+            .get_mut(&self.archive_pool_account)
+            .unwrap()
+            .liquid_uqtn += archive_pool_uqtn;
+
+        let new_total_supply = self
+            .total_liquid_and_locked_supply_uqtn
+            .checked_add(base_emission)
+            .and_then(|s| s.checked_sub(burned_uqtn))
+            .ok_or("supply conservation error")?;
+        let new_cum_burned = self
+            .cumulative_burned_uqtn
+            .checked_add(burned_uqtn)
+            .ok_or("burn overflow")?;
+
+        self.accounts = staged_accounts;
+        self.total_liquid_and_locked_supply_uqtn = new_total_supply;
+        self.cumulative_burned_uqtn = new_cum_burned;
+        self.cumulative_fiat_sponsor_burned_uqtn = self
+            .cumulative_fiat_sponsor_burned_uqtn
+            .saturating_add(sponsor_burn_added);
+
+        let mut note_h = <Sha3_256 as sha3::Digest>::new();
+        sha3::Digest::update(&mut note_h, b"QTN-GATEWAY-OP-V4|");
+        sha3::Digest::update(&mut note_h, new_height.to_be_bytes());
+        sha3::Digest::update(&mut note_h, billed_acct);
+        hash_str(&mut note_h, note);
+        let op_digest: Hash256 = sha3::Digest::finalize(note_h).into();
+
+        let smt_ct_root = self.smt_ct.root();
+        let accounts_root = compute_accounts_root(&self.accounts);
+        let tx_merkle_root = hash_digest_list(b"QTN-TX-ROOT-V3|", &[op_digest]);
+        let pending_syscalls_root = hash_digest_list(
+            b"QTN-PENDING-SYSCALLS-V3|",
+            &self
+                .pending_syscalls
+                .iter()
+                .map(QueuedThresholdSyscall::digest)
+                .collect::<Vec<_>>(),
+        );
+        let receipts_root = hash_digest_list(b"QTN-RECEIPTS-ROOT-V3|", &[]);
+        let block_state_root = FinalizedPublicBlock::compute_state_root(
+            &self.chain_id,
+            new_height,
+            &prev_block_hash,
+            &smt_ct_root,
+            &accounts_root,
+            &tx_merkle_root,
+            &pending_syscalls_root,
+            &receipts_root,
+            new_total_supply,
+            new_cum_burned,
+        );
+        let consensus_quorum: Vec<u32> = (1..=self.fast_consensus.pk.threshold as u32).collect();
+        let r1 = self
+            .fast_consensus
+            .preprocess_round1(&consensus_quorum, &mut self.rng);
+        let fast_plane_finality_sig =
+            self.fast_consensus
+                .certify_block_root_with_view(r1, new_height, 0, block_state_root);
+
+        let pos_seal = ServiceStakedPosSeal {
+            proposer_account,
+            epoch: new_height / QUOTA_EPOCH_BLOCKS,
+            view_round: 0,
+            total_active_stake_uqtn: self.total_active_stake_uqtn(),
+            base_emission_uqtn: base_emission,
+        };
+        self.height = new_height;
+        let blk = FinalizedPublicBlock {
+            chain_id: self.chain_id.clone(),
+            height: new_height,
+            prev_block_hash,
+            smt_ct_root,
+            accounts_root,
+            tx_merkle_root,
+            pending_syscalls_root,
+            receipts_root,
+            block_state_root,
+            tx_count: 1,
+            energy_covered_txs: usize::from(used_energy),
+            paid_burst_txs: usize::from(!used_energy),
+            total_energy_consumed: energy_consumed,
+            floor_burned_uqtn: floor_burn_charged,
+            burst_burned_uqtn,
+            burned_uqtn,
+            validator_pool_uqtn,
+            signer_pool_uqtn,
+            archive_pool_uqtn,
+            total_supply_uqtn: new_total_supply,
+            cumulative_burned_uqtn: new_cum_burned,
+            pos_seal,
+            fast_plane_finality_sig,
+            delivered_receipts: Vec::new(),
+        };
+        self.last_block_header_hash = blk.header_hash();
+        self.block_summaries.push(blk.to_summary(note));
+        self.finalized_chain.push(blk.clone());
+        let receipt = GatewayFeeReceipt {
+            payer_account_hex: hex::encode(billed_acct),
+            sponsored,
+            sponsor_id,
+            used_energy,
+            energy_consumed,
+            burst_fee_uqtn: burst_fee_charged,
+            floor_burn_uqtn: floor_burn_charged,
+            total_burned_uqtn: burned_uqtn,
+            block_height: new_height,
+        };
+        Ok((blk, receipt))
+    }
+
+    /// Exports a canonical CBOR-serializable snapshot of all persistent ledger state.
+    pub fn export_ledger_snapshot(&self) -> ChainLedgerSnapshot {
+        ChainLedgerSnapshot {
+            chain_id: self.chain_id.clone(),
+            height: self.height,
+            total_liquid_and_locked_supply_uqtn: self.total_liquid_and_locked_supply_uqtn,
+            cumulative_burned_uqtn: self.cumulative_burned_uqtn,
+            cumulative_fiat_sponsor_burned_uqtn: self.cumulative_fiat_sponsor_burned_uqtn,
+            cumulative_slashed_uqtn: self.cumulative_slashed_uqtn,
+            accounts: self.accounts.values().cloned().collect(),
+            delegations: self
+                .delegations
+                .iter()
+                .map(|((d, v), amt)| (*d, *v, *amt))
+                .collect(),
+            cert_owners: self
+                .cert_owners
+                .iter()
+                .map(|(s, o)| (s.clone(), *o))
+                .collect(),
+            smt_snapshot: self.smt_ct.to_snapshot(),
+            next_call_id: self.next_call_id,
+            next_bundle_id: self.next_bundle_id,
+            last_block_header_hash: self.last_block_header_hash,
+            block_summaries: self.block_summaries.clone(),
+            completed_receipts: self
+                .completed_receipts
+                .iter()
+                .map(|(id, r)| (*id, r.clone()))
+                .collect(),
+        }
+    }
+
+    /// Restores ledger state from a persisted `ChainLedgerSnapshot` and verifies SMT-CT integrity.
+    pub fn restore_ledger_snapshot(&mut self, snap: ChainLedgerSnapshot) -> Result<(), String> {
+        let smt = SparseMerklePkiTree::from_snapshot(snap.smt_snapshot)?;
+        self.chain_id = snap.chain_id;
+        self.height = snap.height;
+        self.total_liquid_and_locked_supply_uqtn = snap.total_liquid_and_locked_supply_uqtn;
+        self.cumulative_burned_uqtn = snap.cumulative_burned_uqtn;
+        self.cumulative_fiat_sponsor_burned_uqtn = snap.cumulative_fiat_sponsor_burned_uqtn;
+        self.cumulative_slashed_uqtn = snap.cumulative_slashed_uqtn;
+        self.accounts = snap
+            .accounts
+            .into_iter()
+            .map(|a| (a.account_id, a))
+            .collect();
+        self.delegations = snap
+            .delegations
+            .into_iter()
+            .map(|(d, v, amt)| ((d, v), amt))
+            .collect();
+        self.cert_owners = snap.cert_owners.into_iter().collect();
+        self.smt_ct = smt;
+        self.next_call_id = snap.next_call_id;
+        self.next_bundle_id = self.next_bundle_id.max(snap.next_bundle_id);
+        self.last_block_header_hash = snap.last_block_header_hash;
+        self.block_summaries = snap.block_summaries;
+        self.completed_receipts = snap.completed_receipts.into_iter().collect();
         Ok(())
     }
 
@@ -1133,11 +1801,20 @@ impl QuantumTrustChain {
         Ok(())
     }
 
-    /// Total actively bonded `QTN` stake securing the PoS-BFT network.
+    /// Total actively staked `QTN` (self-bonded + delegated) securing the PoS-BFT network.
     pub fn total_active_stake_uqtn(&self) -> u64 {
-        self.accounts
-            .values()
-            .fold(0u64, |acc, a| acc.saturating_add(a.locked_bond_uqtn))
+        self.accounts.values().fold(0u64, |acc, a| {
+            acc.saturating_add(a.locked_bond_uqtn)
+                .saturating_add(a.delegated_uqtn)
+        })
+    }
+
+    /// Returns total stake delegated to `validator_account`.
+    pub fn validator_delegated_stake_uqtn(&self, validator_account: &AccountId) -> u64 {
+        self.delegations
+            .iter()
+            .filter(|((_, v), _)| v == validator_account)
+            .fold(0u64, |acc, (_, &amt)| acc.saturating_add(amt))
     }
 
     /// Verifies tx `chain_id`, nonce, credential binding, **complete `pq_lock` quantum ratchet**,
@@ -1225,12 +1902,13 @@ impl QuantumTrustChain {
             .finalized_chain
             .last()
             .map(FinalizedPublicBlock::header_hash)
-            .unwrap_or([0u8; 32]);
+            .unwrap_or(self.last_block_header_hash);
 
         // =========================================================================
         // STAGE 1: Execute ALL candidate_txs against an isolated STAGING snapshot!
         // =========================================================================
         let mut staged_accounts = self.accounts.clone();
+        let mut staged_delegations = self.delegations.clone();
         let mut staged_smt = self.smt_ct.clone();
         let mut staged_cert_owners = self.cert_owners.clone();
         let mut staged_next_call_id = self.next_call_id;
@@ -1242,6 +1920,7 @@ impl QuantumTrustChain {
         let mut total_energy_consumed = 0u64;
         let mut total_burst_fees_uqtn = 0u64;
         let mut total_floor_burns_uqtn = 0u64;
+        let mut total_sponsor_burns_uqtn = 0u64;
         let mut temp_rng = os_seeded_rng();
 
         for tx in candidate_txs {
@@ -1250,9 +1929,16 @@ impl QuantumTrustChain {
 
             let (energy_cost, burst_price, floor_burn) = match &tx.payload {
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
+                | SystemPrimitivePayload::RevokePasskey { .. }
+                | SystemPrimitivePayload::SetGuardianRecovery { .. }
+                | SystemPrimitivePayload::RegisterAccount { .. }
                 | SystemPrimitivePayload::TransferQtn { .. }
+                | SystemPrimitivePayload::BondStake { .. }
+                | SystemPrimitivePayload::DelegateStake { .. }
+                | SystemPrimitivePayload::UndelegateStake { .. }
                 | SystemPrimitivePayload::InitiateUnbond { .. }
-                | SystemPrimitivePayload::ClaimUnbonded => {
+                | SystemPrimitivePayload::ClaimUnbonded
+                | SystemPrimitivePayload::SponsorEabFeeBurn { .. } => {
                     (ENERGY_COST_LIGHT_STATE, FEE_LIGHT_STATE_UQTN, 0)
                 }
                 SystemPrimitivePayload::RegisterMtcCert { .. } => {
@@ -1305,18 +1991,7 @@ impl QuantumTrustChain {
                     new_cred,
                     enable_pq_lock,
                 } => {
-                    if new_cred.alg == CosePasskeyAlg::MlDsa65PostQuantum {
-                        let pk_arr: [u8; PK_BYTES] = new_cred
-                            .public_key_bytes
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "bad new ML-DSA-65 PK length")?;
-                        ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
-                            .map_err(|_| "malformed new ML-DSA-65 PK")?;
-                    } else {
-                        P256VerifyingKey::from_sec1_bytes(&new_cred.public_key_bytes)
-                            .map_err(|_| "malformed new NIST P-256 SEC1 PK")?;
-                    }
+                    validate_passkey_credential(new_cred)?;
                     if *enable_pq_lock {
                         let has_pq_already = staged_accounts[&tx.sender]
                             .credentials
@@ -1328,6 +2003,104 @@ impl QuantumTrustChain {
                                     .into(),
                             );
                         }
+                    }
+                }
+                SystemPrimitivePayload::RevokePasskey { cred_id } => {
+                    let acct = &staged_accounts[&tx.sender];
+                    if !acct.credentials.contains_key(cred_id) {
+                        return Err(format!("credential '{}' does not exist on account", cred_id));
+                    }
+                    if acct.credentials.len() <= 1 {
+                        return Err(
+                            "LOCKOUT_GUARD: cannot revoke the last remaining Passkey credential"
+                                .into(),
+                        );
+                    }
+                    if acct.pq_lock {
+                        let remaining_pq = acct
+                            .credentials
+                            .iter()
+                            .filter(|(k, c)| {
+                                k.as_str() != cred_id.as_str()
+                                    && c.alg == CosePasskeyAlg::MlDsa65PostQuantum
+                            })
+                            .count();
+                        if remaining_pq == 0 {
+                            return Err(
+                                "LOCKOUT_GUARD: cannot revoke the last COSE -49 ML-DSA-65 credential while pq_lock is enabled"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                SystemPrimitivePayload::SetGuardianRecovery { guardian_account } => {
+                    if let Some(g) = guardian_account {
+                        if *g == tx.sender {
+                            return Err("guardian_account cannot be self".into());
+                        }
+                        if !staged_accounts.contains_key(g) {
+                            return Err("guardian_account must be an existing registered account".into());
+                        }
+                    }
+                }
+                SystemPrimitivePayload::RegisterAccount {
+                    new_account_id,
+                    initial_cred,
+                    pq_lock,
+                    initial_bond_uqtn,
+                    initial_liquid_uqtn,
+                } => {
+                    if staged_accounts.contains_key(new_account_id) {
+                        return Err("new_account_id is already registered".into());
+                    }
+                    validate_passkey_credential(initial_cred)?;
+                    if *pq_lock && initial_cred.alg != CosePasskeyAlg::MlDsa65PostQuantum {
+                        return Err(
+                            "cannot enable pq_lock on new account without COSE -49 ML-DSA-65 credential"
+                                .into(),
+                        );
+                    }
+                    initial_bond_uqtn
+                        .checked_add(*initial_liquid_uqtn)
+                        .ok_or("initial account funding overflow")?;
+                }
+                SystemPrimitivePayload::BondStake { amount_uqtn } => {
+                    if *amount_uqtn == 0 {
+                        return Err("bond amount must be > 0".into());
+                    }
+                }
+                SystemPrimitivePayload::DelegateStake {
+                    validator_account,
+                    amount_uqtn,
+                } => {
+                    if *amount_uqtn == 0 {
+                        return Err("delegation amount must be > 0".into());
+                    }
+                    if !staged_accounts.contains_key(validator_account) {
+                        return Err("validator_account must be a registered account".into());
+                    }
+                }
+                SystemPrimitivePayload::UndelegateStake {
+                    validator_account,
+                    amount_uqtn,
+                } => {
+                    let cur = staged_delegations
+                        .get(&(tx.sender, *validator_account))
+                        .copied()
+                        .unwrap_or(0);
+                    if *amount_uqtn == 0 || cur < *amount_uqtn {
+                        return Err(format!(
+                            "invalid undelegate amount: requested {}, delegated {}",
+                            amount_uqtn, cur
+                        ));
+                    }
+                }
+                SystemPrimitivePayload::SponsorEabFeeBurn {
+                    sponsor_ref,
+                    amount_uqtn,
+                } => {
+                    if *amount_uqtn == 0 || sponsor_ref.is_empty() || sponsor_ref.len() > 128 {
+                        return Err("invalid SponsorEabFeeBurn parameters".into());
                     }
                 }
                 SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
@@ -1435,12 +2208,19 @@ impl QuantumTrustChain {
             {
                 let acct = staged_accounts.get_mut(&tx.sender).unwrap();
                 let use_energy = acct.available_energy_at(new_height) >= energy_cost;
-                let extra_qtn_debit = if let SystemPrimitivePayload::TransferQtn { amount_uqtn, .. } =
-                    &tx.payload
-                {
-                    *amount_uqtn
-                } else {
-                    0
+                let extra_qtn_debit = match &tx.payload {
+                    SystemPrimitivePayload::TransferQtn { amount_uqtn, .. }
+                    | SystemPrimitivePayload::BondStake { amount_uqtn }
+                    | SystemPrimitivePayload::DelegateStake { amount_uqtn, .. }
+                    | SystemPrimitivePayload::SponsorEabFeeBurn { amount_uqtn, .. } => *amount_uqtn,
+                    SystemPrimitivePayload::RegisterAccount {
+                        initial_bond_uqtn,
+                        initial_liquid_uqtn,
+                        ..
+                    } => initial_bond_uqtn
+                        .checked_add(*initial_liquid_uqtn)
+                        .ok_or("funding overflow")?,
+                    _ => 0,
                 };
                 let fee_debit = if use_energy {
                     floor_burn
@@ -1492,6 +2272,45 @@ impl QuantumTrustChain {
                     }
                     acct.key_epoch += 1;
                 }
+                SystemPrimitivePayload::RevokePasskey { cred_id } => {
+                    let acct = staged_accounts.get_mut(&tx.sender).unwrap();
+                    acct.credentials.remove(&cred_id);
+                    acct.key_epoch += 1;
+                }
+                SystemPrimitivePayload::SetGuardianRecovery { guardian_account } => {
+                    staged_accounts.get_mut(&tx.sender).unwrap().guardian_account =
+                        guardian_account;
+                }
+                SystemPrimitivePayload::RegisterAccount {
+                    new_account_id,
+                    initial_cred,
+                    pq_lock,
+                    initial_bond_uqtn,
+                    initial_liquid_uqtn,
+                } => {
+                    let total_fund = initial_bond_uqtn + initial_liquid_uqtn;
+                    staged_accounts.get_mut(&tx.sender).unwrap().liquid_uqtn -= total_fund;
+                    let mut credentials = BTreeMap::new();
+                    credentials.insert(initial_cred.cred_id.clone(), initial_cred);
+                    staged_accounts.insert(
+                        new_account_id,
+                        PasskeyAccountState {
+                            account_id: new_account_id,
+                            credentials,
+                            pq_lock,
+                            key_epoch: 1,
+                            tx_nonce: 0,
+                            locked_bond_uqtn: initial_bond_uqtn,
+                            delegated_uqtn: 0,
+                            unbonding_uqtn: 0,
+                            unbond_unlock_height: 0,
+                            liquid_uqtn: initial_liquid_uqtn,
+                            last_energy_epoch: 0,
+                            energy_spent_in_epoch: 0,
+                            guardian_account: None,
+                        },
+                    );
+                }
                 SystemPrimitivePayload::TransferQtn { to, amount_uqtn } => {
                     staged_accounts.get_mut(&tx.sender).unwrap().liquid_uqtn -= amount_uqtn;
                     let dst = staged_accounts.get_mut(&to).unwrap();
@@ -1499,6 +2318,61 @@ impl QuantumTrustChain {
                         .liquid_uqtn
                         .checked_add(amount_uqtn)
                         .ok_or("recipient balance overflow")?;
+                }
+                SystemPrimitivePayload::BondStake { amount_uqtn } => {
+                    let acct = staged_accounts.get_mut(&tx.sender).unwrap();
+                    acct.liquid_uqtn -= amount_uqtn;
+                    acct.locked_bond_uqtn = acct
+                        .locked_bond_uqtn
+                        .checked_add(amount_uqtn)
+                        .ok_or("bond overflow")?;
+                }
+                SystemPrimitivePayload::DelegateStake {
+                    validator_account,
+                    amount_uqtn,
+                } => {
+                    let acct = staged_accounts.get_mut(&tx.sender).unwrap();
+                    acct.liquid_uqtn -= amount_uqtn;
+                    acct.delegated_uqtn = acct
+                        .delegated_uqtn
+                        .checked_add(amount_uqtn)
+                        .ok_or("delegated overflow")?;
+                    let entry = staged_delegations
+                        .entry((tx.sender, validator_account))
+                        .or_insert(0);
+                    *entry = entry
+                        .checked_add(amount_uqtn)
+                        .ok_or("validator delegation overflow")?;
+                }
+                SystemPrimitivePayload::UndelegateStake {
+                    validator_account,
+                    amount_uqtn,
+                } => {
+                    let entry = staged_delegations
+                        .get_mut(&(tx.sender, validator_account))
+                        .unwrap();
+                    *entry -= amount_uqtn;
+                    if *entry == 0 {
+                        staged_delegations.remove(&(tx.sender, validator_account));
+                    }
+                    let acct = staged_accounts.get_mut(&tx.sender).unwrap();
+                    acct.delegated_uqtn -= amount_uqtn;
+                    acct.unbonding_uqtn = acct
+                        .unbonding_uqtn
+                        .checked_add(amount_uqtn)
+                        .ok_or("unbonding overflow")?;
+                    acct.unbond_unlock_height = new_height
+                        .checked_add(UNBOND_COOLDOWN_BLOCKS)
+                        .ok_or("cooldown overflow")?;
+                }
+                SystemPrimitivePayload::SponsorEabFeeBurn { amount_uqtn, .. } => {
+                    staged_accounts.get_mut(&tx.sender).unwrap().liquid_uqtn -= amount_uqtn;
+                    total_floor_burns_uqtn = total_floor_burns_uqtn
+                        .checked_add(amount_uqtn)
+                        .ok_or("sponsor burn overflow")?;
+                    total_sponsor_burns_uqtn = total_sponsor_burns_uqtn
+                        .checked_add(amount_uqtn)
+                        .ok_or("sponsor burn tracking overflow")?;
                 }
                 SystemPrimitivePayload::InitiateUnbond { amount_uqtn } => {
                     let acct = staged_accounts.get_mut(&tx.sender).unwrap();
@@ -1607,7 +2481,7 @@ impl QuantumTrustChain {
                         dns_sans.into_iter().map(|d| d.to_lowercase()).collect();
                     let subj_dn = DistinguishedName {
                         country: String::new(),
-                        organization: "ACME DV Validated Subscriber".into(),
+                        organization: String::new(),
                         common_name: if common_name.is_empty() {
                             norm_sans[0].clone()
                         } else {
@@ -1629,17 +2503,22 @@ impl QuantumTrustChain {
                     );
                     staged_cert_owners.insert(serial_be.clone(), tx.sender);
                     let smt_proof = staged_smt.generate_proof(&smt_key);
+                    let (_, _, not_before_utc, not_after_utc) =
+                        leaf_validity_window(DEFAULT_LEAF_VALIDITY_DAYS);
                     let tbs_der = build_tbs_certificate_der(&TbsCertParams {
                         serial_be: serial_be.clone(),
                         issuer: self.ica_dn.clone(),
                         subject: subj_dn,
-                        not_before_utc: "261205000000Z".into(),
-                        not_after_utc: "270305000000Z".into(), // 90 days <= 100-day Chrome 2027 cap
+                        not_before_utc,
+                        not_after_utc, // Dynamic UTC, 90 days <= 100-day Chrome 2027 cap
                         subject_pk,
                         issuer_ski: self.ica_ski,
                         profile: CertProfile::EndEntityTlsServer, // Pure serverAuth EKU!
                         dns_sans: norm_sans,
                         email_sans: vec![],
+                        uri_sans: vec![],
+                        crl_dp_url: Some(DEFAULT_PUBLIC_CRL_URL.to_string()),
+                        ca_issuers_url: Some(DEFAULT_PUBLIC_ICA_URL.to_string()),
                         smt_ct_proof_bytes: Some(smt_proof.to_bytes()),
                     });
                     newly_queued_syscalls.push(QueuedThresholdSyscall::ThresholdX509Sign {
@@ -1696,7 +2575,11 @@ impl QuantumTrustChain {
                     ..
                 } => {
                     let mut signed_opt = None;
-                    while let Some(pub_b) = self.public_bundle_queue.pop_front() {
+                    for _attempt in 0..4 {
+                        self.ensure_presig_bundles(1, 2)?;
+                        let Some(pub_b) = self.public_bundle_queue.pop_front() else {
+                            break;
+                        };
                         let shares = self.p2p_cluster.request_threshold_shares(
                             &pub_b,
                             signer_quorum,
@@ -1792,11 +2675,13 @@ impl QuantumTrustChain {
                 key_epoch: 1,
                 tx_nonce: 0,
                 locked_bond_uqtn: 0,
+                delegated_uqtn: 0,
                 unbonding_uqtn: 0,
                 unbond_unlock_height: 0,
                 liquid_uqtn: 0,
                 last_energy_epoch: 0,
                 energy_spent_in_epoch: 0,
+                guardian_account: None,
             });
         proposer_entry.liquid_uqtn = proposer_entry
             .liquid_uqtn
@@ -1827,12 +2712,16 @@ impl QuantumTrustChain {
 
         // Commit staged state atomically
         self.accounts = staged_accounts;
+        self.delegations = staged_delegations;
         self.smt_ct = staged_smt;
         self.cert_owners = staged_cert_owners;
         self.next_call_id = staged_next_call_id;
         self.pending_syscalls = newly_queued_syscalls;
         self.total_liquid_and_locked_supply_uqtn = new_total_supply;
         self.cumulative_burned_uqtn = new_cum_burned;
+        self.cumulative_fiat_sponsor_burned_uqtn = self
+            .cumulative_fiat_sponsor_burned_uqtn
+            .saturating_add(total_sponsor_burns_uqtn);
         for rec in &delivered_receipts {
             let cid = match rec {
                 ThresholdSyscallReceipt::VetKdDerived { call_id, .. }
@@ -1918,6 +2807,8 @@ impl QuantumTrustChain {
             fast_plane_finality_sig,
             delivered_receipts,
         };
+        self.last_block_header_hash = blk.header_hash();
+        self.block_summaries.push(blk.to_summary(format!("passkey-txs:{}", blk.tx_count)));
         self.finalized_chain.push(blk.clone());
         Ok(blk)
     }

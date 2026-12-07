@@ -1,0 +1,141 @@
+//! Zero-dependency exact UTC clock & ASN.1 / RFC 3339 formatting utilities (`v0.4.0`).
+//!
+//! Uses `std::time::SystemTime` and Howard Hinnant's proleptic Gregorian `civil_from_days`
+//! formula (exact across all leap years including 2000, 2028, 2100, up to year 9999).
+//! Eliminates all hardcoded v0.3.0 certificate/CRL/ARI timestamps.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const SECS_PER_HOUR: i64 = 3_600;
+pub const SECS_PER_DAY: i64 = 86_400;
+/// Backdate `notBefore` by 5 minutes to tolerate client clock skew (CA/B BR convention).
+pub const CLOCK_SKEW_BACKDATE_SECS: i64 = 300;
+/// Default leaf certificate validity (`90` days, strictly `<= 100`-day Chrome 2027 cap).
+pub const DEFAULT_LEAF_VALIDITY_DAYS: i64 = 90;
+/// Short-lived Chrome CQRP / MTC leaf certificate validity (`7` days).
+pub const SHORTLIVED_LEAF_VALIDITY_DAYS: i64 = 7;
+
+/// Returns current UNIX timestamp in whole UTC seconds.
+pub fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Converts days since `1970-01-01` to `(year, month 1..=12, day 1..=31)`.
+/// Reference: Howard Hinnant, "chrono-Compatible Low-Level Date Algorithms".
+pub const fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let year = y + if m <= 2 { 1 } else { 0 };
+    (year, m as u32, d as u32)
+}
+
+/// Breaks a UNIX timestamp (seconds) into `(year, month, day, hour, minute, second)` in UTC.
+pub const fn utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = unix_secs.div_euclid(SECS_PER_DAY);
+    let rem = unix_secs.rem_euclid(SECS_PER_DAY) as u32;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+    let second = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    (year, month, day, hour, minute, second)
+}
+
+/// Formats a UNIX UTC timestamp per **RFC 5280 §4.1.2.5**:
+/// - `1950 <= year <= 2049` → 13-char `YYMMDDHHMMSSZ` (`UTCTime`)
+/// - `year >= 2050` (or `< 1950`) → 15-char `YYYYMMDDHHMMSSZ` (`GeneralizedTime`)
+pub fn format_x509_time_from_unix(unix_secs: u64) -> String {
+    let (year, month, day, hour, minute, second) = utc_components(unix_secs as i64);
+    if (1950..=2049).contains(&year) {
+        format!(
+            "{:02}{:02}{:02}{:02}{:02}{:02}Z",
+            year % 100,
+            month,
+            day,
+            hour,
+            minute,
+            second
+        )
+    } else {
+        format!(
+            "{:04}{:02}{:02}{:02}{:02}{:02}Z",
+            year, month, day, hour, minute, second
+        )
+    }
+}
+
+/// Formats a UNIX UTC timestamp as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_rfc3339_from_unix(unix_secs: u64) -> String {
+    let (year, month, day, hour, minute, second) = utc_components(unix_secs as i64);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, month, day, hour, minute, second
+    )
+}
+
+/// Current UTC timestamp formatted for X.509 (`UTCTime` or `GeneralizedTime`).
+pub fn x509_now_utc() -> String {
+    format_x509_time_from_unix(unix_now_secs())
+}
+
+/// Current UTC timestamp shifted by `delta_secs` formatted for X.509.
+pub fn x509_offset_secs_utc(delta_secs: i64) -> String {
+    let shifted = (unix_now_secs() as i64).saturating_add(delta_secs).max(0) as u64;
+    format_x509_time_from_unix(shifted)
+}
+
+/// Current UTC timestamp shifted by `delta_days` formatted for X.509.
+pub fn x509_offset_days_utc(delta_days: i64) -> String {
+    x509_offset_secs_utc(delta_days.saturating_mul(SECS_PER_DAY))
+}
+
+/// Computes `(not_before_unix, not_after_unix, not_before_x509, not_after_x509)` for a certificate
+/// of `validity_days` backdated by `CLOCK_SKEW_BACKDATE_SECS` (5 min) while guaranteeing
+/// `not_after - not_before == validity_days * 86400` strictly (never exceeding the Chrome cap!).
+pub fn leaf_validity_window(validity_days: i64) -> (u64, u64, String, String) {
+    let now = unix_now_secs() as i64;
+    let not_before = (now - CLOCK_SKEW_BACKDATE_SECS).max(0) as u64;
+    let span = (validity_days.max(1) * SECS_PER_DAY) as u64;
+    let not_after = not_before.saturating_add(span);
+    (
+        not_before,
+        not_after,
+        format_x509_time_from_unix(not_before),
+        format_x509_time_from_unix(not_after),
+    )
+}
+
+/// Computes a dynamic **RFC 9773 ACME Renewal Information (ARI)** `suggestedWindow` `(start, end)`:
+/// - If `is_revoked`: immediate renewal window `[now, now + 1h]`.
+/// - Otherwise: centered at 2/3 of certificate lifetime, width = `min(24h, lifetime / 12)`.
+pub fn compute_ari_window_rfc3339(
+    not_before_unix: u64,
+    not_after_unix: u64,
+    is_revoked: bool,
+) -> (String, String) {
+    let now = unix_now_secs();
+    if is_revoked || not_after_unix <= not_before_unix {
+        return (
+            format_rfc3339_from_unix(now),
+            format_rfc3339_from_unix(now.saturating_add(SECS_PER_HOUR as u64)),
+        );
+    }
+    let lifetime = not_after_unix - not_before_unix;
+    let center = not_before_unix + (lifetime * 2) / 3;
+    let half_width = (lifetime / 24).clamp(1_800, 24 * 3_600);
+    let start = center.saturating_sub(half_width);
+    let end = (center.saturating_add(half_width)).min(not_after_unix);
+    (
+        format_rfc3339_from_unix(start),
+        format_rfc3339_from_unix(end),
+    )
+}

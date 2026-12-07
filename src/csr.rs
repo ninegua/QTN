@@ -96,6 +96,7 @@ pub struct VerifiedPkcs10Csr {
     pub subject_pk: [u8; PK_BYTES],
     pub dns_sans: Vec<String>,
     pub email_sans: Vec<String>,
+    pub uri_sans: Vec<String>,
 }
 
 fn verify_mldsa65_alg_id(seq_content: &[u8]) -> Result<(), String> {
@@ -148,9 +149,12 @@ fn parse_x500_name(name_seq: &[u8]) -> Result<DistinguishedName, String> {
     })
 }
 
-fn parse_csr_attributes(attr_content: &[u8]) -> Result<(Vec<String>, Vec<String>), String> {
+fn parse_csr_attributes(
+    attr_content: &[u8],
+) -> Result<(Vec<String>, Vec<String>, Vec<String>), String> {
     let mut dns_sans = Vec::new();
     let mut email_sans = Vec::new();
+    let mut uri_sans = Vec::new();
     let mut r = DerReader::new(attr_content);
 
     while !r.is_empty() {
@@ -195,12 +199,18 @@ fn parse_csr_attributes(attr_content: &[u8]) -> Result<(Vec<String>, Vec<String>
                                 .map_err(|_| "invalid IA5String email SAN")?
                                 .to_string(),
                         );
+                    } else if gn_tag == 0x86 {
+                        uri_sans.push(
+                            std::str::from_utf8(gn_val)
+                                .map_err(|_| "invalid IA5String URI SAN")?
+                                .to_string(),
+                        );
                     }
                 }
             }
         }
     }
-    Ok((dns_sans, email_sans))
+    Ok((dns_sans, email_sans, uri_sans))
 }
 
 /// Parses an ASN.1 DER PKCS#10 `CertificationRequest` and cryptographically verifies the
@@ -251,12 +261,14 @@ pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr,
 
     let mut dns_sans = Vec::new();
     let mut email_sans = Vec::new();
+    let mut uri_sans = Vec::new();
     if !cr.is_empty() {
         let (attr_tag, attr_val, _) = cr.next_tlv()?;
         if attr_tag == 0xA0 {
-            let (d, e) = parse_csr_attributes(attr_val)?;
+            let (d, e, u) = parse_csr_attributes(attr_val)?;
             dns_sans = d;
             email_sans = e;
+            uri_sans = u;
         } else {
             return Err(format!("unexpected CSR attribute tag 0x{:02X}", attr_tag));
         }
@@ -278,6 +290,7 @@ pub fn parse_and_verify_mldsa65_csr(csr_der: &[u8]) -> Result<VerifiedPkcs10Csr,
         subject_pk,
         dns_sans,
         email_sans,
+        uri_sans,
     })
 }
 
