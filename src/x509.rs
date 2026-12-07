@@ -226,10 +226,16 @@ impl DistinguishedName {
 /// Strict X.509 certificate profiles aligned with Chrome Root Program EKU isolation
 /// (Track A public TLS uses pure `serverAuth`; Track B sovereign workloads may select
 /// `EndEntityTlsClient` or `EndEntityMtlsDual` with optional URI/SPIFFE SANs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, cbor2::Cbor)]
 pub enum CertProfile {
-    RootCa { path_len: u8 },
-    IntermediateCa { path_len: u8 },
+    RootCa {
+        #[cbor(key = 1)]
+        path_len: u8,
+    },
+    IntermediateCa {
+        #[cbor(key = 1)]
+        path_len: u8,
+    },
     /// Dedicated public TLS server authentication profile (pure `id-kp-serverAuth` EKU).
     EndEntityTlsServer,
     /// Dedicated TLS client / workload authentication profile (pure `id-kp-clientAuth` EKU).

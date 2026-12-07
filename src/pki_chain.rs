@@ -27,10 +27,12 @@ use crate::x509::{
     build_tbs_crl_der, compute_ski_20, encode_spki_ml_dsa_65, generate_random_serial_16,
     CertProfile, DistinguishedName, RevokedEntry, TbsCertParams,
 };
+use cbor2::Cbor;
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
+use serde_bytes::{ByteArray, ByteBuf};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,14 +42,20 @@ pub const DEFAULT_PUBLIC_ICA_URL: &str = "https://pki.quantumtrust.network/ica.p
 const DACME_ATT_CTX: &[u8] = b"qtn-dacme-chain-attest-v3";
 
 /// Multi-vantage `dACME` domain validation attestation signed by validator `validator_id`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct DAcmeReplicaAttestation {
+    #[cbor(key = 1)]
     pub validator_id: NodeId,
+    #[cbor(key = 2)]
     pub domain: String,
+    #[cbor(key = 3)]
     pub caa_authorized: bool,
+    #[cbor(key = 4)]
     pub challenge_verified: bool,
-    pub spki_sha256: Hash256,
-    pub signature: Vec<u8>,
+    #[cbor(key = 5)]
+    pub spki_sha256: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub signature: ByteBuf,
 }
 
 impl DAcmeReplicaAttestation {
@@ -59,7 +67,7 @@ impl DAcmeReplicaAttestation {
         buf.extend_from_slice(self.domain.as_bytes());
         buf.push(u8::from(self.caa_authorized));
         buf.push(u8::from(self.challenge_verified));
-        buf.extend_from_slice(&self.spki_sha256);
+        buf.extend_from_slice(&*self.spki_sha256);
         buf
     }
 
@@ -76,19 +84,21 @@ impl DAcmeReplicaAttestation {
             domain: domain.to_lowercase(),
             caa_authorized,
             challenge_verified,
-            spki_sha256,
-            signature: Vec::new(),
+            spki_sha256: ByteArray::new(spki_sha256),
+            signature: ByteBuf::new(),
         };
         let msg = att.canonical_message();
-        att.signature = validator_sk
-            .try_sign(&msg, DACME_ATT_CTX)
-            .expect("ML-DSA-65 dACME sign")
-            .to_vec();
+        att.signature = ByteBuf::from(
+            validator_sk
+                .try_sign(&msg, DACME_ATT_CTX)
+                .expect("ML-DSA-65 dACME sign")
+                .to_vec(),
+        );
         att
     }
 
     pub fn verify(&self, validator_pk_bytes: &[u8; PK_BYTES]) -> bool {
-        let Ok(sig_arr): Result<[u8; SIG_BYTES], _> = self.signature.as_slice().try_into() else {
+        let Ok(sig_arr): Result<[u8; SIG_BYTES], _> = self.signature.as_ref().try_into() else {
             return false;
         };
         let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(*validator_pk_bytes) else {
@@ -98,11 +108,15 @@ impl DAcmeReplicaAttestation {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PkiBlockHeader {
+    #[cbor(key = 1)]
     pub height: u64,
-    pub smt_ct_state_root: Hash256,
+    #[cbor(key = 2)]
+    pub smt_ct_state_root: ByteArray<32>,
+    #[cbor(key = 3)]
     pub active_certs: usize,
+    #[cbor(key = 4)]
     pub revoked_certs: usize,
 }
 
@@ -281,9 +295,9 @@ impl QuantumTrustPkiBlockchain {
             Sha256::digest(encode_spki_ml_dsa_65(&root_ca.transcript.pk_bytes)).into();
         let root_smt_key = cert_smt_key(&root_ca.ski, &root_serial);
         let root_rec = CtCertRecord {
-            serial_bytes: root_serial.clone(),
+            serial_bytes: ByteBuf::from(root_serial.clone()),
             subject_dn: root_ca.dn.display_dn(),
-            spki_sha256: root_spki_hash,
+            spki_sha256: ByteArray::new(root_spki_hash),
             logged_at_height: 1,
             updated_at_height: 1,
             expires_at_height: 1 + 10 * 365 * 43_200,
@@ -293,7 +307,7 @@ impl QuantumTrustPkiBlockchain {
         let root_proof = smt_ct.generate_proof(&root_smt_key);
         blocks.push(PkiBlockHeader {
             height: 1,
-            smt_ct_state_root: root_state_1,
+            smt_ct_state_root: ByteArray::new(root_state_1),
             active_certs: 1,
             revoked_certs: 0,
         });
@@ -328,9 +342,9 @@ impl QuantumTrustPkiBlockchain {
             Sha256::digest(encode_spki_ml_dsa_65(&ica_apac.transcript.pk_bytes)).into();
         let ica_smt_key = cert_smt_key(&root_ca.ski, &ica_serial);
         let ica_rec = CtCertRecord {
-            serial_bytes: ica_serial.clone(),
+            serial_bytes: ByteBuf::from(ica_serial.clone()),
             subject_dn: ica_apac.dn.display_dn(),
-            spki_sha256: ica_spki_hash,
+            spki_sha256: ByteArray::new(ica_spki_hash),
             logged_at_height: 2,
             updated_at_height: 2,
             expires_at_height: 2 + 5 * 365 * 43_200,
@@ -340,7 +354,7 @@ impl QuantumTrustPkiBlockchain {
         let ica_proof = smt_ct.generate_proof(&ica_smt_key);
         blocks.push(PkiBlockHeader {
             height: 2,
-            smt_ct_state_root: root_state_2,
+            smt_ct_state_root: ByteArray::new(root_state_2),
             active_certs: 2,
             revoked_certs: 0,
         });
@@ -450,9 +464,9 @@ impl QuantumTrustPkiBlockchain {
         let expires_at = logged_at + DEFAULT_LEAF_VALIDITY_BLOCKS;
         let smt_key = cert_smt_key(&self.ica_apac.ski, &serial_be);
         let rec = CtCertRecord {
-            serial_bytes: serial_be.clone(),
+            serial_bytes: ByteBuf::from(serial_be.clone()),
             subject_dn: subject_dn.display_dn(),
-            spki_sha256,
+            spki_sha256: ByteArray::new(spki_sha256),
             logged_at_height: logged_at,
             updated_at_height: logged_at,
             expires_at_height: expires_at,
@@ -470,7 +484,7 @@ impl QuantumTrustPkiBlockchain {
         let revoked = self.smt_ct.records.len() - active;
         self.blocks.push(PkiBlockHeader {
             height: logged_at,
-            smt_ct_state_root: state_root,
+            smt_ct_state_root: ByteArray::new(state_root),
             active_certs: active,
             revoked_certs: revoked,
         });
@@ -544,7 +558,7 @@ impl QuantumTrustPkiBlockchain {
         let revoked_count = self.smt_ct.records.len() - active;
         self.blocks.push(PkiBlockHeader {
             height: self.height,
-            smt_ct_state_root: state_root,
+            smt_ct_state_root: ByteArray::new(state_root),
             active_certs: active,
             revoked_certs: revoked_count,
         });
@@ -559,7 +573,7 @@ impl QuantumTrustPkiBlockchain {
                     .cloned()
                     .unwrap_or_else(|| revocation_utc.to_string());
                 revoked_entries.push(RevokedEntry {
-                    serial_be: rec.serial_bytes.clone(),
+                    serial_be: rec.serial_bytes.to_vec(),
                     revocation_utc: orig_date,
                     reason_code: rc,
                 });

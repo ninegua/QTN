@@ -32,12 +32,14 @@ use crate::ring::{os_seeded_rng, Poly, K, L, PK_BYTES, Q, SIG_BYTES, W1_BYTES};
 use crate::shamir::{validate_signer_set, NodeId};
 use crate::signer::{replica_create_sig_share_bundle, SlotMaskOpening, ThresholdSigShareBundle};
 use crate::stash::{PreSignatureBundlePublic, ReplicaNonceBundleShare};
+use cbor2::Cbor;
 use cose2::{iana as cose_iana, Error as CoseError, Label as CoseLabel, Sign1Message};
 use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
+use serde_bytes::ByteBuf;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -88,10 +90,13 @@ fn wire_arr_to_poly<const N: usize>(arr: &[WirePoly; N]) -> Result<[Poly; N], St
     Ok(core::array::from_fn(|i| tmp[i]))
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Cbor)]
 pub struct WireNonceShare {
+    #[cbor(key = 1)]
     pub bundle_id: u64,
+    #[cbor(key = 2)]
     pub y_shares: Vec<[WirePoly; L]>,
+    #[cbor(key = 3)]
     pub y_blinds: Vec<[WirePoly; K]>,
 }
 
@@ -134,11 +139,14 @@ impl WireNonceShare {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Cbor)]
 pub struct WirePublicBundle {
+    #[cbor(key = 1)]
     pub bundle_id: u64,
+    #[cbor(key = 2)]
     pub bundle_width: usize,
-    pub slots_w1_encoded: Vec<Vec<u8>>,
+    #[cbor(key = 3)]
+    pub slots_w1_encoded: Vec<ByteBuf>,
 }
 
 impl From<&PreSignatureBundlePublic> for WirePublicBundle {
@@ -146,16 +154,24 @@ impl From<&PreSignatureBundlePublic> for WirePublicBundle {
         Self {
             bundle_id: b.bundle_id,
             bundle_width: b.bundle_width,
-            slots_w1_encoded: b.slots_w1_encoded.iter().map(|a| a.to_vec()).collect(),
+            slots_w1_encoded: b
+                .slots_w1_encoded
+                .iter()
+                .map(|a| ByteBuf::from(a.to_vec()))
+                .collect(),
         }
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Cbor)]
 pub struct WireSigShareBundle {
+    #[cbor(key = 1)]
     pub node_id: NodeId,
+    #[cbor(key = 2)]
     pub bundle_id: u64,
+    #[cbor(key = 3)]
     pub masked_z_shares: Vec<[WirePoly; L]>,
+    #[cbor(key = 4)]
     pub masked_blind_shares: Vec<[WirePoly; K]>,
 }
 
@@ -200,12 +216,17 @@ impl WireSigShareBundle {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Cbor)]
 pub struct WireSlotMaskOpening {
+    #[cbor(key = 1)]
     pub node_id: NodeId,
+    #[cbor(key = 2)]
     pub bundle_id: u64,
+    #[cbor(key = 3)]
     pub slot_idx: usize,
+    #[cbor(key = 4)]
     pub mask_z: [WirePoly; L],
+    #[cbor(key = 5)]
     pub mask_b: [WirePoly; K],
 }
 
@@ -221,25 +242,39 @@ impl WireSlotMaskOpening {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct SignedNodeAcmeAttestation {
+    #[cbor(key = 1)]
     pub node_id: NodeId,
+    #[cbor(key = 2)]
     pub order_id: String,
+    #[cbor(key = 3)]
     pub domain: String,
+    #[cbor(key = 4)]
     pub verified_key_auth: String,
+    #[cbor(key = 5)]
     pub node_sig_hex: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Cbor)]
 pub struct NodeHealthInfo {
+    #[cbor(key = 1)]
     pub node_id: NodeId,
+    #[cbor(key = 2)]
     pub listen_addr: String,
+    #[cbor(key = 3)]
     pub generation: u64,
+    #[cbor(key = 4)]
     pub available_bundles: usize,
+    #[cbor(key = 5)]
     pub consumed_bundles: usize,
+    #[cbor(key = 6)]
     pub persistent_tombstone_wal: bool,
+    #[cbor(key = 7)]
     pub rpc_auth_enforced: bool,
+    #[cbor(key = 8)]
     pub vetkd_enabled: bool,
+    #[cbor(key = 9)]
     pub vetkd_derivations: u64,
 }
 
@@ -290,11 +325,13 @@ impl cose2::Verifier for MlDsa65CoseVerifier<'_> {
 
 /// RFC 9052 / RFC 9964 `COSE_Sign1` (`alg = -49` `ML-DSA-65`) envelope authenticating every
 /// binary CBOR P2P RPC request against the coordinator's pinned `ML-DSA-65` public key.
-#[derive(Serialize, Deserialize)]
+#[derive(Cbor)]
 pub struct AuthenticatedP2pRpcEnvelope {
+    #[cbor(key = 1)]
     pub rpc_nonce: u64,
     /// Tagged `COSE_Sign1` bytes wrapping the canonical CBOR-encoded `P2pRpcRequest`.
-    pub cose_sign1_bytes: Vec<u8>,
+    #[cbor(key = 2)]
+    pub cose_sign1_bytes: ByteBuf,
 }
 
 impl AuthenticatedP2pRpcEnvelope {
@@ -323,7 +360,7 @@ impl AuthenticatedP2pRpcEnvelope {
             .map_err(|e| format!("COSE_Sign1 encode failed: {}", e))?;
         Ok(Self {
             rpc_nonce,
-            cose_sign1_bytes,
+            cose_sign1_bytes: ByteBuf::from(cose_sign1_bytes),
         })
     }
 
@@ -346,43 +383,65 @@ fn default_allow_loopback() -> bool {
     true
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Cbor)]
 pub enum P2pRpcRequest {
     ProvisionNonceShare(WireNonceShare),
     VerifyHttp01 {
+        #[cbor(key = 1)]
         order_id: String,
+        #[cbor(key = 2)]
         domain: String,
         /// Explicit `"host:port"` socket address OR `"AUTO_DNS"` to resolve `(domain, 80)` via DNS.
+        #[cbor(key = 3)]
         http_target_addr: String,
+        #[cbor(key = 4)]
         token: String,
+        #[cbor(key = 5)]
         expected_key_auth: String,
+        #[cbor(key = 6)]
         #[serde(default = "default_allow_loopback")]
         allow_loopback: bool,
     },
     /// RFC 8555 §8.4 DNS-01 challenge (`_acme-challenge.<base_domain>` TXT == `b64url(SHA256(keyAuth))`).
     /// Supports wildcard identifiers (`*.example.com`).
     VerifyDns01 {
+        #[cbor(key = 1)]
         order_id: String,
+        #[cbor(key = 2)]
         domain: String,
+        #[cbor(key = 7)]
         resolver_addr: String,
+        #[cbor(key = 8)]
         expected_txt_digest: String,
     },
     SignThresholdTbs {
+        #[cbor(key = 9)]
         pub_bundle: WirePublicBundle,
+        #[cbor(key = 10)]
         signer_set: Vec<NodeId>,
-        tbs_der: Vec<u8>,
+        #[cbor(key = 11)]
+        tbs_der: ByteBuf,
     },
     OpenDisputedSlotMask {
+        #[cbor(key = 12)]
         bundle_id: u64,
+        #[cbor(key = 13)]
         slot_idx: usize,
+        #[cbor(key = 10)]
         signer_set: Vec<NodeId>,
     },
     DeriveEncryptedVetKdShare {
+        #[cbor(key = 14)]
         session_id: u64,
+        #[cbor(key = 15)]
         enforced_scope: String,
+        #[cbor(key = 16)]
         enforced_identity: String,
+        #[cbor(key = 10)]
         signer_set: Vec<NodeId>,
+        #[cbor(key = 17)]
         ciphertext: PqVetKdCiphertext,
+        #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
     },
     GetHealth,
@@ -1002,7 +1061,7 @@ pub fn spawn_replica_tcp_daemon_on(
                             .slots_w1_encoded
                             .iter()
                             .map(|w| {
-                                w.as_slice()
+                                w.as_ref()
                                     .try_into()
                                     .map_err(|_| "invalid w1 slot length (expected 768 B)".into())
                             })
@@ -1406,7 +1465,7 @@ impl NetworkedP2pCluster {
                 let req = P2pRpcRequest::SignThresholdTbs {
                     pub_bundle: wire_pub.clone(),
                     signer_set: signer_set.to_vec(),
-                    tbs_der: tbs_der.to_vec(),
+                    tbs_der: ByteBuf::from(tbs_der.to_vec()),
                 };
                 match call_p2p_rpc(addr, &self.coordinator_sk_bytes, self.alloc_nonce(), &req)? {
                     P2pRpcResponse::ThresholdSigShare(w) => {

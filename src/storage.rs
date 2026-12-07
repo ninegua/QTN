@@ -14,8 +14,11 @@
 //! > keys across restarts. Production mainnet deployments MUST isolate each validator's key share
 //! > on separate machines / FIPS 140-3 Level 3 HSMs.
 
+use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec, StableCodec};
+use cbor2::Cbor;
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
+use serde_bytes::ByteArray;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,16 +26,19 @@ use zeroize::Zeroize;
 
 pub const STORAGE_SCHEMA_VERSION: u32 = 5;
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct DevnetKeystoreFile {
+    #[cbor(key = 1)]
     pub schema_version: u32,
+    #[cbor(key = 2)]
     pub warning: String,
-    pub genesis_seed: [u8; 32],
+    #[cbor(key = 3)]
+    pub genesis_seed: ByteArray<32>,
 }
 
 impl Drop for DevnetKeystoreFile {
     fn drop(&mut self) {
-        self.genesis_seed.zeroize();
+        (*self.genesis_seed).zeroize();
     }
 }
 
@@ -85,6 +91,31 @@ pub fn load_cbor_if_exists<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<
     Ok(Some(val))
 }
 
+/// Encodes `value` via its compact [`StableCodec::Repr`] into canonical RFC 8949 CBOR
+/// (`cbor2`) and atomically persists it to `path`.
+#[inline(never)]
+pub fn save_compact_cbor_atomic<T: StableCodec>(
+    path: &Path,
+    value: &T,
+    restrictive_mode: bool,
+) -> Result<(), String> {
+    let bytes = to_canonical_compact_vec(value)
+        .map_err(|e| format!("compact CBOR encode {}: {}", path.display(), e))?;
+    atomic_write_bytes(path, &bytes, restrictive_mode)
+}
+
+/// Reads and decodes a compact [`StableCodec`] CBOR file if it exists; returns `Ok(None)` if not found.
+#[inline(never)]
+pub fn load_compact_cbor_if_exists<T: StableCodec>(path: &Path) -> Result<Option<T>, String> {
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|e| format!("read {}: {}", path.display(), e))?;
+    let val = from_compact_slice(&bytes)
+        .map_err(|e| format!("compact CBOR decode {}: {}", path.display(), e))?;
+    Ok(Some(val))
+}
+
 /// Loads or initializes `<data_dir>/devnet_keys.cbor` (`0o600` on Unix) and ensures
 /// `<data_dir>/wal/` exists. Returns `(genesis_seed, was_created_fresh)`.
 pub fn load_or_create_devnet_seed(
@@ -94,23 +125,23 @@ pub fn load_or_create_devnet_seed(
     fs::create_dir_all(data_dir.join("wal"))
         .map_err(|e| format!("create wal dir in {}: {}", data_dir.display(), e))?;
     let key_path = data_dir.join("devnet_keys.cbor");
-    if let Some(existing) = load_cbor_if_exists::<DevnetKeystoreFile>(&key_path)? {
+    if let Some(existing) = load_compact_cbor_if_exists::<DevnetKeystoreFile>(&key_path)? {
         if existing.schema_version != STORAGE_SCHEMA_VERSION {
             return Err(format!(
                 "unsupported devnet_keys.cbor schema_version {} (expected {})",
                 existing.schema_version, STORAGE_SCHEMA_VERSION
             ));
         }
-        return Ok((existing.genesis_seed, false));
+        return Ok((existing.genesis_seed.into_array(), false));
     }
     let mut seed = [0u8; 32];
     rng.fill(&mut seed);
     let file = DevnetKeystoreFile {
         schema_version: STORAGE_SCHEMA_VERSION,
         warning: "SINGLE-HOST DEVNET KEYSTORE ONLY — NOT FOR PRODUCTION OR REAL FUNDS".into(),
-        genesis_seed: seed,
+        genesis_seed: ByteArray::new(seed),
     };
-    save_cbor_atomic(&key_path, &file, true)?;
+    save_compact_cbor_atomic(&key_path, &file, true)?;
     Ok((seed, true))
 }
 

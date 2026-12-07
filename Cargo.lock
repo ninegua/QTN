@@ -478,6 +478,7 @@ dependencies = [
  "rand_chacha",
  "rayon",
  "serde",
+ "serde_bytes",
  "serde_json",
  "sha2 0.11.3",
  "sha3 0.12.0",

@@ -60,6 +60,7 @@ use crate::x509::{
     assemble_x509_certificate_der, build_tbs_certificate_der, encode_spki_ml_dsa_65,
     generate_random_serial_16, CertProfile, DistinguishedName, TbsCertParams,
 };
+use cbor2::Cbor;
 use cose2::{iana as cose_iana, Error as CoseError, Key as CoseKey, Label as CoseLabel, Sign1Message};
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer as FipsSigner, Verifier as FipsVerifier};
@@ -70,26 +71,12 @@ use p256::ecdsa::{
 use p256::EncodedPoint;
 use rand_chacha::ChaCha20Rng;
 use serde::{Deserialize, Serialize};
+use serde_bytes::{ByteArray, ByteBuf};
 use sha2::Sha256;
 use sha3::Sha3_256;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub const DEFAULT_CHAIN_ID: &str = "qtn-sovereign-devnet-5";
-
-mod serde_pk_bytes {
-    use crate::ring::PK_BYTES;
-    use serde::{Deserializer, Serializer};
-
-    pub fn serialize<S: Serializer>(pk: &[u8; PK_BYTES], s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_bytes(pk)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; PK_BYTES], D::Error> {
-        let v: Vec<u8> = serde::Deserialize::deserialize(d)?;
-        v.try_into()
-            .map_err(|_| serde::de::Error::custom("expected 1952-byte ML-DSA-65 public key"))
-    }
-}
 
 /// Fixed-point token precision: `1 QTN = 1_000_000 micro-QTN (uQTN)`.
 pub const MICRO_QTN: u64 = 1_000_000;
@@ -148,13 +135,16 @@ pub enum CosePasskeyAlg {
     MlDsa65PostQuantum = -49,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PasskeyCredential {
+    #[cbor(key = 1)]
     pub cred_id: String,
+    #[cbor(key = 2)]
     pub alg: CosePasskeyAlg,
     /// `MlDsa65PostQuantum`: exact 1,952 B FIPS 204 PK.
     /// `Es256Classical`: canonical 33 B compressed SEC1 encoded NIST P-256 verifying key (`0x02`/`0x03`).
-    pub public_key_bytes: Vec<u8>,
+    #[cbor(key = 3)]
+    pub public_key_bytes: ByteBuf,
 }
 
 impl PasskeyCredential {
@@ -172,7 +162,7 @@ impl PasskeyCredential {
                 key.set_kty(cose_iana::KeyTypeAKP);
                 key.set_alg(cose_iana::AlgorithmML_DSA_65);
                 key.0
-                    .insert(cose_iana::AKPKeyParameterPub, self.public_key_bytes.clone());
+                    .insert(cose_iana::AKPKeyParameterPub, self.public_key_bytes.to_vec());
             }
             CosePasskeyAlg::Es256Classical => {
                 let vk = P256VerifyingKey::from_sec1_bytes(&self.public_key_bytes)
@@ -226,7 +216,7 @@ impl PasskeyCredential {
             Ok(Self {
                 cred_id,
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                public_key_bytes: pk_arr.to_vec(),
+                public_key_bytes: ByteBuf::from(pk_arr.to_vec()),
             })
         } else if kty == CoseLabel::Int(cose_iana::KeyTypeEC2)
             && alg == CoseLabel::Int(cose_iana::AlgorithmES256)
@@ -257,7 +247,7 @@ impl PasskeyCredential {
             Ok(Self {
                 cred_id,
                 alg: CosePasskeyAlg::Es256Classical,
-                public_key_bytes: vk.to_encoded_point(true).as_bytes().to_vec(),
+                public_key_bytes: ByteBuf::from(vk.to_encoded_point(true).as_bytes().to_vec()),
             })
         } else {
             Err("unsupported COSE_Key (kty, alg) combination".into())
@@ -267,31 +257,44 @@ impl PasskeyCredential {
 
 /// Unified On-Chain Account Abstraction State with Irreversible Quantum Ratchet (`pq_lock`),
 /// Proportional Weighted `Quota` Energy, and 14-Day Unbonding Queue.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AccountState {
+    #[cbor(key = 1)]
     pub account_id: AccountId,
+    #[cbor(key = 2)]
     pub credentials: BTreeMap<String, PasskeyCredential>,
     /// Once `true`, classical `COSE -7 (ES256)` Passkeys are permanently barred from **ALL** txs
     /// and ACME v2 requests!
+    #[cbor(key = 3)]
     pub pq_lock: bool,
+    #[cbor(key = 4)]
     pub key_epoch: u64,
+    #[cbor(key = 5)]
     pub tx_nonce: u64,
     /// Active self-bonded stake earning proportional energy points each 24h epoch.
+    #[cbor(key = 6)]
     pub locked_bond_uqtn: u64,
     /// Active stake delegated to L1 PoS-BFT validators (earns staking yield, 14-day unbond cooldown).
+    #[cbor(key = 7)]
     #[serde(default)]
     pub delegated_uqtn: u64,
     /// Stake currently cooling down for 14 days (earns ZERO energy).
+    #[cbor(key = 8)]
     pub unbonding_uqtn: u64,
+    #[cbor(key = 9)]
     pub unbond_unlock_height: u64,
     /// Transferable, accumulable `QTN` balance.
+    #[cbor(key = 10)]
     pub liquid_uqtn: u64,
     /// Epoch index (`height / QUOTA_EPOCH_BLOCKS`) of `energy_spent_in_epoch`.
+    #[cbor(key = 11)]
     pub last_energy_epoch: u64,
     /// Weighted energy points already consumed in `last_energy_epoch`.
+    #[cbor(key = 12)]
     pub energy_spent_in_epoch: u64,
     /// Optional recovery guardian account (protects `pq_lock` users against sole-device loss).
-    #[serde(default)]
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardian_account: Option<AccountId>,
 }
 
@@ -365,18 +368,24 @@ impl AccountState {
 
 /// First-class On-Chain System Primitives (`sys::qtn`).
 /// Calling module scope (`caller_module_id`) is kernel-injected — never user-spoofable.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum SystemPrimitivePayload {
     /// Adds/rotates a Passkey credential or irreversibly enables `pq_lock`.
     RotateOrAddPasskey {
+        #[cbor(key = 1)]
         new_cred: PasskeyCredential,
+        #[cbor(key = 2)]
         enable_pq_lock: bool,
     },
     /// Revokes a lost/compromised Passkey credential (refuses to remove the last credential, or the
     /// last `COSE -49 ML-DSA-65` credential when `pq_lock == true`).
-    RevokePasskey { cred_id: String },
+    RevokePasskey {
+        #[cbor(key = 3)]
+        cred_id: String,
+    },
     /// Configures or clears an optional recovery guardian account.
     SetGuardianRecovery {
+        #[cbor(key = 4)]
         guardian_account: Option<AccountId>,
     },
     /// Opens and funds a brand-new unified account directly from `sender`'s liquid balance
@@ -388,70 +397,109 @@ pub enum SystemPrimitivePayload {
     /// 3. `!new_account_id.is_system_reserved()` (`> u32::MAX`) and not already occupied.
     /// 4. Mandatory RFC 9052 `COSE_Sign1` Proof-of-Possession (`initial_pop`) signed by `initial_cred`.
     RegisterAccount {
+        #[cbor(key = 5)]
         new_account_id: AccountId,
+        #[cbor(key = 6)]
         initial_cred: PasskeyCredential,
+        #[cbor(key = 7)]
         #[serde(with = "serde_u128_nonce")]
         derivation_nonce: u128,
-        initial_pop: Vec<u8>,
+        #[cbor(key = 8)]
+        initial_pop: ByteBuf,
+        #[cbor(key = 9)]
         pq_lock: bool,
+        #[cbor(key = 10)]
         initial_bond_uqtn: u64,
+        #[cbor(key = 11)]
         initial_liquid_uqtn: u64,
     },
     /// Transfers liquid `QTN` tokens.
-    TransferQtn { to: AccountId, amount_uqtn: u64 },
+    TransferQtn {
+        #[cbor(key = 12)]
+        to: AccountId,
+        #[cbor(key = 13)]
+        amount_uqtn: u64,
+    },
     /// Moves liquid `QTN` into bonded stake (`locked_bond_uqtn`), immediately increasing
     /// proportional `Quota` energy (`2 pt / QTN / 24h epoch`).
-    BondStake { amount_uqtn: u64 },
+    BondStake {
+        #[cbor(key = 13)]
+        amount_uqtn: u64,
+    },
     /// Delegates liquid `QTN` to an L1 PoS-BFT validator account.
     DelegateStake {
+        #[cbor(key = 14)]
         validator_account: AccountId,
+        #[cbor(key = 13)]
         amount_uqtn: u64,
     },
     /// Undelegates stake from a validator into the 14-day unbonding cooldown queue.
     UndelegateStake {
+        #[cbor(key = 14)]
         validator_account: AccountId,
+        #[cbor(key = 13)]
         amount_uqtn: u64,
     },
     /// Initiates refundable bond withdrawal (enters 14-day cooldown; stops earning energy immediately).
-    InitiateUnbond { amount_uqtn: u64 },
+    InitiateUnbond {
+        #[cbor(key = 13)]
+        amount_uqtn: u64,
+    },
     /// Claims cooled-down unbonded `QTN` once `height >= unbond_unlock_height`.
     ClaimUnbonded,
     /// Web2 fiat/USDC sponsor buyback-and-burn transaction permanently burning `amount_uqtn`.
     SponsorEabFeeBurn {
+        #[cbor(key = 15)]
         sponsor_ref: String,
+        #[cbor(key = 13)]
         amount_uqtn: u64,
     },
     /// Invokes `sys::pq_vetkd_derive` scoped to `"sys:vetkd::dmsg-vault"` (requires valid ZK proof).
     CallAppVaultDerive {
+        #[cbor(key = 16)]
         identity_suffix: String,
+        #[cbor(key = 17)]
         ciphertext: PqVetKdCiphertext,
+        #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
     },
     /// Invokes `sys::pq_vetkd_derive` scoped to `"sys:vetkd::timelock-seal"` if `height >= unlock_height`.
     CallTimelockDerive {
+        #[cbor(key = 19)]
         unlock_height: u64,
+        #[cbor(key = 17)]
         ciphertext: PqVetKdCiphertext,
+        #[cbor(key = 18)]
         tpk: PqTransportPublicKey,
     },
     /// Registers a native or CQRP MTC leaf entry in the Sparse Merkle CT tree (`<= 100-day` expiry).
     RegisterMtcCert {
+        #[cbor(key = 20)]
         root_track: RootTrack,
+        #[cbor(key = 21)]
         identity_uri: String,
-        spki_sha256: Hash256,
+        #[cbor(key = 22)]
+        spki_sha256: ByteArray<32>,
     },
     /// High-priority emergency certificate revocation (caller must own the certificate).
     RevokeCert {
-        serial_be: Vec<u8>,
+        #[cbor(key = 23)]
+        serial_be: ByteBuf,
+        #[cbor(key = 24)]
         reason_code: u8,
+        #[cbor(key = 25)]
         revocation_utc: String,
     },
     /// Queues post-finality `9-of-13` `ML-DSA-65` X.509 signing (REQUIRES `>= threshold` verified
     /// `dACME` validator signatures for EVERY DNS SAN!).
     RequestThresholdX509Cert {
+        #[cbor(key = 26)]
         common_name: String,
+        #[cbor(key = 27)]
         dns_sans: Vec<String>,
-        #[serde(with = "serde_pk_bytes")]
-        subject_pk: [u8; PK_BYTES],
+        #[cbor(key = 28)]
+        subject_pk: ByteArray<PK_BYTES>,
+        #[cbor(key = 29)]
         dacme_attestations: Vec<DAcmeReplicaAttestation>,
     },
 }
@@ -480,8 +528,8 @@ fn hash_vetkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqVetKdCiphertext, tpk: &PqTrans
         sha3::Digest::update(h, c.to_le_bytes());
     }
     hash_bytes(h, &ct.encrypted_payload);
-    sha3::Digest::update(h, ct.bchk_cca_tag);
-    sha3::Digest::update(h, ct.zk_proof.c_hash);
+    sha3::Digest::update(h, *ct.bchk_cca_tag);
+    sha3::Digest::update(h, *ct.zk_proof.c_hash);
     for vec_group in [&ct.zk_proof.t_zk, &ct.zk_proof.z_r, &ct.zk_proof.z_e] {
         sha3::Digest::update(h, (vec_group.len() as u32).to_be_bytes());
         for p in vec_group {
@@ -490,7 +538,7 @@ fn hash_vetkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqVetKdCiphertext, tpk: &PqTrans
             }
         }
     }
-    sha3::Digest::update(h, tpk.rho_tpk);
+    sha3::Digest::update(h, *tpk.rho_tpk);
     sha3::Digest::update(h, (tpk.b_tpk.len() as u32).to_be_bytes());
     for p in &tpk.b_tpk {
         for &c in &p.0 {
@@ -499,14 +547,20 @@ fn hash_vetkd_ct_and_tpk(h: &mut Sha3_256, ct: &PqVetKdCiphertext, tpk: &PqTrans
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct SignedPasskeyTx {
+    #[cbor(key = 1)]
     pub chain_id: String,
+    #[cbor(key = 2)]
     pub sender: AccountId,
+    #[cbor(key = 3)]
     pub cred_id: String,
+    #[cbor(key = 4)]
     pub nonce: u64,
+    #[cbor(key = 5)]
     pub payload: SystemPrimitivePayload,
-    pub signature: Vec<u8>,
+    #[cbor(key = 6)]
+    pub signature: ByteBuf,
 }
 
 impl SignedPasskeyTx {
@@ -630,7 +684,7 @@ impl SignedPasskeyTx {
                 sha3::Digest::update(&mut h, [0x07]);
                 sha3::Digest::update(&mut h, [*root_track as u8]);
                 hash_str(&mut h, identity_uri);
-                sha3::Digest::update(&mut h, spki_sha256);
+                sha3::Digest::update(&mut h, &**spki_sha256);
             }
             SystemPrimitivePayload::RevokeCert {
                 serial_be,
@@ -654,7 +708,7 @@ impl SignedPasskeyTx {
                 for d in dns_sans {
                     hash_str(&mut h, d);
                 }
-                sha3::Digest::update(&mut h, subject_pk);
+                sha3::Digest::update(&mut h, &**subject_pk);
                 sha3::Digest::update(&mut h, (dacme_attestations.len() as u32).to_be_bytes());
                 for att in dacme_attestations {
                     hash_bytes(&mut h, &att.canonical_message());
@@ -851,7 +905,7 @@ pub fn verify_account_registration_pop(
         CosePasskeyAlg::MlDsa65PostQuantum => {
             let pk_arr: [u8; PK_BYTES] = cred
                 .public_key_bytes
-                .as_slice()
+                .as_ref()
                 .try_into()
                 .map_err(|_| "bad ML-DSA-65 Passkey PK length (expected 1952 B)")?;
             let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|_| "bad PK")?;
@@ -911,7 +965,7 @@ pub fn sign_passkey_tx_for_chain(
         cred_id: cred_id.to_string(),
         nonce,
         payload,
-        signature: Vec::new(),
+        signature: ByteBuf::new(),
     };
     let digest = tx.signing_digest();
     let aad = tx_cose_aad(&tx.chain_id, &tx.sender, tx.nonce);
@@ -921,17 +975,19 @@ pub fn sign_passkey_tx_for_chain(
             kid: cred_id.as_bytes(),
             sk,
         };
-        tx.signature = msg
-            .sign_and_encode(&signer, Some(&aad))
-            .expect("encode COSE_Sign1 (-49)");
+        tx.signature = ByteBuf::from(
+            msg.sign_and_encode(&signer, Some(&aad))
+                .expect("encode COSE_Sign1 (-49)"),
+        );
     } else if let Some(sk) = p256_sk {
         let signer = PasskeyEs256Signer {
             kid: cred_id.as_bytes(),
             sk,
         };
-        tx.signature = msg
-            .sign_and_encode(&signer, Some(&aad))
-            .expect("encode COSE_Sign1 (-7)");
+        tx.signature = ByteBuf::from(
+            msg.sign_and_encode(&signer, Some(&aad))
+                .expect("encode COSE_Sign1 (-7)"),
+        );
     }
     tx
 }
@@ -941,24 +997,37 @@ pub fn compute_kernel_vetkd_scope(caller_module_id: &str) -> String {
     format!("sys:vetkd::{}", caller_module_id)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum QueuedThresholdSyscall {
     VetKdDerive {
+        #[cbor(key = 1)]
         call_id: u64,
+        #[cbor(key = 2)]
         enqueued_height: u64,
+        #[cbor(key = 3)]
         caller_account: AccountId,
+        #[cbor(key = 4)]
         enforced_scope: String,
+        #[cbor(key = 5)]
         identity: String,
+        #[cbor(key = 6)]
         ciphertext: PqVetKdCiphertext,
+        #[cbor(key = 7)]
         tpk: PqTransportPublicKey,
     },
     ThresholdX509Sign {
+        #[cbor(key = 1)]
         call_id: u64,
+        #[cbor(key = 2)]
         enqueued_height: u64,
+        #[cbor(key = 3)]
         caller_account: AccountId,
+        #[cbor(key = 8)]
         signer_quorum: Vec<NodeId>,
-        serial_be: Vec<u8>,
-        tbs_der: Vec<u8>,
+        #[cbor(key = 9)]
+        serial_be: ByteBuf,
+        #[cbor(key = 10)]
+        tbs_der: ByteBuf,
     },
 }
 
@@ -1006,20 +1075,30 @@ impl QueuedThresholdSyscall {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub enum ThresholdSyscallReceipt {
     VetKdDerived {
+        #[cbor(key = 1)]
         call_id: u64,
+        #[cbor(key = 2)]
         completed_height: u64,
+        #[cbor(key = 3)]
         enforced_scope: String,
+        #[cbor(key = 4)]
         identity: String,
+        #[cbor(key = 5)]
         aggregated_share: AggregatedEncryptedVetKdShare,
     },
     X509CertificateIssued {
+        #[cbor(key = 1)]
         call_id: u64,
+        #[cbor(key = 2)]
         completed_height: u64,
+        #[cbor(key = 6)]
         serial_hex: String,
-        cert_der: Vec<u8>,
+        #[cbor(key = 7)]
+        cert_der: ByteBuf,
+        #[cbor(key = 8)]
         winning_slot: usize,
     },
 }
@@ -1069,74 +1148,133 @@ impl ThresholdSyscallReceipt {
 }
 
 /// Service-Staked PoS-BFT Block Proposal Seal (replaces v0.2.1 PoW energy bleed!).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ServiceStakedPosSeal {
+    #[cbor(key = 1)]
     pub proposer_account: AccountId,
+    #[cbor(key = 2)]
     pub epoch: u64,
+    #[cbor(key = 3)]
     pub view_round: u64,
+    #[cbor(key = 4)]
     pub total_active_stake_uqtn: u64,
+    #[cbor(key = 5)]
     pub base_emission_uqtn: u64,
 }
 
 /// Compact serializable block header summary returned by `GET /chain/blocks` and stored in snapshots.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct FinalizedBlockSummary {
+    #[cbor(key = 1)]
     pub chain_id: String,
+    #[cbor(key = 2)]
     pub height: u64,
+    #[cbor(key = 3)]
     pub header_hash_hex: String,
+    #[cbor(key = 4)]
     pub prev_block_hash_hex: String,
+    #[cbor(key = 5)]
     pub smt_ct_root_hex: String,
+    #[cbor(key = 6)]
     pub accounts_root_hex: String,
+    #[cbor(key = 7)]
     pub block_state_root_hex: String,
+    #[cbor(key = 8)]
     pub tx_count: usize,
+    #[cbor(key = 9)]
     pub energy_covered_txs: usize,
+    #[cbor(key = 10)]
     pub paid_burst_txs: usize,
+    #[cbor(key = 11)]
     pub total_energy_consumed: u64,
+    #[cbor(key = 12)]
     pub floor_burned_uqtn: u64,
+    #[cbor(key = 13)]
     pub burst_burned_uqtn: u64,
+    #[cbor(key = 14)]
     pub burned_uqtn: u64,
+    #[cbor(key = 15)]
     pub validator_pool_uqtn: u64,
+    #[cbor(key = 16)]
     pub signer_pool_uqtn: u64,
+    #[cbor(key = 17)]
     pub archive_pool_uqtn: u64,
+    #[cbor(key = 18)]
     pub total_supply_uqtn: u64,
+    #[cbor(key = 19)]
     pub cumulative_burned_uqtn: u64,
+    #[cbor(key = 20)]
     pub finality_c_tilde_hex: String,
+    #[cbor(key = 21)]
     pub receipt_count: usize,
+    #[cbor(key = 22)]
     pub note: String,
 }
 
 /// Result returned when the unified HTTP ACME / PKI gateway settles a service fee against `QuantumTrustChain`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct GatewayFeeReceipt {
+    #[cbor(key = 1)]
     pub payer_account: AccountId,
+    #[cbor(key = 2)]
     pub sponsored: bool,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sponsor_id: Option<String>,
+    #[cbor(key = 4)]
     pub used_energy: bool,
+    #[cbor(key = 5)]
     pub energy_consumed: u64,
+    #[cbor(key = 6)]
     pub burst_fee_uqtn: u64,
+    #[cbor(key = 7)]
     pub floor_burn_uqtn: u64,
+    #[cbor(key = 8)]
     pub total_burned_uqtn: u64,
+    #[cbor(key = 9)]
     pub block_height: u64,
 }
 
-/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`v0.4.0` persistence).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`v0.5.0` persistence).
+#[derive(Clone, Debug, Cbor)]
 pub struct ChainLedgerSnapshot {
+    #[cbor(key = 1)]
     pub chain_id: String,
+    #[cbor(key = 2)]
     pub height: u64,
+    #[cbor(key = 3)]
     pub total_liquid_and_locked_supply_uqtn: u64,
+    #[cbor(key = 4)]
     pub cumulative_burned_uqtn: u64,
+    #[cbor(key = 5)]
     pub cumulative_fiat_sponsor_burned_uqtn: u64,
+    #[cbor(key = 6)]
     pub cumulative_slashed_uqtn: u64,
+    #[cbor(key = 7)]
     pub accounts: Vec<PasskeyAccountState>,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub delegations: Vec<(AccountId, AccountId, u64)>,
-    pub cert_owners: Vec<(Vec<u8>, AccountId)>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cert_owners: Vec<(ByteBuf, AccountId)>,
+    #[cbor(key = 10)]
     pub smt_snapshot: SmtTreeSnapshot,
+    #[cbor(key = 11)]
     pub next_call_id: u64,
+    #[cbor(key = 12)]
     pub next_bundle_id: u64,
-    pub last_block_header_hash: Hash256,
+    #[cbor(key = 13)]
+    pub last_block_header_hash: ByteArray<32>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub block_summaries: Vec<FinalizedBlockSummary>,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub completed_receipts: Vec<(u64, ThresholdSyscallReceipt)>,
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_syscalls: Vec<QueuedThresholdSyscall>,
 }
 
 pub fn validate_passkey_credential(cred: &PasskeyCredential) -> Result<(), String> {
@@ -1207,7 +1345,7 @@ impl FinalizedPublicBlock {
         let mut h = <Sha3_256 as sha3::Digest>::new();
         sha3::Digest::update(&mut h, b"QTN-BLOCK-HEADER-V5|");
         sha3::Digest::update(&mut h, self.block_state_root);
-        sha3::Digest::update(&mut h, self.fast_plane_finality_sig.c_tilde);
+        sha3::Digest::update(&mut h, *self.fast_plane_finality_sig.c_tilde);
         sha3::Digest::update(&mut h, self.pos_seal.proposer_account.as_bytes());
         sha3::Digest::update(&mut h, self.pos_seal.view_round.to_be_bytes());
         sha3::Digest::finalize(h).into()
@@ -1234,7 +1372,7 @@ impl FinalizedPublicBlock {
             archive_pool_uqtn: self.archive_pool_uqtn,
             total_supply_uqtn: self.total_supply_uqtn,
             cumulative_burned_uqtn: self.cumulative_burned_uqtn,
-            finality_c_tilde_hex: hex::encode(self.fast_plane_finality_sig.c_tilde),
+            finality_c_tilde_hex: hex::encode(*self.fast_plane_finality_sig.c_tilde),
             receipt_count: self.delivered_receipts.len(),
             note: note.into(),
         }
@@ -1865,18 +2003,19 @@ impl QuantumTrustChain {
             cert_owners: self
                 .cert_owners
                 .iter()
-                .map(|(s, o)| (s.clone(), *o))
+                .map(|(s, o)| (ByteBuf::from(s.clone()), *o))
                 .collect(),
             smt_snapshot: self.smt_ct.to_snapshot(),
             next_call_id: self.next_call_id,
             next_bundle_id: self.next_bundle_id,
-            last_block_header_hash: self.last_block_header_hash,
+            last_block_header_hash: ByteArray::new(self.last_block_header_hash),
             block_summaries: self.block_summaries.clone(),
             completed_receipts: self
                 .completed_receipts
                 .iter()
                 .map(|(id, r)| (*id, r.clone()))
                 .collect(),
+            pending_syscalls: self.pending_syscalls.clone(),
         }
     }
 
@@ -1899,13 +2038,18 @@ impl QuantumTrustChain {
             .into_iter()
             .map(|(d, v, amt)| ((d, v), amt))
             .collect();
-        self.cert_owners = snap.cert_owners.into_iter().collect();
+        self.cert_owners = snap
+            .cert_owners
+            .into_iter()
+            .map(|(s, o)| (s.into_vec(), o))
+            .collect();
         self.smt_ct = smt;
         self.next_call_id = snap.next_call_id;
         self.next_bundle_id = self.next_bundle_id.max(snap.next_bundle_id);
-        self.last_block_header_hash = snap.last_block_header_hash;
+        self.last_block_header_hash = snap.last_block_header_hash.into_array();
         self.block_summaries = snap.block_summaries;
         self.completed_receipts = snap.completed_receipts.into_iter().collect();
+        self.pending_syscalls = snap.pending_syscalls;
         Ok(())
     }
 
@@ -2312,7 +2456,7 @@ impl QuantumTrustChain {
                 }
                 SystemPrimitivePayload::RevokeCert { serial_be, .. } => {
                     let owner = staged_cert_owners
-                        .get(serial_be)
+                        .get(serial_be.as_ref())
                         .ok_or("certificate serial not found")?;
                     if *owner != tx.sender {
                         return Err("UNAUTHORIZED_REVOCATION: caller does not own certificate".into());
@@ -2327,7 +2471,7 @@ impl QuantumTrustChain {
                     if dns_sans.is_empty() {
                         return Err("DACME_REJECTED: at least 1 DNS SAN required".into());
                     }
-                    ml_dsa_65::PublicKey::try_from_bytes(*subject_pk)
+                    ml_dsa_65::PublicKey::try_from_bytes(**subject_pk)
                         .map_err(|_| "malformed subject ML-DSA-65 PK")?;
                     let spki_sha256: Hash256 =
                         <Sha256 as sha2::Digest>::digest(encode_spki_ml_dsa_65(subject_pk)).into();
@@ -2344,7 +2488,7 @@ impl QuantumTrustChain {
                                 att.domain.to_lowercase() == dom
                                     && att.caa_authorized
                                     && att.challenge_verified
-                                    && att.spki_sha256 == spki_sha256
+                                    && *att.spki_sha256 == spki_sha256
                                     && self
                                         .dacme_attestor_pks
                                         .get(&att.validator_id)
@@ -2639,7 +2783,7 @@ impl QuantumTrustChain {
                     staged_smt.upsert_record(
                         smt_key,
                         CtCertRecord {
-                            serial_bytes: serial_be.clone(),
+                            serial_bytes: ByteBuf::from(serial_be.clone()),
                             subject_dn: identity_uri,
                             spki_sha256,
                             logged_at_height: new_height,
@@ -2687,9 +2831,9 @@ impl QuantumTrustChain {
                     staged_smt.upsert_record(
                         smt_key,
                         CtCertRecord {
-                            serial_bytes: serial_be.clone(),
+                            serial_bytes: ByteBuf::from(serial_be.clone()),
                             subject_dn: subj_dn.display_dn(),
-                            spki_sha256,
+                            spki_sha256: ByteArray::new(spki_sha256),
                             logged_at_height: new_height,
                             updated_at_height: new_height,
                             expires_at_height: new_height + DEFAULT_LEAF_VALIDITY_BLOCKS,
@@ -2707,7 +2851,7 @@ impl QuantumTrustChain {
                         subject: subj_dn,
                         not_before_utc,
                         not_after_utc, // Dynamic UTC, 90 days <= 100-day Chrome 2027 cap
-                        subject_pk,
+                        subject_pk: subject_pk.into_array(),
                         issuer_ski: self.ica_ski,
                         profile: CertProfile::EndEntityTlsServer, // Pure serverAuth EKU!
                         dns_sans: norm_sans,
@@ -2722,8 +2866,8 @@ impl QuantumTrustChain {
                         enqueued_height: new_height,
                         caller_account: tx.sender,
                         signer_quorum: validated_x509_quorum,
-                        serial_be,
-                        tbs_der,
+                        serial_be: ByteBuf::from(serial_be),
+                        tbs_der: ByteBuf::from(tbs_der),
                     });
                 }
             }
@@ -2829,7 +2973,7 @@ impl QuantumTrustChain {
                         call_id: *call_id,
                         completed_height: new_height,
                         serial_hex: hex::encode(serial_be),
-                        cert_der,
+                        cert_der: ByteBuf::from(cert_der),
                         winning_slot: win_slot,
                     })
                 }

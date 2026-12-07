@@ -12,6 +12,7 @@ pub mod ring;
 pub mod shamir;
 pub mod signer;
 pub mod smt_ct;
+pub mod stable_codec;
 pub mod stash;
 pub mod storage;
 pub mod time_util;
@@ -84,10 +85,10 @@ mod tests {
     }
 
     #[inline(never)]
-    fn boot_test_sovereign_chain() -> (QuantumTrustChain, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
+    fn boot_test_sovereign_chain() -> (Box<QuantumTrustChain>, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
         let mut rng = ChaCha20Rng::seed_from_u64(909);
         let (_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", 19999);
-        let mut chain = shared_st.lock().unwrap().detach_chain_for_test();
+        let mut chain = Box::new(shared_st.lock().unwrap().detach_chain_for_test());
         let mut sks = BTreeMap::new();
         let mut pks = BTreeMap::new();
         for id in 1..=13u32 {
@@ -330,7 +331,7 @@ mod tests {
         let sign_req = P2pRpcRequest::SignThresholdTbs {
             pub_bundle: WirePublicBundle::from(&pub_b),
             signer_set: vec![1, 2, 3],
-            tbs_der: b"first-valid-tbs".to_vec(),
+            tbs_der: b"first-valid-tbs".to_vec().into(),
         };
         assert!(matches!(
             call_p2p_rpc(addr1, &coord_sk_bytes, 3, &sign_req).unwrap(),
@@ -368,9 +369,9 @@ mod tests {
             let root = smt.upsert_record(
                 smt_key,
                 CtCertRecord {
-                    serial_bytes: serial.clone(),
+                    serial_bytes: serial.clone().into(),
                     subject_dn: uri.clone(),
-                    spki_sha256: spki_hash,
+                    spki_sha256: spki_hash.into(),
                     logged_at_height: height,
                     updated_at_height: height,
                     expires_at_height: expires,
@@ -505,7 +506,7 @@ mod tests {
         let cred_es256 = PasskeyCredential {
             cred_id: "phone-es256".into(),
             alg: CosePasskeyAlg::Es256Classical,
-            public_key_bytes: p256_pk.clone(),
+            public_key_bytes: p256_pk.clone().into(),
         };
         let es256_cbor = cred_es256.to_cose_key_cbor().unwrap();
         let dec_es256 = PasskeyCredential::from_cose_key_cbor(&es256_cbor).unwrap();
@@ -516,7 +517,7 @@ mod tests {
         let cred_pq = PasskeyCredential {
             cred_id: "yubikey-mldsa65".into(),
             alg: CosePasskeyAlg::MlDsa65PostQuantum,
-            public_key_bytes: pq_pk.into_bytes().to_vec(),
+            public_key_bytes: pq_pk.into_bytes().to_vec().into(),
         };
         let pq_cbor = cred_pq.to_cose_key_cbor().unwrap();
         let dec_pq = PasskeyCredential::from_cose_key_cbor(&pq_cbor).unwrap();
@@ -612,7 +613,7 @@ mod tests {
                 PasskeyCredential {
                     cred_id: "iphone-es256".into(),
                     alg: CosePasskeyAlg::Es256Classical,
-                    public_key_bytes: alice_p256_pk,
+                    public_key_bytes: alice_p256_pk.into(),
                 },
                 0,
                 false,
@@ -626,7 +627,7 @@ mod tests {
                 PasskeyCredential {
                     cred_id: "bob-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: bob_pk_bytes.to_vec(),
+                    public_key_bytes: bob_pk_bytes.to_vec().into(),
                 },
                 0,
                 true,
@@ -647,7 +648,7 @@ mod tests {
                 new_cred: PasskeyCredential {
                     cred_id: "yubikey-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: pq_pk_bytes.clone(),
+                    public_key_bytes: pq_pk_bytes.clone().into(),
                 },
                 enable_pq_lock: true,
             },
@@ -658,7 +659,7 @@ mod tests {
             ref mut new_cred, ..
         } = tampered_tx.payload
         {
-            new_cred.public_key_bytes = attacker_pk.into_bytes().to_vec();
+            new_cred.public_key_bytes = attacker_pk.into_bytes().to_vec().into();
         }
         assert!(chain
             .produce_and_finalize_block(val_acct, vec![tampered_tx])
@@ -673,7 +674,7 @@ mod tests {
                 new_cred: PasskeyCredential {
                     cred_id: "yubikey-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: pq_pk_bytes,
+                    public_key_bytes: pq_pk_bytes.into(),
                 },
                 enable_pq_lock: true,
             },
@@ -736,7 +737,7 @@ mod tests {
                 PasskeyCredential {
                     cred_id: "whale-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: whale_pk_bytes.to_vec(),
+                    public_key_bytes: whale_pk_bytes.to_vec().into(),
                 },
                 0,
                 true,
@@ -759,7 +760,7 @@ mod tests {
                     PasskeyCredential {
                         cred_id: "s".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                        public_key_bytes: pk_bytes.to_vec(),
+                        public_key_bytes: pk_bytes.to_vec().into(),
                     },
                     i,
                     true,
@@ -780,7 +781,7 @@ mod tests {
             SystemPrimitivePayload::RequestThresholdX509Cert {
                 common_name: "google.com".into(),
                 dns_sans: vec!["google.com".into()],
-                subject_pk: sub_pk.into_bytes(),
+                subject_pk: sub_pk.into_bytes().into(),
                 dacme_attestations: vec![],
             },
             Some(&whale_sk),
@@ -824,7 +825,7 @@ mod tests {
                 SystemPrimitivePayload::RequestThresholdX509Cert {
                     common_name: dom.clone(),
                     dns_sans: vec![dom],
-                    subject_pk: pk_bytes,
+                    subject_pk: pk_bytes.into(),
                     dacme_attestations: atts,
                 },
                 Some(&whale_sk),
@@ -914,7 +915,7 @@ mod tests {
                 PasskeyCredential {
                     cred_id: "bidder-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: bid_pk_bytes.to_vec(),
+                    public_key_bytes: bid_pk_bytes.to_vec().into(),
                 },
                 0,
                 true,
@@ -1064,7 +1065,7 @@ mod tests {
             logged_at_height: issued.logged_at_height,
             updated_at_height: issued.logged_at_height,
             expires_at_height: issued.expires_at_height,
-            compact_smt_proof_bytes: fresh_proof.to_bytes(),
+            compact_smt_proof_bytes: fresh_proof.to_bytes().into(),
         };
         bundle
             .verify_for_chrome_cqrs(
@@ -1225,7 +1226,7 @@ mod tests {
                 PasskeyCredential {
                     cred_id: "pq-1".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: a_pk1_bytes,
+                    public_key_bytes: a_pk1_bytes.into(),
                 },
                 0,
                 true,
@@ -1239,7 +1240,7 @@ mod tests {
                 PasskeyCredential {
                     cred_id: "val-1".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: v_pk_bytes,
+                    public_key_bytes: v_pk_bytes.into(),
                 },
                 0,
                 true,
@@ -1273,7 +1274,7 @@ mod tests {
                 new_cred: PasskeyCredential {
                     cred_id: "legacy-es".into(),
                     alg: CosePasskeyAlg::Es256Classical,
-                    public_key_bytes: a_es_pk,
+                    public_key_bytes: a_es_pk.into(),
                 },
                 enable_pq_lock: false,
             },
@@ -1306,7 +1307,7 @@ mod tests {
                 new_cred: PasskeyCredential {
                     cred_id: "pq-2".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: a_pk2.into_bytes().to_vec(),
+                    public_key_bytes: a_pk2.into_bytes().to_vec().into(),
                 },
                 enable_pq_lock: true,
             },
@@ -1373,10 +1374,10 @@ mod tests {
                 initial_cred: PasskeyCredential {
                     cred_id: "bob-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: b_pk_bytes,
+                    public_key_bytes: b_pk_bytes.into(),
                 },
                 derivation_nonce: bob_nonce,
-                initial_pop: bob_pop,
+                initial_pop: bob_pop.into(),
                 pq_lock: true,
                 initial_bond_uqtn: 10 * MICRO_QTN,
                 initial_liquid_uqtn: 5 * MICRO_QTN,
@@ -1542,7 +1543,7 @@ mod tests {
                         Some(PasskeyCredential {
                             cred_id: "u-pq".into(),
                             alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                            public_key_bytes: u_pk_bytes.to_vec(),
+                            public_key_bytes: u_pk_bytes.to_vec().into(),
                         }),
                         u_nonce,
                         true,
@@ -1619,7 +1620,7 @@ mod tests {
                 PasskeyCredential {
                     cred_id: "alice-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: a_pk_b.to_vec(),
+                    public_key_bytes: a_pk_b.to_vec().into(),
                 },
                 0,
                 true,
@@ -1645,7 +1646,7 @@ mod tests {
                     PasskeyCredential {
                         cred_id: "bad".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                        public_key_bytes: pk.into_bytes().to_vec(),
+                        public_key_bytes: pk.into_bytes().to_vec().into(),
                     },
                     true,
                     0,
@@ -1666,7 +1667,7 @@ mod tests {
                 PasskeyCredential {
                     cred_id: "es-uncomp".into(),
                     alg: CosePasskeyAlg::Es256Classical,
-                    public_key_bytes: es_uncomp_pk,
+                    public_key_bytes: es_uncomp_pk.into(),
                 },
                 7,
                 false,
@@ -1684,7 +1685,7 @@ mod tests {
         let b_cred = PasskeyCredential {
             cred_id: "bob-1".into(),
             alg: CosePasskeyAlg::MlDsa65PostQuantum,
-            public_key_bytes: b_pk_b.to_vec(),
+            public_key_bytes: b_pk_b.to_vec().into(),
         };
 
         // 3a. Empty PoP
@@ -1696,7 +1697,7 @@ mod tests {
                 new_account_id: bob,
                 initial_cred: b_cred.clone(),
                 derivation_nonce: b_nonce,
-                initial_pop: vec![],
+                initial_pop: vec![].into(),
                 pq_lock: true,
                 initial_bond_uqtn: 0,
                 initial_liquid_uqtn: MICRO_QTN,
@@ -1727,7 +1728,7 @@ mod tests {
                 new_account_id: bob,
                 initial_cred: b_cred.clone(),
                 derivation_nonce: b_nonce,
-                initial_pop: wrong_pop,
+                initial_pop: wrong_pop.into(),
                 pq_lock: true,
                 initial_bond_uqtn: 0,
                 initial_liquid_uqtn: MICRO_QTN,
@@ -1758,7 +1759,7 @@ mod tests {
                 new_account_id: bob,
                 initial_cred: b_cred.clone(),
                 derivation_nonce: b_nonce,
-                initial_pop: flipped_pop,
+                initial_pop: flipped_pop.into(),
                 pq_lock: true,
                 initial_bond_uqtn: 0,
                 initial_liquid_uqtn: MICRO_QTN,
@@ -1780,7 +1781,7 @@ mod tests {
                 new_account_id: bob,
                 initial_cred: b_cred.clone(),
                 derivation_nonce: b_nonce + 1,
-                initial_pop: vec![1, 2, 3],
+                initial_pop: vec![1, 2, 3].into(),
                 pq_lock: true,
                 initial_bond_uqtn: 0,
                 initial_liquid_uqtn: MICRO_QTN,
@@ -1811,7 +1812,7 @@ mod tests {
                 new_account_id: bob,
                 initial_cred: b_cred,
                 derivation_nonce: b_nonce,
-                initial_pop: valid_pop,
+                initial_pop: valid_pop.into(),
                 pq_lock: true,
                 initial_bond_uqtn: 10 * MICRO_QTN,
                 initial_liquid_uqtn: MICRO_QTN,
@@ -1919,5 +1920,452 @@ mod tests {
         let pt =
             client_decrypt_with_vetkd_share(&chain.vetkd_mpk, &tsk, &ct, aggregated_share).unwrap();
         assert_eq!(pt.as_slice(), secret);
+    }
+
+    #[test]
+    fn test_compact_cbor_keys_and_bstr_encoding_across_state_and_wire() {
+        use crate::acme_server::{
+            AcmeAccountMeta, AcmeAccountStatus, AcmeAuthz, AcmeOrder, CertAriMeta,
+            GatewayPersistentSnapshot,
+        };
+        use crate::chain_kernel::{QueuedThresholdSyscall, SignedPasskeyTx};
+        use crate::mtc_cqrp::SignedMtcTreeHead;
+        use crate::p2p_node::SignedNodeAcmeAttestation;
+        use crate::pq_vetkd::AggregatedEncryptedVetKdShare;
+        use crate::stable_codec::{
+            from_compact_slice, to_canonical_compact_vec, AccountStateRepr,
+            AggregatedVetKdShareRepr, GatewaySnapshotRepr, QueuedThresholdSyscallRepr,
+            StableCodec, ThresholdSyscallReceiptRepr,
+        };
+        use crate::storage::{DevnetKeystoreFile, STORAGE_SCHEMA_VERSION};
+        use crate::x509::to_pem;
+        use cbor2::Value as CborValue;
+        use serde_bytes::{ByteArray, ByteBuf};
+
+        fn assert_int_map_keys<'a>(val: &'a CborValue, label: &str) -> Vec<(i128, &'a CborValue)> {
+            let CborValue::Map(entries) = val else {
+                panic!("{label}: expected CBOR map, got {val:?}");
+            };
+            entries
+                .iter()
+                .map(|(k, v)| match k {
+                    CborValue::Integer(i) => (i128::from(*i), v),
+                    other => panic!("{label}: expected integer map key, got {other:?}"),
+                })
+                .collect()
+        }
+
+        fn find_key<'a>(entries: &[(i128, &'a CborValue)], key: i128, label: &str) -> &'a CborValue {
+            entries
+                .iter()
+                .find(|(k, _)| *k == key)
+                .map(|(_, v)| *v)
+                .unwrap_or_else(|| panic!("{label}: missing CBOR key {key}"))
+        }
+
+        let mut rng = ChaCha20Rng::seed_from_u64(424242);
+
+        // 1. DevnetKeystoreFile: integer keys + bstr(32) genesis_seed (not u8 array!)
+        let ks = DevnetKeystoreFile {
+            schema_version: STORAGE_SCHEMA_VERSION,
+            warning: "devnet-only".into(),
+            genesis_seed: ByteArray::new([0xABu8; 32]),
+        };
+        let ks_cbor = to_canonical_compact_vec(&ks).unwrap();
+        let ks_val: CborValue = cbor2::from_slice(&ks_cbor).unwrap();
+        let ks_entries = assert_int_map_keys(&ks_val, "DevnetKeystoreRepr");
+        assert_eq!(
+            find_key(&ks_entries, 3, "DevnetKeystoreRepr"),
+            &CborValue::Bytes(vec![0xABu8; 32])
+        );
+        let ks_back: DevnetKeystoreFile = from_compact_slice(&ks_cbor).unwrap();
+        assert_eq!(ks_back.schema_version, STORAGE_SCHEMA_VERSION);
+        assert_eq!(*ks_back.genesis_seed, [0xABu8; 32]);
+
+        // 2. SignedMtcTreeHead + MtcTlsHandshakeBundle compact binary CBOR + JSON compatibility
+        #[inline(never)]
+        fn build_sample_mtc(
+            rng: &mut ChaCha20Rng,
+        ) -> (
+            SignedMtcTreeHead,
+            MtcTlsHandshakeBundle,
+            Vec<crate::pki_chain::PkiBlockHeader>,
+        ) {
+            let mut pki = QuantumTrustPkiBlockchain::genesis(rng);
+            let root_q: Vec<NodeId> = (1..=11).collect();
+            let mut head = issue_threshold_mtc_tree_head(
+                &mut pki.root_ca,
+                &root_q,
+                1,
+                pki.height,
+                &pki.smt_ct,
+                rng,
+            );
+            for wid in ["mirror-eu-1.example", "mirror-us-1.example"] {
+                let (_, wsk) = keygen_ml_dsa_65(rng);
+                head.add_mirror_cosignature(wid, &wsk).unwrap();
+            }
+            let first_key = *pki.smt_ct.records.keys().next().unwrap();
+            let first_rec = &pki.smt_ct.records[&first_key];
+            let proof = pki.smt_ct.generate_proof(&first_key);
+            let bundle = MtcTlsHandshakeBundle {
+                tree_head_window_id: 1,
+                issuer_ski_hex: hex::encode(pki.ica_apac.ski),
+                serial_hex: hex::encode(&first_rec.serial_bytes),
+                subject_dn: first_rec.subject_dn.clone(),
+                spki_sha256_hex: hex::encode(*first_rec.spki_sha256),
+                logged_at_height: first_rec.logged_at_height,
+                updated_at_height: first_rec.updated_at_height,
+                expires_at_height: first_rec.expires_at_height,
+                compact_smt_proof_bytes: ByteBuf::from(proof.to_bytes()),
+            };
+            (head, bundle, pki.blocks)
+        }
+        let (head, bundle, sample_blocks) = build_sample_mtc(&mut rng);
+        let head_cbor = head.to_cbor_bytes().unwrap();
+        // Old hex CBOR was 20,254 B; raw bstr + integer keys cuts it roughly in half (~10,080 B)
+        assert!(
+            head_cbor.len() < 10_500,
+            "expected compact SignedMtcTreeHead CBOR < 10.5 KB, got {} B",
+            head_cbor.len()
+        );
+        let head_val: CborValue = cbor2::from_slice(&head_cbor).unwrap();
+        let head_entries = assert_int_map_keys(&head_val, "SignedMtcTreeHeadRepr");
+        assert!(matches!(find_key(&head_entries, 5, "head"), CborValue::Bytes(b) if b.len() == 32));
+        assert!(matches!(find_key(&head_entries, 8, "head"), CborValue::Bytes(b) if b.len() == SIG_BYTES));
+        assert_eq!(SignedMtcTreeHead::from_cbor_bytes(&head_cbor).unwrap(), head);
+        // JSON keeps original Rust field names (`smt_root_hex`, `threshold_mldsa65_sig_hex`)
+        let head_json: serde_json::Value = serde_json::to_value(&head).unwrap();
+        assert!(head_json.get("smt_root_hex").and_then(|v| v.as_str()).is_some());
+        assert!(head_json.get("threshold_mldsa65_sig_hex").and_then(|v| v.as_str()).is_some());
+
+        let bundle_cbor = bundle.to_cbor_bytes().unwrap();
+        // Old bundle CBOR was 564 B (u8 array + hex + string keys); compact is ~260 B
+        assert!(
+            bundle_cbor.len() < 320,
+            "expected compact MtcTlsHandshakeBundle CBOR < 320 B, got {} B",
+            bundle_cbor.len()
+        );
+        let bundle_val: CborValue = cbor2::from_slice(&bundle_cbor).unwrap();
+        let b_entries = assert_int_map_keys(&bundle_val, "MtcTlsHandshakeBundleRepr");
+        assert!(matches!(find_key(&b_entries, 2, "bundle"), CborValue::Bytes(b) if b.len() == 20));
+        assert!(matches!(find_key(&b_entries, 3, "bundle"), CborValue::Bytes(_)));
+        assert!(matches!(find_key(&b_entries, 5, "bundle"), CborValue::Bytes(b) if b.len() == 32));
+        assert!(matches!(find_key(&b_entries, 9, "bundle"), CborValue::Bytes(b) if b.starts_with(b"QTCT")));
+        assert_eq!(MtcTlsHandshakeBundle::from_cbor_bytes(&bundle_cbor).unwrap(), bundle);
+
+        // 3. SignedPasskeyTx with RequestThresholdX509Cert (verifies ByteArray<1952> roundtrip, fixing old serde_pk_bytes bug!)
+        let (sender_pk, sender_sk) = keygen_ml_dsa_65(&mut rng);
+        let sender_pk_b = sender_pk.into_bytes();
+        let sender_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &sender_pk_b, 0);
+        let (sub_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let sub_pk_b = sub_pk.into_bytes();
+        let spki_h: [u8; 32] = Sha256::digest(encode_spki_ml_dsa_65(&sub_pk_b)).into();
+        let att = DAcmeReplicaAttestation::sign_new(1, "cbor.example".into(), true, true, spki_h, &sender_sk);
+        let tx = sign_passkey_tx(
+            sender_id,
+            "k1",
+            1,
+            SystemPrimitivePayload::RequestThresholdX509Cert {
+                common_name: "cbor.example".into(),
+                dns_sans: vec!["cbor.example".into()],
+                subject_pk: ByteArray::new(sub_pk_b),
+                dacme_attestations: vec![att],
+            },
+            Some(&sender_sk),
+            None,
+        );
+        let tx_cbor = cbor2::to_canonical_vec(&tx).unwrap();
+        let tx_val: CborValue = cbor2::from_slice(&tx_cbor).unwrap();
+        let tx_entries = assert_int_map_keys(&tx_val, "SignedPasskeyTx");
+        assert!(matches!(find_key(&tx_entries, 2, "tx"), CborValue::Bytes(b) if b.len() == 16));
+        assert!(matches!(find_key(&tx_entries, 6, "tx"), CborValue::Bytes(b) if b.len() > SIG_BYTES));
+        let tx_back: SignedPasskeyTx = cbor2::from_slice(&tx_cbor).unwrap();
+        assert_eq!(tx_back, tx);
+        // JSON roundtrip preserves field names too
+        let tx_json_val: serde_json::Value = serde_json::to_value(&tx).unwrap();
+        assert!(tx_json_val.get("chain_id").is_some());
+        let tx_json_back: SignedPasskeyTx = serde_json::from_value(tx_json_val).unwrap();
+        assert_eq!(tx_json_back, tx);
+
+        // 3b. AuthenticatedP2pRpcEnvelope + WirePublicBundle use integer keys + bstr (not u8 arrays)
+        let wire_pub = WirePublicBundle {
+            bundle_id: 9,
+            bundle_width: 2,
+            slots_w1_encoded: vec![ByteBuf::from(vec![0xCCu8; 768]), ByteBuf::from(vec![0xDDu8; 768])],
+        };
+        let rpc_req = P2pRpcRequest::SignThresholdTbs {
+            pub_bundle: wire_pub,
+            signer_set: vec![1, 2, 3],
+            tbs_der: ByteBuf::from(vec![0x30u8; 128]),
+        };
+        let env = AuthenticatedP2pRpcEnvelope::sign(&sender_sk.into_bytes(), 42, &rpc_req).unwrap();
+        let env_cbor = cbor2::to_canonical_vec(&env).unwrap();
+        let env_val: CborValue = cbor2::from_slice(&env_cbor).unwrap();
+        let env_entries = assert_int_map_keys(&env_val, "AuthenticatedP2pRpcEnvelope");
+        assert!(matches!(find_key(&env_entries, 2, "env"), CborValue::Bytes(b) if b.len() > SIG_BYTES));
+        let verified_req = env.verify(&sender_pk_b).unwrap();
+        assert!(matches!(
+            verified_req,
+            P2pRpcRequest::SignThresholdTbs { tbs_der, pub_bundle, .. }
+                if tbs_der.len() == 128 && pub_bundle.slots_w1_encoded.len() == 2
+        ));
+
+        // 4. AggregatedEncryptedVetKdShare 52-bit packing (1,664 B * 11 = 18,304 B) + non-canonical fallback
+        let prf = setup_pairwise_prf_network(4, &mut rng);
+        let (mpk, shares_map) = run_pq_vetkd_dkg(3, 4, &prf, &mut rng);
+        let ct = pq_vetkd_encrypt(&mpk, "sys:vetkd::test", "id-1", b"secret-msg", &mut rng);
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        let q_set = vec![1u32, 2, 3];
+        let enc_shares: Vec<_> = q_set
+            .iter()
+            .map(|id| {
+                replica_derive_encrypted_vetkd_share(
+                    &shares_map[id],
+                    &q_set,
+                    1,
+                    "sys:vetkd::test",
+                    "id-1",
+                    &ct,
+                    &tpk,
+                    &mut rng,
+                )
+                .unwrap()
+            })
+            .collect();
+        let agg = aggregate_encrypted_vetkd_shares(&enc_shares, 3).unwrap();
+        let agg_repr = agg.to_repr().unwrap();
+        assert_eq!(agg_repr.c1_sum_packed.len(), K_IBE);
+        assert!(agg_repr.c1_sum_packed.iter().all(|b| b.len() == 1664));
+        assert_eq!(agg_repr.c2_sum_packed.as_ref().unwrap().len(), 1664);
+        assert!(agg_repr.c1_sum_raw.is_empty() && agg_repr.c2_sum_raw.is_none());
+        let agg_cbor = to_canonical_compact_vec(&agg).unwrap();
+        let agg_back: AggregatedEncryptedVetKdShare = from_compact_slice(&agg_cbor).unwrap();
+        assert_eq!(agg_back, agg);
+        assert_eq!(
+            client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg_back).unwrap(),
+            b"secret-msg"
+        );
+        // Non-canonical fallback
+        let weird_agg = AggregatedEncryptedVetKdShare {
+            c1_sum: vec![WirePoly64(vec![-5, Q_C + 1])],
+            c2_sum: WirePoly64(vec![42]),
+        };
+        let weird_cbor = to_canonical_compact_vec(&weird_agg).unwrap();
+        assert_eq!(
+            from_compact_slice::<AggregatedEncryptedVetKdShare>(&weird_cbor).unwrap(),
+            weird_agg
+        );
+
+        // 5. Full GatewayPersistentSnapshot + pending_syscalls + leaf-DER PEM chain reconstruction
+        let (mut chain, _sks) = boot_test_sovereign_chain();
+        chain.pending_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
+            call_id: 77,
+            enqueued_height: chain.height,
+            caller_account: sender_id,
+            enforced_scope: "sys:vetkd::test".into(),
+            identity: "id-1".into(),
+            ciphertext: ct.clone(),
+            tpk: tpk.clone(),
+        });
+        chain.pending_syscalls.push(QueuedThresholdSyscall::ThresholdX509Sign {
+            call_id: 78,
+            enqueued_height: chain.height,
+            caller_account: sender_id,
+            signer_quorum: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
+            serial_be: ByteBuf::from(vec![0x12, 0x34, 0x56, 0x78]),
+            tbs_der: ByteBuf::from(vec![0x30, 0x82, 0x01, 0x02]),
+        });
+        chain.completed_receipts.insert(
+            75,
+            ThresholdSyscallReceipt::VetKdDerived {
+                call_id: 75,
+                completed_height: chain.height,
+                enforced_scope: "sys:vetkd::test".into(),
+                identity: "id-1".into(),
+                aggregated_share: agg.clone(),
+            },
+        );
+        chain.completed_receipts.insert(
+            76,
+            ThresholdSyscallReceipt::X509CertificateIssued {
+                call_id: 76,
+                completed_height: chain.height,
+                serial_hex: "deadbeef".into(),
+                cert_der: ByteBuf::from(vec![0x30, 0x03, 0x01, 0x01, 0xFF]),
+                winning_slot: 4,
+            },
+        );
+        let leaf_der = vec![0x30u8, 0x82, 0x00, 0x10, 0xAA, 0xBB, 0xCC, 0xDD];
+        let full_chain_pem = format!(
+            "{}{}{}",
+            to_pem("CERTIFICATE", &leaf_der),
+            to_pem("CERTIFICATE", &chain.ica_cert_der),
+            to_pem("CERTIFICATE", &chain.root_cert_der)
+        );
+        let gw_snap = GatewayPersistentSnapshot {
+            schema_version: STORAGE_SCHEMA_VERSION,
+            root_cert_der: ByteBuf::from(chain.root_cert_der.clone()),
+            ica_cert_der: ByteBuf::from(chain.ica_cert_der.clone()),
+            latest_crl_der: ByteBuf::from(vec![0x30, 0x05, 0x02, 0x01, 0x01]),
+            latest_mtc_tree_head: head.clone(),
+            mtc_window_id: 3,
+            next_vetkd_session: 9,
+            sponsor_accounts: vec![("sp-1".into(), sender_id)],
+            iccsa_uri_index: vec![("agent://a.test".into(), ByteArray::new([0x33u8; 32]))],
+            iccsa_uri_owners: vec![("agent://a.test".into(), sender_id)],
+            blocks: sample_blocks,
+            accounts: vec![AcmeAccountMeta {
+                account_id: sender_id,
+                active_cred_id: "k1".into(),
+                thumbprint: "thumb".into(),
+                contacts: vec!["mailto:ops@example.com".into()],
+                status: AcmeAccountStatus::Deactivated,
+                sponsor_id: Some("sp-1".into()),
+            }],
+            orders: vec![AcmeOrder {
+                order_id: "ord-1".into(),
+                account_id: sender_id,
+                domains: vec!["cbor.example".into()],
+                uri_sans: vec![],
+                profile_name: "tls-server".into(),
+                status: "valid".into(),
+                expires_rfc3339: "2027-01-01T00:00:00Z".into(),
+                authz_ids: vec!["authz-1".into()],
+                cert_id: Some("cert-1".into()),
+                cert_serial_hex: Some("12345678".into()),
+                ari_cert_id: Some("aki.ser".into()),
+            }],
+            authzs: vec![AcmeAuthz {
+                authz_id: "authz-1".into(),
+                order_id: "ord-1".into(),
+                account_id: sender_id,
+                domain: "cbor.example".into(),
+                wildcard: false,
+                status: "valid".into(),
+                http_chall_id: Some("ch-1".into()),
+                dns_chall_id: "ch-2".into(),
+                token: "tok".into(),
+                http_chall_status: "valid".into(),
+                dns_chall_status: "pending".into(),
+                attestations: vec![SignedNodeAcmeAttestation {
+                    node_id: 1,
+                    order_id: "ord-1".into(),
+                    domain: "cbor.example".into(),
+                    verified_key_auth: "tok.thumb".into(),
+                    node_sig_hex: hex::encode(vec![0x5Au8; SIG_BYTES]),
+                }],
+            }],
+            chall_to_authz: vec![
+                ("ch-1".into(), ("authz-1".into(), "http-01".into())),
+                ("ch-2".into(), ("authz-1".into(), "dns-01".into())),
+            ],
+            issued_certs_pem_chain: vec![("cert-1".into(), full_chain_pem.clone())],
+            cert_id_to_account: vec![("cert-1".into(), sender_id)],
+            cert_ari_meta: vec![CertAriMeta {
+                serial_be: ByteBuf::from(vec![0x12, 0x34, 0x56, 0x78]),
+                cert_id: "cert-1".into(),
+                ari_cert_id: "aki.ser".into(),
+                profile_name: "tls-server".into(),
+                not_before_unix: 100,
+                not_after_unix: 200,
+                revoked: false,
+            }],
+            chain_snapshot: chain.export_ledger_snapshot(),
+        };
+
+        let raw_domain_cbor = cbor2::to_canonical_vec(&gw_snap).unwrap();
+        let compact_cbor = to_canonical_compact_vec(&gw_snap).unwrap();
+        assert!(
+            compact_cbor.len() + 20_000 < raw_domain_cbor.len(),
+            "compact snapshot ({} B) should be >20 KB smaller than raw domain CBOR ({} B)",
+            compact_cbor.len(),
+            raw_domain_cbor.len()
+        );
+        // Verify compact repr stored only leaf DER (not fullchain PEM) and omitted duplicate account_id
+        let repr_decoded: GatewaySnapshotRepr = cbor2::from_slice(&compact_cbor).unwrap();
+        assert_eq!(repr_decoded.issued_certs_leaf_der["cert-1"].as_ref(), leaf_der.as_slice());
+        assert!(repr_decoded
+            .chain_snapshot
+            .accounts
+            .values()
+            .all(|a| a.account_id.is_none()));
+
+        let restored_gw: GatewayPersistentSnapshot = from_compact_slice(&compact_cbor).unwrap();
+        assert_eq!(restored_gw.issued_certs_pem_chain[0].1, full_chain_pem);
+        assert_eq!(restored_gw.accounts, gw_snap.accounts);
+        assert_eq!(restored_gw.orders, gw_snap.orders);
+        assert_eq!(restored_gw.authzs, gw_snap.authzs);
+        assert_eq!(restored_gw.cert_ari_meta, gw_snap.cert_ari_meta);
+        assert_eq!(
+            restored_gw.chain_snapshot.pending_syscalls,
+            gw_snap.chain_snapshot.pending_syscalls
+        );
+        assert_eq!(
+            restored_gw.chain_snapshot.completed_receipts,
+            gw_snap.chain_snapshot.completed_receipts
+        );
+
+        // Verify restore_ledger_snapshot rehydrates pending_syscalls cleanly
+        let expected_pending = chain.pending_syscalls.clone();
+        chain.pending_syscalls.clear();
+        chain
+            .restore_ledger_snapshot(restored_gw.chain_snapshot)
+            .unwrap();
+        assert_eq!(chain.pending_syscalls, expected_pending);
+
+        // 6. Malformed repr codes return Err (never panic)
+        let bad_receipt = ThresholdSyscallReceiptRepr {
+            kind: 99,
+            call_id: 1,
+            completed_height: 1,
+            enforced_scope: None,
+            identity: None,
+            aggregated_share: None,
+            serial_bytes: None,
+            cert_der: None,
+            winning_slot: None,
+        };
+        assert!(ThresholdSyscallReceipt::from_repr(bad_receipt).is_err());
+
+        let bad_syscall = QueuedThresholdSyscallRepr {
+            kind: 42,
+            call_id: 1,
+            enqueued_height: 1,
+            caller_account: sender_id,
+            enforced_scope: None,
+            identity: None,
+            ciphertext: None,
+            tpk: None,
+            signer_quorum: vec![],
+            serial_be: None,
+            tbs_der: None,
+        };
+        assert!(QueuedThresholdSyscall::from_repr(bad_syscall).is_err());
+
+        let bad_vetkd = AggregatedVetKdShareRepr {
+            c1_sum_packed: vec![],
+            c2_sum_packed: None,
+            c1_sum_raw: vec![],
+            c2_sum_raw: None,
+        };
+        assert!(AggregatedEncryptedVetKdShare::from_repr(bad_vetkd).is_err());
+
+        let bad_acct = AccountStateRepr {
+            account_id: None,
+            credentials: BTreeMap::new(),
+            pq_lock: false,
+            key_epoch: 0,
+            tx_nonce: 0,
+            locked_bond_uqtn: 0,
+            delegated_uqtn: 0,
+            unbonding_uqtn: 0,
+            unbond_unlock_height: 0,
+            liquid_uqtn: 0,
+            last_energy_epoch: 0,
+            energy_spent_in_epoch: 0,
+            guardian_account: None,
+        };
+        assert!(crate::chain_kernel::AccountState::from_repr(bad_acct).is_err());
     }
 }

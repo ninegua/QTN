@@ -22,7 +22,9 @@ use crate::smt_ct::{CompressedSmtProof, CtCertRecord, Hash256};
 use rand::{Rng, RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
 use rayon::prelude::*;
+use cbor2::Cbor;
 use serde::{Deserialize, Serialize};
+use serde_bytes::{ByteArray, ByteBuf};
 use sha3::Sha3_256;
 use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
 use std::collections::{BTreeMap, BTreeSet};
@@ -385,12 +387,17 @@ pub fn sample_sparse_poly_qc(seed: &[u8; 32], domain: &[u8], weight: usize) -> P
     Poly64(c)
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Cbor)]
 pub struct ConsensusPublicKey {
-    pub rho: [u8; 32],
+    #[cbor(key = 1)]
+    pub rho: ByteArray<32>,
+    #[cbor(key = 2)]
     pub t_pub: Vec<Poly64>, // length K_C = 10
+    #[cbor(key = 3)]
     pub threshold: usize,
+    #[cbor(key = 4)]
     pub num_validators: usize,
+    #[cbor(key = 5)]
     pub dealer_count: usize,
 }
 
@@ -398,7 +405,7 @@ impl ConsensusPublicKey {
     pub fn digest(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
         sha3::Digest::update(&mut h, b"QTN-FASTPLANE-PK-V3|");
-        sha3::Digest::update(&mut h, self.rho);
+        sha3::Digest::update(&mut h, *self.rho);
         sha3::Digest::update(&mut h, (self.threshold as u32).to_be_bytes());
         sha3::Digest::update(&mut h, (self.num_validators as u32).to_be_bytes());
         for p in &self.t_pub {
@@ -429,16 +436,24 @@ impl Drop for ValidatorKeyShare {
 }
 
 /// Two-Round Rejection-Free Consensus Signature (`K_C = L_C = 10`, `Q_C = 2^52 - 4095`, `>= 128-bit` PQ).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Cbor)]
 pub struct ConsensusBlockSignature {
+    #[cbor(key = 1)]
     pub block_height: u64,
+    #[cbor(key = 2)]
     pub view_round: u64,
-    pub state_root: Hash256,
+    #[cbor(key = 3)]
+    pub state_root: ByteArray<32>,
+    #[cbor(key = 4)]
     pub signer_count: usize,
     /// FROST-style digest over all Round-1 per-validator commitments `{(id, w_i)}`.
-    pub round1_commit_digest: Hash256,
-    pub c_tilde: [u8; 32],
+    #[cbor(key = 5)]
+    pub round1_commit_digest: ByteArray<32>,
+    #[cbor(key = 6)]
+    pub c_tilde: ByteArray<32>,
+    #[cbor(key = 7)]
     pub w_commit: Vec<Poly64>, // length K_C = 10
+    #[cbor(key = 8)]
     pub z_resp: Vec<Poly64>,   // length L_C = 10
 }
 
@@ -475,7 +490,7 @@ impl ConsensusBlockSignature {
             &self.round1_commit_digest,
             &self.state_root,
         );
-        if !crate::ring::ct_eq_bytes(&expected_c_tilde, &self.c_tilde) {
+        if !crate::ring::ct_eq_bytes(&expected_c_tilde, &*self.c_tilde) {
             return false;
         }
 
@@ -705,7 +720,7 @@ impl FastConsensusPlane {
 
         Self {
             pk: ConsensusPublicKey {
-                rho,
+                rho: ByteArray::new(rho),
                 t_pub,
                 threshold,
                 num_validators,
@@ -871,10 +886,10 @@ impl FastConsensusPlane {
         ConsensusBlockSignature {
             block_height,
             view_round,
-            state_root,
+            state_root: ByteArray::new(state_root),
             signer_count,
-            round1_commit_digest: round1.round1_commit_digest,
-            c_tilde,
+            round1_commit_digest: ByteArray::new(round1.round1_commit_digest),
+            c_tilde: ByteArray::new(c_tilde),
             w_commit: round1.w_commit.clone(),
             z_resp,
         }
@@ -882,16 +897,25 @@ impl FastConsensusPlane {
 }
 
 /// Zero-MPC Post-Quantum Identity Credential (`PQ-ICCSA`) anchored to a `43-of-64` BFT block signature.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Cbor)]
 pub struct PqIccsaCredential {
+    #[cbor(key = 1)]
     pub identity_uri: String,
+    #[cbor(key = 2)]
     pub record_serial_hex: String,
+    #[cbor(key = 3)]
     pub spki_sha256_hex: String,
+    #[cbor(key = 4)]
     pub logged_at_height: u64,
+    #[cbor(key = 5)]
     pub updated_at_height: u64,
+    #[cbor(key = 6)]
     pub expires_at_height: u64,
+    #[cbor(key = 7)]
     pub is_active: bool,
+    #[cbor(key = 8)]
     pub smt_proof_hex: String,
+    #[cbor(key = 9)]
     pub block_consensus_sig: ConsensusBlockSignature,
 }
 
@@ -913,7 +937,7 @@ impl PqIccsaCredential {
         let Ok(proof) = CompressedSmtProof::from_bytes(&proof_bytes) else {
             return false;
         };
-        if proof.state_root != self.block_consensus_sig.state_root
+        if proof.state_root != *self.block_consensus_sig.state_root
             || proof.block_height != self.block_consensus_sig.block_height
         {
             return false;
@@ -924,14 +948,14 @@ impl PqIccsaCredential {
         let Ok(spki_vec) = hex::decode(&self.spki_sha256_hex) else {
             return false;
         };
-        let Ok(spki_sha256) = spki_vec.as_slice().try_into() else {
+        let Ok(spki_sha256): Result<[u8; 32], _> = spki_vec.as_slice().try_into() else {
             return false;
         };
 
         let rec = CtCertRecord {
-            serial_bytes,
+            serial_bytes: ByteBuf::from(serial_bytes),
             subject_dn: self.identity_uri.clone(),
-            spki_sha256,
+            spki_sha256: ByteArray::new(spki_sha256),
             logged_at_height: self.logged_at_height,
             updated_at_height: self.updated_at_height,
             expires_at_height: self.expires_at_height,

@@ -123,7 +123,7 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
         logged_at_height: leaf_active.logged_at_height,
         updated_at_height: leaf_active.logged_at_height,
         expires_at_height: leaf_active.expires_at_height,
-        compact_smt_proof_bytes: mtc_proof.to_bytes(),
+        compact_smt_proof_bytes: mtc_proof.to_bytes().into(),
     };
     mtc_bundle
         .verify_for_chrome_cqrs(
@@ -232,7 +232,7 @@ fn run_quantumtrust_v4_simulation() {
     let alice_init_cred = PasskeyCredential {
         cred_id: "alice-iphone-es256".into(),
         alg: CosePasskeyAlg::Es256Classical,
-        public_key_bytes: alice_p256_vk_sec1,
+        public_key_bytes: alice_p256_vk_sec1.into(),
     };
     let alice_cose_key_len = alice_init_cred.to_cose_key_cbor().unwrap().len();
     chain
@@ -255,7 +255,7 @@ fn run_quantumtrust_v4_simulation() {
             PasskeyCredential {
                 cred_id: "cdn-hsm-cose49".into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                public_key_bytes: ent_pk_bytes.to_vec(),
+                public_key_bytes: ent_pk_bytes.to_vec().into(),
             },
             0,
             true,
@@ -273,7 +273,7 @@ fn run_quantumtrust_v4_simulation() {
             PasskeyCredential {
                 cred_id: "val-pos-cose49".into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                public_key_bytes: val_pk_bytes.to_vec(),
+                public_key_bytes: val_pk_bytes.to_vec().into(),
             },
             0,
             true,
@@ -299,7 +299,7 @@ fn run_quantumtrust_v4_simulation() {
             new_cred: PasskeyCredential {
                 cred_id: "alice-passkey-cose49".into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                public_key_bytes: alice_pq_pk.into_bytes().to_vec(),
+                public_key_bytes: alice_pq_pk.into_bytes().to_vec().into(),
             },
             enable_pq_lock: true,
         },
@@ -330,7 +330,7 @@ fn run_quantumtrust_v4_simulation() {
             SystemPrimitivePayload::RequestThresholdX509Cert {
                 common_name: dom.clone(),
                 dns_sans: vec![dom],
-                subject_pk: sub_pk_bytes,
+                subject_pk: sub_pk_bytes.into(),
                 dacme_attestations: atts,
             },
             Some(&ent_sk),

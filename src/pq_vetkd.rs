@@ -35,8 +35,10 @@ use crate::fast_plane::{
 };
 use crate::ring::ct_eq_bytes;
 use crate::shamir::{signer_set_digest, validate_signer_set, NodeId, PairwisePrfBook};
+use cbor2::Cbor;
 use rand::{Rng, RngExt};
 use serde::{Deserialize, Serialize};
+use serde_bytes::{ByteArray, ByteBuf};
 use sha3::Sha3_256;
 use shake::{ExtendableOutput, Shake256, Update, XofReader};
 use std::collections::{BTreeMap, BTreeSet};
@@ -97,13 +99,19 @@ fn wire_vec_to_array(v: &[WirePoly64], label: &str) -> Result<[Poly64; K_IBE], S
 }
 
 /// Public Master Key of the `PQ-vetKD` System Primitive (`P^(0), P^(1)` over `R_{Q_C}^{10}`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PqVetKdMasterPublicKey {
-    pub rho_ibe: [u8; 32],
+    #[cbor(key = 1)]
+    pub rho_ibe: ByteArray<32>,
+    #[cbor(key = 2)]
     pub p0_master: Vec<WirePoly64>,
+    #[cbor(key = 3)]
     pub p1_master: Vec<WirePoly64>,
+    #[cbor(key = 4)]
     pub threshold: usize,
+    #[cbor(key = 5)]
     pub num_parties: usize,
+    #[cbor(key = 6)]
     pub dealer_count: usize,
 }
 
@@ -128,9 +136,11 @@ impl Drop for ReplicaVetKdShare {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PqTransportPublicKey {
-    pub rho_tpk: [u8; 32],
+    #[cbor(key = 1)]
+    pub rho_tpk: ByteArray<32>,
+    #[cbor(key = 2)]
     pub b_tpk: Vec<WirePoly64>,
 }
 
@@ -148,22 +158,33 @@ impl Drop for PqTransportSecretKey {
 
 /// Non-interactive Fiat-Shamir proof of knowledge of short `(r, e_1)` satisfying
 /// `A^T r + e_1 = u (mod Q_C)`, domain-bound to `(scope, identity, u, v, encrypted_payload)`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct CiphertextZkProof {
-    pub c_hash: [u8; 32],
+    #[cbor(key = 1)]
+    pub c_hash: ByteArray<32>,
+    #[cbor(key = 2)]
     pub t_zk: Vec<WirePoly64>,
+    #[cbor(key = 3)]
     pub z_r: Vec<WirePoly64>,
+    #[cbor(key = 4)]
     pub z_e: Vec<WirePoly64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct PqVetKdCiphertext {
+    #[cbor(key = 1)]
     pub canister_scope: String,
+    #[cbor(key = 2)]
     pub identity: String,
+    #[cbor(key = 3)]
     pub u_vec: Vec<WirePoly64>,
+    #[cbor(key = 4)]
     pub v_poly: WirePoly64,
-    pub encrypted_payload: Vec<u8>,
-    pub bchk_cca_tag: [u8; 32],
+    #[cbor(key = 5)]
+    pub encrypted_payload: ByteBuf,
+    #[cbor(key = 6)]
+    pub bchk_cca_tag: ByteArray<32>,
+    #[cbor(key = 7)]
     pub zk_proof: CiphertextZkProof,
 }
 
@@ -178,14 +199,19 @@ impl PqVetKdCiphertext {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct ReplicaEncryptedVetKdShare {
+    #[cbor(key = 1)]
     pub node_id: NodeId,
+    #[cbor(key = 2)]
     pub session_id: u64,
+    #[cbor(key = 3)]
     pub c1: Vec<WirePoly64>,
+    #[cbor(key = 4)]
     pub c2: WirePoly64,
     /// Optional ML-DSA-65 authentication signature produced by the P2P replica daemon.
-    #[serde(default)]
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub replica_sig_hex: String,
 }
 
@@ -212,9 +238,11 @@ impl ReplicaEncryptedVetKdShare {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AggregatedEncryptedVetKdShare {
+    #[cbor(key = 1)]
     pub c1_sum: Vec<WirePoly64>,
+    #[cbor(key = 2)]
     pub c2_sum: WirePoly64,
 }
 
@@ -314,7 +342,7 @@ fn derive_fo_coins_and_key(
 ) -> ([u8; 32], Vec<u8>) {
     let mut h = Shake256::default();
     h.update(b"QTN-PQVETKD-FO-V3|");
-    h.update(&mpk.rho_ibe);
+    h.update(&*mpk.rho_ibe);
     h.update(&(canister_scope.len() as u32).to_be_bytes());
     h.update(canister_scope.as_bytes());
     h.update(&(identity.len() as u32).to_be_bytes());
@@ -530,7 +558,7 @@ pub fn run_pq_vetkd_dkg<R: Rng>(
     }
 
     let mpk = PqVetKdMasterPublicKey {
-        rho_ibe,
+        rho_ibe: ByteArray::new(rho_ibe),
         p0_master: p0_master.iter().map(WirePoly64::from).collect(),
         p1_master: p1_master.iter().map(WirePoly64::from).collect(),
         threshold,
@@ -578,7 +606,7 @@ pub fn generate_transport_keypair<R: Rng>(
 
     (
         PqTransportPublicKey {
-            rho_tpk,
+            rho_tpk: ByteArray::new(rho_tpk),
             b_tpk: b_tpk.iter().map(WirePoly64::from).collect(),
         },
         PqTransportSecretKey { s_tpk },
@@ -676,7 +704,7 @@ pub fn pq_vetkd_encrypt<R: Rng>(
         }
 
         break CiphertextZkProof {
-            c_hash,
+            c_hash: ByteArray::new(c_hash),
             t_zk: t_zk.iter().map(WirePoly64::from).collect(),
             z_r: z_r.iter().map(WirePoly64::from).collect(),
             z_e: z_e.iter().map(WirePoly64::from).collect(),
@@ -707,8 +735,8 @@ pub fn pq_vetkd_encrypt<R: Rng>(
         identity: identity.to_string(),
         u_vec: u_vec.iter().map(WirePoly64::from).collect(),
         v_poly: WirePoly64::from(&v_poly),
-        encrypted_payload,
-        bchk_cca_tag,
+        encrypted_payload: ByteBuf::from(encrypted_payload),
+        bchk_cca_tag: ByteArray::new(bchk_cca_tag),
         zk_proof,
     }
 }
@@ -743,7 +771,7 @@ pub fn verify_ciphertext_zk_proof(
         &ct.encrypted_payload,
         &t_zk,
     );
-    if !ct_eq_bytes(&expected_c_hash, &ct.zk_proof.c_hash) {
+    if !ct_eq_bytes(&expected_c_hash, &*ct.zk_proof.c_hash) {
         return Err(
             "VETKD_ZK_REJECTED: scope/identity/payload binding mismatch with Fiat-Shamir challenge"
                 .into(),
@@ -952,7 +980,7 @@ pub fn client_decrypt_with_vetkd_share(
         &sigma,
     );
     sigma.zeroize();
-    if !ct_eq_bytes(&expected_tag, &ct.bchk_cca_tag) {
+    if !ct_eq_bytes(&expected_tag, &*ct.bchk_cca_tag) {
         k_stream.zeroize();
         return Err("IND-CCA BCHK tag check FAILED".into());
     }

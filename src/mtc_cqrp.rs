@@ -32,7 +32,8 @@ use crate::stash::NonceSamplingMode;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
 use rand::Rng;
-use serde::{Deserialize, Serialize};
+use cbor2::Cbor;
+use serde_bytes::{ByteArray, ByteBuf};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MTC_CANONICAL_ORIGIN: &str = "quantumtrust.network/mtc/g1";
@@ -49,26 +50,37 @@ pub const CHROME_CQRP_SHORTLIVED_BLOCKS: u64 = 7 * 86_400 / 2;
 pub const CQRP_SHORT_LIVED_VALIDITY_BLOCKS: u64 = 7 * 86_400 / 2;
 
 /// Independent third-party Transparency Log Mirror or FIPS 140-3 L3 HSM cosignature over a tree head.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct IndependentMirrorCosignature {
+    #[cbor(key = 1)]
     pub witness_id: String,
+    #[cbor(key = 2)]
     pub signature_hex: String,
 }
 
 /// MTC Window Tree Head signed by the `11-of-16` Root Committee and optionally co-signed by
 /// independent transparency log mirrors / off-the-shelf FIPS 140-3 L3 HSM witnesses (`t-of-n`).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct SignedMtcTreeHead {
+    #[cbor(key = 1)]
     pub origin: String,
+    #[cbor(key = 2)]
     pub window_id: u64,
+    #[cbor(key = 3)]
     pub finalized_block_height: u64,
+    #[cbor(key = 4)]
     pub active_cert_count: usize,
+    #[cbor(key = 5)]
     pub smt_root_hex: String,
     /// `false` in local software prototype runs; only `true` when backed by verified HSM quotes.
+    #[cbor(key = 6)]
     pub fips_140_3_l3_hsm_attested: bool,
+    #[cbor(key = 7)]
     pub hsm_attestation_mode: String,
+    #[cbor(key = 8)]
     pub threshold_mldsa65_sig_hex: String,
-    #[serde(default)]
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mirror_cosignatures: Vec<IndependentMirrorCosignature>,
 }
 
@@ -96,14 +108,18 @@ impl SignedMtcTreeHead {
         buf
     }
 
-    /// Encodes the tree head in deterministic RFC 8949 canonical CBOR (`cbor2`).
+    /// Encodes the tree head in compact deterministic RFC 8949 canonical CBOR (`cbor2`)
+    /// using integer keys and raw binary `bstr` root/signature fields.
     pub fn to_cbor_bytes(&self) -> Result<Vec<u8>, String> {
-        cbor2::to_canonical_vec(self).map_err(|e| e.to_string())
+        let repr = crate::stable_codec::SignedMtcTreeHeadRepr::try_from_domain(self)?;
+        cbor2::to_canonical_vec(&repr).map_err(|e| e.to_string())
     }
 
-    /// Decodes a `SignedMtcTreeHead` from RFC 8949 CBOR bytes.
+    /// Decodes a `SignedMtcTreeHead` from compact RFC 8949 CBOR bytes.
     pub fn from_cbor_bytes(bytes: &[u8]) -> Result<Self, String> {
-        cbor2::from_slice(bytes).map_err(|e| e.to_string())
+        let repr: crate::stable_codec::SignedMtcTreeHeadRepr =
+            cbor2::from_slice(bytes).map_err(|e| e.to_string())?;
+        Ok(repr.into_domain())
     }
 
     pub fn tbs_bytes(&self) -> Result<(Hash256, Vec<u8>), String> {
@@ -288,28 +304,41 @@ pub fn issue_threshold_mtc_tree_head<R: Rng>(
 
 /// TLS 1.3 Server Certificate Inclusion Bundle verified against a cached `SignedMtcTreeHead`.
 /// Proof size is `110 B` header + `32 B * non_empty_siblings` (`~748 B` at 1M active certs).
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct MtcTlsHandshakeBundle {
+    #[cbor(key = 1)]
     pub tree_head_window_id: u64,
+    #[cbor(key = 2)]
     pub issuer_ski_hex: String,
+    #[cbor(key = 3)]
     pub serial_hex: String,
+    #[cbor(key = 4)]
     pub subject_dn: String,
+    #[cbor(key = 5)]
     pub spki_sha256_hex: String,
+    #[cbor(key = 6)]
     pub logged_at_height: u64,
+    #[cbor(key = 7)]
     pub updated_at_height: u64,
+    #[cbor(key = 8)]
     pub expires_at_height: u64,
-    pub compact_smt_proof_bytes: Vec<u8>,
+    #[cbor(key = 9)]
+    pub compact_smt_proof_bytes: ByteBuf,
 }
 
 impl MtcTlsHandshakeBundle {
-    /// Encodes this handshake inclusion bundle as deterministic RFC 8949 canonical CBOR (`cbor2`).
+    /// Encodes this handshake inclusion bundle as compact deterministic RFC 8949 canonical CBOR (`cbor2`)
+    /// using integer keys and raw binary `bstr` fields.
     pub fn to_cbor_bytes(&self) -> Result<Vec<u8>, String> {
-        cbor2::to_canonical_vec(self).map_err(|e| format!("CBOR encode MTC bundle: {}", e))
+        let repr = crate::stable_codec::MtcTlsHandshakeBundleRepr::try_from_domain(self)?;
+        cbor2::to_canonical_vec(&repr).map_err(|e| format!("CBOR encode MTC bundle: {}", e))
     }
 
-    /// Decodes an `MtcTlsHandshakeBundle` from RFC 8949 CBOR (`cbor2`).
+    /// Decodes an `MtcTlsHandshakeBundle` from compact RFC 8949 CBOR (`cbor2`).
     pub fn from_cbor_bytes(bytes: &[u8]) -> Result<Self, String> {
-        cbor2::from_slice(bytes).map_err(|e| format!("CBOR decode MTC bundle: {}", e))
+        let repr: crate::stable_codec::MtcTlsHandshakeBundleRepr =
+            cbor2::from_slice(bytes).map_err(|e| format!("CBOR decode MTC bundle: {}", e))?;
+        Ok(repr.into_domain())
     }
 
     /// Browser-side MTC verification against a cached `SignedMtcTreeHead`.
@@ -355,9 +384,9 @@ impl MtcTlsHandshakeBundle {
 
         let expected_key = cert_smt_key(&issuer_ski, &serial_bytes);
         let expected_record = CtCertRecord {
-            serial_bytes,
+            serial_bytes: ByteBuf::from(serial_bytes),
             subject_dn: self.subject_dn.clone(),
-            spki_sha256,
+            spki_sha256: ByteArray::new(spki_sha256),
             logged_at_height: self.logged_at_height,
             updated_at_height: self.updated_at_height,
             expires_at_height: self.expires_at_height,

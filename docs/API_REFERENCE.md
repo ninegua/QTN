@@ -171,47 +171,62 @@ qtn-cose-key-es256 = {
   -3 => bstr .size 32   ; y coordinate
 }
 
-; P2P Replica TCP RPC Frame (4-byte big-endian length prefix + RFC 8949 CBOR)
+; P2P Replica TCP RPC Frame (4-byte big-endian length prefix + RFC 8949 integer-keyed CBOR)
 p2p-rpc-envelope = {
-  "rpc_nonce": uint,
-  "cose_sign1": bstr    ; COSE_Sign1(alg = -49, aad = "QTN-P2P-COSE-V3|" || u64be(rpc_nonce), payload = CBOR(P2pRpcRequest))
+  1 => uint,            ; rpc_nonce
+  2 => bstr             ; cose_sign1_bytes: COSE_Sign1(alg = -49, aad = "QTN-P2P-COSE-V3|" || u64be(rpc_nonce), payload = CBOR(P2pRpcRequest))
 }
 
-; SignedMtcTreeHead (GET /pki/mtc/tree-head?format=cbor)
+; SignedPasskeyTx (POST /chain/tx, Content-Type: application/cbor)
+signed-passkey-tx = {
+  1 => tstr,            ; chain_id
+  2 => bstr .size 16,   ; sender (AccountId)
+  3 => tstr,            ; cred_id
+  4 => uint,            ; nonce
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=29)
+  6 => bstr             ; signature (COSE_Sign1 bytes)
+}
+
+; SignedMtcTreeHead (GET /pki/mtc/tree-head?format=cbor & state.cbor, SignedMtcTreeHeadRepr)
 signed-mtc-tree-head = {
-  "origin": tstr,
-  "window_id": uint,
-  "finalized_block_height": uint,
-  "active_cert_count": uint,
-  "smt_root_hex": tstr,
-  "fips_140_3_l3_hsm_attested": bool,
-  "hsm_attestation_mode": tstr,
-  "threshold_mldsa65_sig_hex": tstr,
-  "mirror_cosignatures": [ * {
-    "witness_id": tstr,
-    "signature_hex": tstr
+  1 => tstr,            ; origin
+  2 => uint,            ; window_id
+  3 => uint,            ; finalized_block_height
+  ? 4 => uint,          ; active_cert_count (omitted if 0)
+  5 => bstr .size 32,   ; smt_root (raw 32-byte digest)
+  ? 6 => bool,          ; fips_140_3_l3_hsm_attested (omitted if false)
+  7 => tstr,            ; hsm_attestation_mode
+  8 => bstr .size 3309, ; threshold_mldsa65_sig (raw ML-DSA-65 signature)
+  ? 9 => [ * {          ; mirror_cosignatures (omitted if empty)
+    1 => tstr,          ; witness_id
+    2 => bstr .size 3309; signature (raw ML-DSA-65 signature)
   } ]
 }
 
-; MtcTlsHandshakeBundle (GET /pki/mtc/bundle/{serial_hex}?format=cbor)
+; MtcTlsHandshakeBundle (GET /pki/mtc/bundle/{serial_hex}?format=cbor, MtcTlsHandshakeBundleRepr)
 mtc-handshake-bundle = {
-  "tree_head_window_id": uint,
-  "issuer_ski_hex": tstr,
-  "serial_hex": tstr,
-  "subject_dn": tstr,
-  "spki_sha256_hex": tstr,
-  "logged_at_height": uint,
-  "updated_at_height": uint,
-  "expires_at_height": uint,
-  "compact_smt_proof_bytes": bstr ; "QTCT" magic + 110B header + 32B * non_empty_siblings
+  1 => uint,            ; tree_head_window_id
+  2 => bstr .size 20,   ; issuer_ski
+  3 => bstr,            ; serial
+  4 => tstr,            ; subject_dn
+  5 => bstr .size 32,   ; spki_sha256
+  6 => uint,            ; logged_at_height
+  7 => uint,            ; updated_at_height
+  8 => uint,            ; expires_at_height
+  9 => bstr             ; compact_smt_proof_bytes ("QTCT" magic + 110B header + 32B * non_empty_siblings)
 }
 
-; Persistent Devnet Snapshot (<data-dir>/state.cbor)
+; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr)
 devnet-keys-file = {
-  "schema_version": 4,
-  "warning": tstr,
-  "genesis_seed": bstr .size 32
+  1 => 5,               ; schema_version (STORAGE_SCHEMA_VERSION = 5)
+  2 => tstr,            ; warning
+  3 => bstr .size 32    ; genesis_seed
 }
+
+; Persistent Devnet Snapshot (<data-dir>/state.cbor, GatewaySnapshotRepr in src/stable_codec.rs)
+; Uses integer CBOR map keys (1..=19), raw bstr (ByteBuf / ByteArray<N>) for all binary/hash/sig fields,
+; leaf-only X.509 DER for issued certificates (key 16), 52-bit packed VetKD shares, omitted zero/empty
+; defaults, and includes ChainLedgerSnapshotRepr.pending_syscalls (key 16).
 ```
 
 ---

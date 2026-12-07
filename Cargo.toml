@@ -10,7 +10,7 @@ description = "QuantumTrust Network (qtn-core) Devnet Prototype: Self-Sustaining
 [dependencies]
 fips204 = "0.5"
 p256 = { version = "0.13", features = ["ecdsa"] }
-cbor2 = "1.2"
+cbor2 = { version = "1.2", features = ["derive"] }
 cose2 = "0.7"
 sha2 = "0.11"
 sha3 = "0.12"
@@ -20,6 +20,7 @@ rand_chacha = "0.10"
 rayon = "1.10"
 hex = "0.4"
 serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
 serde_json = "1"
 base64 = "0.23"
 zeroize = "1"

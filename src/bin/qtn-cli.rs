@@ -158,7 +158,9 @@ impl KeyFile {
         Ok(PasskeyCredential {
             cred_id: self.cred_id.clone(),
             alg: self.cose_alg()?,
-            public_key_bytes: hex::decode(&self.public_key_hex).map_err(|e| e.to_string())?,
+            public_key_bytes: hex::decode(&self.public_key_hex)
+                .map_err(|e| e.to_string())?
+                .into(),
         })
     }
 
@@ -641,7 +643,7 @@ fn run() -> Result<(), String> {
             let cred = PasskeyCredential {
                 cred_id: cred_id.clone(),
                 alg: cose_alg,
-                public_key_bytes: pk_bytes.clone(),
+                public_key_bytes: pk_bytes.clone().into(),
             };
             let t0 = Instant::now();
             let (acct_id, dnonce, attempts) = if let Some(ref filter) = vanity_filter {
@@ -906,7 +908,7 @@ fn run() -> Result<(), String> {
                         new_account_id: nk.account_id()?,
                         initial_cred: nk.to_credential()?,
                         derivation_nonce: nk.derivation_nonce()?,
-                        initial_pop,
+                        initial_pop: initial_pop.into(),
                         pq_lock,
                         initial_bond_uqtn: bond,
                         initial_liquid_uqtn: liq,

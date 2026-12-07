@@ -56,8 +56,8 @@ use crate::shamir::{setup_pairwise_prf_network, NodeId};
 use crate::signer::{aggregate_bundle_and_finalize, ThresholdSignError};
 use crate::smt_ct::{cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256};
 use crate::storage::{
-    load_cbor_if_exists, load_or_create_devnet_seed, replica_wal_path, save_cbor_atomic,
-    state_snapshot_path, STORAGE_SCHEMA_VERSION,
+    load_compact_cbor_if_exists, load_or_create_devnet_seed, replica_wal_path,
+    save_compact_cbor_atomic, state_snapshot_path, STORAGE_SCHEMA_VERSION,
 };
 use crate::time_util::{
     compute_ari_window_rfc3339, format_rfc3339_from_unix, leaf_validity_window, unix_now_secs,
@@ -77,7 +77,9 @@ use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use p256::EncodedPoint;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha20Rng;
+use cbor2::Cbor;
 use serde::{Deserialize, Serialize};
+use serde_bytes::{ByteArray, ByteBuf};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -197,7 +199,7 @@ impl DecodedAcmeKey {
             CosePasskeyAlg::MlDsa65PostQuantum => {
                 let arr: [u8; PK_BYTES] = cred
                     .public_key_bytes
-                    .as_slice()
+                    .as_ref()
                     .try_into()
                     .map_err(|_| format!("expected {}B ML-DSA-65 public key", PK_BYTES))?;
                 Ok(Self::MlDsa65(arr))
@@ -493,58 +495,102 @@ impl AcmeAccountStatus {
 /// exclusively on-chain in `QuantumTrustChain.accounts[&account_id]` (single source of truth,
 /// zero split-brain!). PII (`contacts`) stays off-chain and `deactivated` only halts ACME access
 /// without freezing on-chain `QTN` balances or stake.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AcmeAccountMeta {
+    #[cbor(key = 1)]
     pub account_id: AccountId,
+    #[cbor(key = 2)]
     pub active_cred_id: String,
+    #[cbor(key = 3)]
     pub thumbprint: String,
+    #[cbor(key = 4)]
     pub contacts: Vec<String>,
+    #[cbor(key = 5)]
     pub status: AcmeAccountStatus,
+    #[cbor(key = 6)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sponsor_id: Option<String>,
 }
 
 /// Compatibility alias for [`AcmeAccountMeta`].
 pub type AcmeAccount = AcmeAccountMeta;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AcmeAuthz {
+    #[cbor(key = 1)]
     pub authz_id: String,
+    #[cbor(key = 2)]
     pub order_id: String,
+    #[cbor(key = 3)]
     pub account_id: AccountId,
+    #[cbor(key = 4)]
     pub domain: String,
+    #[cbor(key = 5)]
     pub wildcard: bool,
+    #[cbor(key = 6)]
     pub status: String,
+    #[cbor(key = 7)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub http_chall_id: Option<String>,
+    #[cbor(key = 8)]
     pub dns_chall_id: String,
+    #[cbor(key = 9)]
     pub token: String,
+    #[cbor(key = 10)]
     pub http_chall_status: String,
+    #[cbor(key = 11)]
     pub dns_chall_status: String,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attestations: Vec<SignedNodeAcmeAttestation>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct AcmeOrder {
+    #[cbor(key = 1)]
     pub order_id: String,
+    #[cbor(key = 2)]
     pub account_id: AccountId,
+    #[cbor(key = 3)]
     pub domains: Vec<String>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uri_sans: Vec<String>,
+    #[cbor(key = 5)]
     pub profile_name: String, // "tls-server" | "shortlived" | "tls-client" | "mtls"
+    #[cbor(key = 6)]
     pub status: String,
+    #[cbor(key = 7)]
     pub expires_rfc3339: String,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub authz_ids: Vec<String>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_id: Option<String>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cert_serial_hex: Option<String>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ari_cert_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct CertAriMeta {
-    pub serial_be: Vec<u8>,
+    #[cbor(key = 1)]
+    pub serial_be: ByteBuf,
+    #[cbor(key = 2)]
     pub cert_id: String,
+    #[cbor(key = 3)]
     pub ari_cert_id: String,
+    #[cbor(key = 4)]
     pub profile_name: String,
+    #[cbor(key = 5)]
     pub not_before_unix: u64,
+    #[cbor(key = 6)]
     pub not_after_unix: u64,
+    #[cbor(key = 7)]
     pub revoked: bool,
 }
 
@@ -589,27 +635,57 @@ struct FaucetHttpRequest {
 }
 
 /// Complete CBOR-serializable gateway + chain snapshot stored atomically at `<data_dir>/state.cbor`.
-#[derive(Clone, Serialize, Deserialize)]
-struct GatewayPersistentSnapshot {
-    schema_version: u32,
-    root_cert_der: Vec<u8>,
-    ica_cert_der: Vec<u8>,
-    latest_crl_der: Vec<u8>,
-    latest_mtc_tree_head: SignedMtcTreeHead,
-    mtc_window_id: u64,
-    next_vetkd_session: u64,
-    sponsor_accounts: Vec<(String, AccountId)>,
-    iccsa_uri_index: Vec<(String, Hash256)>,
-    iccsa_uri_owners: Vec<(String, AccountId)>,
-    blocks: Vec<PkiBlockHeader>,
-    accounts: Vec<AcmeAccountMeta>,
-    orders: Vec<AcmeOrder>,
-    authzs: Vec<AcmeAuthz>,
-    chall_to_authz: Vec<(String, (String, String))>, // chall_id -> (authz_id, "http-01"|"dns-01")
-    issued_certs_pem_chain: Vec<(String, String)>,
-    cert_id_to_account: Vec<(String, AccountId)>,
-    cert_ari_meta: Vec<CertAriMeta>,
-    chain_snapshot: ChainLedgerSnapshot,
+#[derive(Clone, Debug, Cbor)]
+pub(crate) struct GatewayPersistentSnapshot {
+    #[cbor(key = 1)]
+    pub(crate) schema_version: u32,
+    #[cbor(key = 2)]
+    pub(crate) root_cert_der: ByteBuf,
+    #[cbor(key = 3)]
+    pub(crate) ica_cert_der: ByteBuf,
+    #[cbor(key = 4)]
+    pub(crate) latest_crl_der: ByteBuf,
+    #[cbor(key = 5)]
+    pub(crate) latest_mtc_tree_head: SignedMtcTreeHead,
+    #[cbor(key = 6)]
+    pub(crate) mtc_window_id: u64,
+    #[cbor(key = 7)]
+    pub(crate) next_vetkd_session: u64,
+    #[cbor(key = 8)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) sponsor_accounts: Vec<(String, AccountId)>,
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) iccsa_uri_index: Vec<(String, ByteArray<32>)>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) iccsa_uri_owners: Vec<(String, AccountId)>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) blocks: Vec<PkiBlockHeader>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) accounts: Vec<AcmeAccountMeta>,
+    #[cbor(key = 13)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) orders: Vec<AcmeOrder>,
+    #[cbor(key = 14)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) authzs: Vec<AcmeAuthz>,
+    #[cbor(key = 15)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) chall_to_authz: Vec<(String, (String, String))>, // chall_id -> (authz_id, "http-01"|"dns-01")
+    #[cbor(key = 16)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) issued_certs_pem_chain: Vec<(String, String)>,
+    #[cbor(key = 17)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cert_id_to_account: Vec<(String, AccountId)>,
+    #[cbor(key = 18)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) cert_ari_meta: Vec<CertAriMeta>,
+    #[cbor(key = 19)]
+    pub(crate) chain_snapshot: ChainLedgerSnapshot,
 }
 
 pub struct AcmeGatewayState {
@@ -760,7 +836,7 @@ impl AcmeGatewayState {
                     .cloned()
                     .unwrap_or_else(|| this_update_utc.to_string());
                 revoked_entries.push(RevokedEntry {
-                    serial_be: rec.serial_bytes.clone(),
+                    serial_be: rec.serial_bytes.to_vec(),
                     revocation_utc: orig_date,
                     reason_code,
                 });
@@ -799,9 +875,9 @@ impl AcmeGatewayState {
         };
         let snap = GatewayPersistentSnapshot {
             schema_version: STORAGE_SCHEMA_VERSION,
-            root_cert_der: self.chain.root_cert_der.clone(),
-            ica_cert_der: self.chain.ica_cert_der.clone(),
-            latest_crl_der: self.latest_crl_der.clone(),
+            root_cert_der: ByteBuf::from(self.chain.root_cert_der.clone()),
+            ica_cert_der: ByteBuf::from(self.chain.ica_cert_der.clone()),
+            latest_crl_der: ByteBuf::from(self.latest_crl_der.clone()),
             latest_mtc_tree_head: self.latest_mtc_tree_head.clone(),
             mtc_window_id: self.mtc_window_id,
             next_vetkd_session: self.next_vetkd_session,
@@ -813,7 +889,7 @@ impl AcmeGatewayState {
             iccsa_uri_index: self
                 .iccsa_uri_index
                 .iter()
-                .map(|(k, v)| (k.clone(), *v))
+                .map(|(k, v)| (k.clone(), ByteArray::new(*v)))
                 .collect(),
             iccsa_uri_owners: self
                 .iccsa_uri_owners
@@ -843,7 +919,7 @@ impl AcmeGatewayState {
             chain_snapshot: self.chain.export_ledger_snapshot(),
         };
         let path = state_snapshot_path(dir);
-        if let Err(e) = save_cbor_atomic(&path, &snap, false) {
+        if let Err(e) = save_compact_cbor_atomic(&path, &snap, false) {
             eprintln!("[qtn-core] WARNING: failed to persist {}: {}", path.display(), e);
         }
     }
@@ -868,7 +944,7 @@ impl AcmeGatewayState {
         let rev_cnt = self.chain.smt_ct.records.len() - active_cnt;
         self.blocks.push(PkiBlockHeader {
             height: self.chain.height,
-            smt_ct_state_root: self.chain.smt_ct.root(),
+            smt_ct_state_root: ByteArray::new(self.chain.smt_ct.root()),
             active_certs: active_cnt,
             revoked_certs: rev_cnt,
         });
@@ -888,11 +964,11 @@ impl AcmeGatewayState {
             issuer_ski_hex: hex::encode(self.chain.ica_ski),
             serial_hex: hex::encode(&rec.serial_bytes),
             subject_dn: rec.subject_dn.clone(),
-            spki_sha256_hex: hex::encode(rec.spki_sha256),
+            spki_sha256_hex: hex::encode(*rec.spki_sha256),
             logged_at_height: rec.logged_at_height,
             updated_at_height: rec.updated_at_height,
             expires_at_height: rec.expires_at_height,
-            compact_smt_proof_bytes: proof.to_bytes(),
+            compact_smt_proof_bytes: ByteBuf::from(proof.to_bytes()),
         })
     }
 
@@ -977,7 +1053,7 @@ pub fn start_gateway_with_config(
     // Load prior snapshot BEFORE provisioning nonce bundles so we skip all WAL-consumed IDs!
     let prior_snap: Option<GatewayPersistentSnapshot> = if let Some(ref dir) = config.data_dir {
         let sp = state_snapshot_path(dir);
-        let loaded = load_cbor_if_exists::<GatewayPersistentSnapshot>(&sp)?;
+        let loaded = load_compact_cbor_if_exists::<GatewayPersistentSnapshot>(&sp)?;
         if let Some(ref s) = loaded {
             if s.schema_version != STORAGE_SCHEMA_VERSION {
                 return Err(format!(
@@ -1032,8 +1108,8 @@ pub fn start_gateway_with_config(
     let mut sponsor_accounts: BTreeMap<String, AccountId> = config.sponsor_account_overrides.clone();
     let mut public_bundle_queue = VecDeque::new();
     if let Some(ref snap) = prior_snap {
-        chain.root_cert_der = snap.root_cert_der.clone();
-        chain.ica_cert_der = snap.ica_cert_der.clone();
+        chain.root_cert_der = snap.root_cert_der.to_vec();
+        chain.ica_cert_der = snap.ica_cert_der.to_vec();
         chain.restore_ledger_snapshot(snap.chain_snapshot.clone())?;
         for (kid, aid) in &snap.sponsor_accounts {
             sponsor_accounts.entry(kid.clone()).or_insert(*aid);
@@ -1071,7 +1147,7 @@ pub fn start_gateway_with_config(
                     PasskeyCredential {
                         cred_id: format!("sponsor-{}", kid),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                        public_key_bytes: pk_bytes.to_vec(),
+                        public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
                     },
                     true,
                     100 * MICRO_QTN,
@@ -1151,10 +1227,14 @@ pub fn start_gateway_with_config(
     };
 
     if let Some(snap) = prior_snap {
-        state.latest_crl_der = snap.latest_crl_der;
+        state.latest_crl_der = snap.latest_crl_der.into_vec();
         state.mtc_window_id = snap.mtc_window_id;
         state.next_vetkd_session = snap.next_vetkd_session;
-        state.iccsa_uri_index = snap.iccsa_uri_index.into_iter().collect();
+        state.iccsa_uri_index = snap
+            .iccsa_uri_index
+            .into_iter()
+            .map(|(k, v)| (k, v.into_array()))
+            .collect();
         state.iccsa_uri_owners = snap.iccsa_uri_owners.into_iter().collect();
         state.blocks = snap.blocks;
         state.accounts = snap
@@ -1178,7 +1258,7 @@ pub fn start_gateway_with_config(
         for m in snap.cert_ari_meta {
             state
                 .cert_ari_by_serial
-                .insert(m.serial_be.clone(), m.ari_cert_id.clone());
+                .insert(m.serial_be.to_vec(), m.ari_cert_id.clone());
             state.cert_ari_by_id.insert(m.ari_cert_id.clone(), m);
         }
         // Re-certify latest SMT root so ICCSA fetches work immediately after restart
@@ -1189,7 +1269,7 @@ pub fn start_gateway_with_config(
         let genesis_snapshot: Vec<(u64, Hash256)> = state
             .blocks
             .iter()
-            .map(|b| (b.height, b.smt_ct_state_root))
+            .map(|b| (b.height, b.smt_ct_state_root.into_array()))
             .collect();
         for (h, r) in genesis_snapshot {
             state.certify_smt_root(h, r);
@@ -1999,7 +2079,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         let cred = PqIccsaCredential {
             identity_uri: uri_str,
             record_serial_hex: hex::encode(&rec.serial_bytes),
-            spki_sha256_hex: hex::encode(rec.spki_sha256),
+            spki_sha256_hex: hex::encode(*rec.spki_sha256),
             logged_at_height: rec.logged_at_height,
             updated_at_height: rec.updated_at_height,
             expires_at_height: rec.expires_at_height,
@@ -2296,7 +2376,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     "smtKeyHex": hex::encode(k),
                     "serialHex": hex::encode(&r.serial_bytes),
                     "subjectDn": r.subject_dn,
-                    "spkiSha256Hex": hex::encode(r.spki_sha256),
+                    "spkiSha256Hex": hex::encode(*r.spki_sha256),
                     "loggedAtHeight": r.logged_at_height,
                     "updatedAtHeight": r.updated_at_height,
                     "expiresAtHeight": r.expires_at_height,
@@ -2394,7 +2474,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 Some(PasskeyCredential {
                     cred_id: cid.clone(),
                     alg,
-                    public_key_bytes: pk_bytes,
+                    public_key_bytes: ByteBuf::from(pk_bytes),
                 })
             }
             _ => None,
@@ -2563,9 +2643,9 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
 
         let prev_smt = st.chain.smt_ct.clone();
         let rec = CtCertRecord {
-            serial_bytes: serial_be.clone(),
+            serial_bytes: ByteBuf::from(serial_be.clone()),
             subject_dn: reg_req.identity_uri.clone(),
-            spki_sha256,
+            spki_sha256: ByteArray::new(spki_sha256),
             logged_at_height: target_height,
             updated_at_height: target_height,
             expires_at_height: expires_at,
@@ -2998,7 +3078,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
 
         let active_cred_id = if let Some(chain_acct) = st.chain.accounts.get(&acct_id) {
             if let Some(matched) = chain_acct.credentials.values().find(|c| {
-                c.alg == decoded.cose_alg() && c.public_key_bytes.as_slice() == decoded.as_bytes()
+                c.alg == decoded.cose_alg() && c.public_key_bytes.as_ref() == decoded.as_bytes()
             }) {
                 if chain_acct.pq_lock && matched.alg == CosePasskeyAlg::Es256Classical {
                     send_acme_problem(
@@ -3033,7 +3113,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 PasskeyCredential {
                     cred_id: cid.clone(),
                     alg: decoded.cose_alg(),
-                    public_key_bytes: decoded.as_bytes().to_vec(),
+                    public_key_bytes: ByteBuf::from(decoded.as_bytes().to_vec()),
                 },
                 derivation_nonce,
                 false,
@@ -3195,7 +3275,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 PasskeyCredential {
                     cred_id: cid.clone(),
                     alg: new_decoded.cose_alg(),
-                    public_key_bytes: new_decoded.as_bytes().to_vec(),
+                    public_key_bytes: ByteBuf::from(new_decoded.as_bytes().to_vec()),
                 },
             );
             if req_pq_lock {
@@ -3925,9 +4005,9 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         let prev_smt = st.chain.smt_ct.clone();
 
         let rec = CtCertRecord {
-            serial_bytes: serial_be.clone(),
+            serial_bytes: ByteBuf::from(serial_be.clone()),
             subject_dn: sanitized_subject.display_dn(),
-            spki_sha256,
+            spki_sha256: ByteArray::new(spki_sha256),
             logged_at_height: target_height,
             updated_at_height: target_height,
             expires_at_height: expires_at,
@@ -4011,7 +4091,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         st.cert_ari_by_id.insert(
             ari_cert_id.clone(),
             CertAriMeta {
-                serial_be,
+                serial_be: ByteBuf::from(serial_be),
                 cert_id: cert_id.clone(),
                 ari_cert_id: ari_cert_id.clone(),
                 profile_name: order.profile_name,

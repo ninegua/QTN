@@ -15,27 +15,39 @@
 //!   Production CQRP deployments must migrate to persistent storage with radix path compression
 //!   and an **append-only dense IETF PLANTS Merkle tree** for public browser MTC windows.
 
-use serde::{Deserialize, Serialize};
+use cbor2::Cbor;
+use serde_bytes::{ByteArray, ByteBuf};
 use sha3::{Digest, Sha3_256};
 use std::collections::BTreeMap;
 
 pub type Hash256 = [u8; 32];
+pub type Bytes32 = ByteArray<32>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Cbor)]
 pub enum CertLifecycleStatus {
     Active,
-    Revoked { reason_code: u8 },
+    Revoked {
+        #[cbor(key = 1)]
+        reason_code: u8,
+    },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct CtCertRecord {
-    pub serial_bytes: Vec<u8>,
+    #[cbor(key = 1)]
+    pub serial_bytes: ByteBuf,
+    #[cbor(key = 2)]
     pub subject_dn: String,
-    pub spki_sha256: Hash256,
+    #[cbor(key = 3)]
+    pub spki_sha256: Bytes32,
+    #[cbor(key = 4)]
     pub logged_at_height: u64,
+    #[cbor(key = 5)]
     pub updated_at_height: u64,
     /// Protocol-committed expiry block height (included in `leaf_hash()`!).
+    #[cbor(key = 6)]
     pub expires_at_height: u64,
+    #[cbor(key = 7)]
     pub status: CertLifecycleStatus,
 }
 
@@ -56,7 +68,7 @@ impl CtCertRecord {
         out.extend_from_slice(&self.serial_bytes);
         out.extend_from_slice(&(subj.len() as u16).to_be_bytes());
         out.extend_from_slice(subj);
-        out.extend_from_slice(&self.spki_sha256);
+        out.extend_from_slice(&*self.spki_sha256);
         out.extend_from_slice(&self.logged_at_height.to_be_bytes());
         out.extend_from_slice(&self.updated_at_height.to_be_bytes());
         out.extend_from_slice(&self.expires_at_height.to_be_bytes());
@@ -187,12 +199,18 @@ impl CompressedSmtProof {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Cbor)]
 pub struct SmtTreeSnapshot {
+    #[cbor(key = 1)]
     pub block_height: u64,
-    pub expected_root: Hash256,
-    pub records: Vec<(Hash256, CtCertRecord)>,
-    pub revocation_dates: Vec<(Hash256, String)>,
+    #[cbor(key = 2)]
+    pub expected_root: Bytes32,
+    #[cbor(key = 3)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<(Bytes32, CtCertRecord)>,
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revocation_dates: Vec<(Bytes32, String)>,
 }
 
 #[derive(Clone)]
@@ -258,16 +276,16 @@ impl SparseMerklePkiTree {
     pub fn to_snapshot(&self) -> SmtTreeSnapshot {
         SmtTreeSnapshot {
             block_height: self.block_height,
-            expected_root: self.root(),
+            expected_root: ByteArray::new(self.root()),
             records: self
                 .records
                 .iter()
-                .map(|(k, v)| (*k, v.clone()))
+                .map(|(k, v)| (ByteArray::new(*k), v.clone()))
                 .collect(),
             revocation_dates: self
                 .revocation_dates
                 .iter()
-                .map(|(k, v)| (*k, v.clone()))
+                .map(|(k, v)| (ByteArray::new(*k), v.clone()))
                 .collect(),
         }
     }
@@ -276,13 +294,13 @@ impl SparseMerklePkiTree {
     pub fn from_snapshot(snap: SmtTreeSnapshot) -> Result<Self, String> {
         let mut tree = Self::new();
         for (k, rec) in snap.records {
-            tree.upsert_record(k, rec, snap.block_height);
+            tree.upsert_record(k.into_array(), rec, snap.block_height);
         }
         tree.block_height = snap.block_height;
         for (k, dt) in snap.revocation_dates {
-            tree.revocation_dates.insert(k, dt);
+            tree.revocation_dates.insert(k.into_array(), dt);
         }
-        if tree.root() != snap.expected_root {
+        if tree.root() != snap.expected_root.into_array() {
             return Err("SMT-CT snapshot integrity check failed: reconstructed root mismatch".into());
         }
         Ok(tree)
