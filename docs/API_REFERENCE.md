@@ -1,6 +1,6 @@
-# QuantumTrust Network API & Wire Format Reference (`v0.4.0`)
+# QuantumTrust Network API & Wire Format Reference (`v0.5.0`)
 
-[User Guide (EN)](USER_GUIDE.md) · [用户指南 (中文)](USER_GUIDE.zh-CN.md) · [Protocol Blueprint](QUANTUMTRUST_BLUEPRINT.md)
+[User Guide (EN)](USER_GUIDE.md) · [用户指南 (中文)](USER_GUIDE.zh-CN.md) · [Protocol Blueprint](QUANTUMTRUST_BLUEPRINT.md) · [Unified AccountId Spec](ACCOUNT_ID_DESIGN.md)
 
 Default base URL: `http://127.0.0.1:18880` (override externally with `--public-url`).
 HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers, max **8 KiB** header line, **10 s** I/O timeouts, **128** concurrent connections, **`10,000`** active FIFO `Replay-Nonce`s.
@@ -16,9 +16,9 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 | `GET` | `/acme/directory` | Public | Directory discovery (`newNonce`, `newAccount`, `newOrder`, `revokeCert`, `keyChange`, `renewalInfo`, `meta.profiles`, `meta.supportedAccountJwsAlgs`) |
 | `HEAD` / `GET` | `/acme/new-nonce` | Public | Returns fresh anti-replay `Replay-Nonce` header (`200` for HEAD, `204` for GET) |
 | `GET` | `/acme/renewal-info/{certID}` | Public | Dynamic RFC 9773 ARI (`b64url(AKI).b64url(serial)` or serial hex); includes `Retry-After: 21600`. Shifts immediately to `[now, now+1h]` when revoked |
-| `POST` | `/acme/new-account` | JWS (`jwk`) | Create or fetch account (`ML-DSA-65` or `ES256`). Optional `externalAccountBinding` (`HS256`) for Web2 Sponsor billing |
-| `POST` | `/acme/key-change` | JWS (`kid`) + inner JWS (`jwk`) | Rotate account key (`ES256 → ML-DSA-65` supported). Optional inner `"pqLock": true` enables irreversible quantum ratchet |
-| `POST` | `/acme/acct/{id}` | JWS (`kid`) | Fetch account state, update `contact`, or set `"status": "deactivated"` |
+| `POST` | `/acme/new-account` | JWS (`jwk`) | Create or fetch unified account (`ML-DSA-65` or `ES256`). Optional `accountNonce` (base-10 `u128` string, default `"0"`) & `accountId` assertion for vanity IDs; optional `externalAccountBinding` (`HS256`) for Web2 Sponsor billing. `Location: .../acme/acct/{22-b64url}` |
+| `POST` | `/acme/key-change` | JWS (`kid`) + inner JWS (`jwk`) | Rotate account key (`ES256 → ML-DSA-65` supported). Optional inner `"pqLock": true` enables irreversible quantum ratchet; optional `"revokeOldChainKey": true` also removes previous credential from on-chain `AccountState` |
+| `POST` | `/acme/acct/{id}` | JWS (`kid`) | Fetch account state (`{id}` is the 22-char canonical Base64URL `AccountId`), update `contact`, or set `"status": "deactivated"` (ACME-only; does not freeze on-chain `QTN`) |
 | `POST` | `/acme/acct/{id}/orders` | JWS (`kid`) | List order URLs owned by `{id}` |
 | `POST` | `/acme/new-order` | JWS (`kid`) | Create order with `identifiers` (`dns`, plus `uri` on `tls-client`/`mtls`) and optional `profile` (`tls-server`, `shortlived`, `tls-client`, `mtls`) |
 | `POST` | `/acme/authz/{id}` | JWS (`kid`, POST-as-GET) | Fetch authorization status and challenges (`http-01` + `dns-01`; wildcards `*.domain` expose `dns-01` only) |
@@ -51,7 +51,7 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeFiatSponsorBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, reward pools, config |
-| `GET` | `/chain/account/{64-hex}` | Public | `application/json` | Account balances, `delegatedUqtn`, `unbondingUqtn`, `availableEnergy`, `txNonce`, `pqLock`, `guardianAccountHex`, credentials (with `coseKeyCborHex`), delegations |
+| `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `delegatedUqtn`, `unbondingUqtn`, `availableEnergy`, `txNonce`, `pqLock`, `guardianAccount`, credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
 | `GET` | `/chain/blocks?from=H&limit=N` | Public | `application/json` | Paginated `FinalizedBlockSummary` list (`limit <= 200`) |
 | `GET` | `/chain/block/{height}` | Public | `application/json` | Single `FinalizedBlockSummary` |
 | `GET` | `/chain/receipt/{call_id}` | Public | `application/json` | Async post-finality threshold syscall receipt (`VetKdDerived` / `X509CertificateIssued`) |
@@ -98,7 +98,8 @@ Inside `POST /acme/new-account` payload:
 - **Protected header**: `alg = -49` (`ML-DSA-65`, `ctx = b"webauthn-cose-49-mldsa65-rfc9964"`) or `alg = -7` (`ES256`, 64-byte raw `r || s`, RFC 9053).
 - **Unprotected/header `kid`**: UTF-8 bytes of `tx.cred_id`.
 - **Payload**: 32-byte `SHA3-256` length-prefixed `SignedPasskeyTx::signing_digest()`.
-- **External AAD**: `"QTN-COSE-TX-V3|" || u32be(len(chain_id)) || chain_id || sender[32] || u64be(nonce)`.
+- **External AAD**: `"QTN-COSE-TX-V5|" || u32be(len(chain_id)) || chain_id || sender[16] || u64be(nonce)`.
+- **`RegisterAccount` PoP**: Mandatory `COSE_Sign1` signed by `initial_cred` over `SHA3-256("QTN-ACCOUNT-POP-V5|" || hash_str(chain_id) || new_account_id[16] || u128be(derivation_nonce) || hash_str(cred_id) || pq_lock_u8)` with AAD `"QTN-COSE-POP-V5|" || u32be(len(chain_id)) || chain_id || new_account_id[16] || u128be(derivation_nonce)`.
 
 ---
 
@@ -107,7 +108,8 @@ Inside `POST /acme/new-account` payload:
 ### `POST /chain/faucet`
 ```json
 {
-  "account_id_hex": "<64-hex AccountId>",
+  "account_id": "<22-char canonical Base64URL AccountId>",
+  "derivation_nonce": "0",
   "cred_id": "pq-key-1",
   "alg": "ML-DSA-65",
   "public_key_hex": "<3904-hex 1952B ML-DSA-65 PK>",
@@ -128,7 +130,7 @@ Inside `POST /acme/new-account` payload:
   "qtnAriCertId": "<b64url AKI>.<b64url serial>",
   "qtnMtcWindowId": 2,
   "qtnFeeReceipt": {
-    "payer_account_hex": "...",
+    "payer_account": "<22-char canonical Base64URL AccountId>",
     "sponsored": false,
     "sponsor_id": null,
     "used_energy": true,

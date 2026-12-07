@@ -567,7 +567,7 @@ fn fetch_http01_token(
         .map_err(|e| e.to_string())?;
 
     let req = format!(
-        "GET /.well-known/acme-challenge/{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: QuantumTrust-dACME-Validator/0.4.0\r\nConnection: close\r\n\r\n",
+        "GET /.well-known/acme-challenge/{} HTTP/1.1\r\nHost: {}\r\nUser-Agent: QuantumTrust-dACME-Validator/0.5.0\r\nConnection: close\r\n\r\n",
         token, domain
     );
     stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;

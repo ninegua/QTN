@@ -1,7 +1,8 @@
-//! `qtn-cli` (`v0.4.0`) — Zero-Dependency User & Developer CLI for QuantumTrust Network.
+//! `qtn-cli` (`v0.5.0`) — Zero-Dependency User & Developer CLI for QuantumTrust Network.
 //!
 //! Supports:
 //! - Post-quantum `ML-DSA-65` (`COSE -49`, RFC 9964) & classical `ES256` (`COSE -7`, P-256) keygen
+//! - High-speed parallel zero-private-key vanity `AccountId` mining (`vanity`, `keygen --prefix/--suffix`)
 //! - Devnet faucet funding & account inspection (balances, proportional `Quota` energy, `COSE_Key`)
 //! - Signed `COSE_Sign1` on-chain transactions via **CBOR (`application/cbor`, `cbor2`)** or JSON:
 //!   `transfer`, `bond`, `unbond`, `claim`, `delegate`, `undelegate`, `add-key`, `revoke-key`,
@@ -18,10 +19,14 @@ use fips204::ml_dsa_65;
 use fips204::traits::{KeyGen, SerDes, Signer as FipsSigner};
 use p256::ecdsa::signature::Signer as P256Signer;
 use p256::ecdsa::{Signature as P256Signature, SigningKey as P256SigningKey};
+use qtn_core::account_id::{
+    canonicalize_public_key_bytes, mine_vanity_account_id, parse_u128_nonce_str,
+    try_derive_user_account_id, VanityFilter,
+};
 use qtn_core::acme_server::{AcmeJwk, IccsaRegisterRequest, IccsaRevokeRequest, VetKdDeriveHttpRequest};
 use qtn_core::chain_kernel::{
-    derive_account_id, sign_passkey_tx_for_chain, AccountId, CosePasskeyAlg, PasskeyCredential,
-    SystemPrimitivePayload, DEFAULT_CHAIN_ID, MICRO_QTN,
+    sign_account_registration_pop, sign_passkey_tx_for_chain, AccountId, CosePasskeyAlg,
+    PasskeyCredential, SystemPrimitivePayload, DEFAULT_CHAIN_ID, MICRO_QTN,
 };
 use qtn_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
 use qtn_core::mtc_cqrp::{MtcTlsHandshakeBundle, SignedMtcTreeHead};
@@ -41,7 +46,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const DEFAULT_URL: &str = "http://127.0.0.1:18880";
 
@@ -50,18 +55,27 @@ struct KeyFile {
     version: u32,
     cred_id: String,
     alg: String, // "ML-DSA-65" | "ES256"
-    account_id_hex: String,
+    account_id: String,
+    derivation_nonce: String,
     public_key_hex: String,
     secret_key_hex: String,
     cose_key_cbor_hex: String,
     jwk: AcmeJwk,
-    #[serde(default)]
-    acme_kid: Option<String>,
 }
 
 impl KeyFile {
     fn load(path: &str) -> Result<Self, String> {
         let data = fs::read_to_string(path).map_err(|e| format!("read key file {}: {}", path, e))?;
+        if let Ok(raw_val) = serde_json::from_str::<Value>(&data) {
+            if let Some(v) = raw_val.get("version").and_then(Value::as_u64) {
+                if v != 5 {
+                    return Err(format!(
+                        "unsupported keyfile {} version {} (expected 5 for v0.5.0 unified AccountId; re-generate with `qtn-cli keygen`)",
+                        path, v
+                    ));
+                }
+            }
+        }
         serde_json::from_str(&data).map_err(|e| format!("parse key file {}: {}", path, e))
     }
 
@@ -82,7 +96,54 @@ impl KeyFile {
     }
 
     fn account_id(&self) -> Result<AccountId, String> {
-        parse_hex_32(&self.account_id_hex)
+        AccountId::from_base64url(&self.account_id).map_err(|e| e.to_string())
+    }
+
+    fn derivation_nonce(&self) -> Result<u128, String> {
+        parse_u128_nonce_str(&self.derivation_nonce)
+    }
+
+    fn acme_kid(&self, base_url: &str) -> String {
+        format!("{}/acme/acct/{}", base_url.trim_end_matches('/'), self.account_id)
+    }
+
+    fn sign_registration_pop(&self, chain_id: &str, pq_lock: bool) -> Result<Vec<u8>, String> {
+        let acct_id = self.account_id()?;
+        let dnonce = self.derivation_nonce()?;
+        let sk_raw = hex::decode(&self.secret_key_hex).map_err(|e| e.to_string())?;
+        let pop = match self.alg.as_str() {
+            "ML-DSA-65" => {
+                let sk_arr: [u8; ml_dsa_65::SK_LEN] = sk_raw
+                    .try_into()
+                    .map_err(|_| "invalid ML-DSA-65 secret key length")?;
+                let sk = ml_dsa_65::PrivateKey::try_from_bytes(sk_arr)
+                    .map_err(|_| "malformed ML-DSA-65 secret key")?;
+                sign_account_registration_pop(
+                    chain_id,
+                    acct_id,
+                    dnonce,
+                    &self.cred_id,
+                    pq_lock,
+                    Some(&sk),
+                    None,
+                )
+            }
+            "ES256" => {
+                let sk = P256SigningKey::from_slice(&sk_raw)
+                    .map_err(|_| "malformed NIST P-256 secret key")?;
+                sign_account_registration_pop(
+                    chain_id,
+                    acct_id,
+                    dnonce,
+                    &self.cred_id,
+                    pq_lock,
+                    None,
+                    Some(&sk),
+                )
+            }
+            other => return Err(format!("unsupported alg '{}'", other)),
+        };
+        Ok(pop)
     }
 
     fn cose_alg(&self) -> Result<CosePasskeyAlg, String> {
@@ -204,7 +265,7 @@ fn http_request(
     let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
 
     let mut req = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: qtn-cli/0.4.0\r\nConnection: close\r\n",
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: qtn-cli/0.5.0\r\nConnection: close\r\n",
         method, path, host_port
     );
     if let Some(ct) = content_type {
@@ -258,8 +319,9 @@ fn fetch_acme_nonce(base_url: &str) -> Result<String, String> {
         .ok_or("server omitted Replay-Nonce header".into())
 }
 
-fn make_jws(
+fn make_jws_with_base(
     key: &KeyFile,
+    base_url: &str,
     url: &str,
     nonce: &str,
     use_jwk: bool,
@@ -273,15 +335,11 @@ fn make_jws(
             "jwk": key.jwk,
         })
     } else {
-        let kid = key
-            .acme_kid
-            .as_deref()
-            .ok_or("key file has no acme_kid yet")?;
         json!({
             "alg": key.alg,
             "nonce": nonce,
             "url": url,
-            "kid": kid,
+            "kid": key.acme_kid(base_url),
         })
     };
     let prot_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&prot).unwrap());
@@ -300,16 +358,16 @@ fn make_jws(
     Ok(serde_json::to_vec(&body).unwrap())
 }
 
-fn ensure_acme_account(key_path: &str, key: &mut KeyFile, base_url: &str) -> Result<String, String> {
-    if let Some(ref kid) = key.acme_kid {
-        if kid.starts_with(base_url) {
-            return Ok(kid.clone());
-        }
-    }
+fn ensure_acme_account(key: &KeyFile, base_url: &str) -> Result<String, String> {
     let nonce = fetch_acme_nonce(base_url)?;
     let url = format!("{}/acme/new-account", base_url);
-    let payload = serde_json::to_vec(&json!({ "termsOfServiceAgreed": true })).unwrap();
-    let jws = make_jws(key, &url, &nonce, true, &payload)?;
+    let payload = serde_json::to_vec(&json!({
+        "termsOfServiceAgreed": true,
+        "accountNonce": key.derivation_nonce,
+        "accountId": key.account_id,
+    }))
+    .unwrap();
+    let jws = make_jws_with_base(key, base_url, &url, &nonce, true, &payload)?;
     let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
     if r.status != 200 && r.status != 201 {
         return Err(format!(
@@ -323,15 +381,11 @@ fn ensure_acme_account(key_path: &str, key: &mut KeyFile, base_url: &str) -> Res
         .get("location")
         .cloned()
         .ok_or("new-account missing Location header")?;
-    key.acme_kid = Some(kid.clone());
-    key.save(key_path)?;
     Ok(kid)
 }
 
-fn parse_hex_32(s: &str) -> Result<[u8; 32], String> {
-    let raw = hex::decode(s.trim()).map_err(|_| format!("invalid hex '{}'", s))?;
-    raw.try_into()
-        .map_err(|_| "expected 32-byte (64 hex char) value".into())
+fn parse_account_id(s: &str) -> Result<AccountId, String> {
+    AccountId::from_base64url(s.trim()).map_err(|e| e.to_string())
 }
 
 fn parse_qtn_to_uqtn(s: &str) -> Result<u64, String> {
@@ -357,17 +411,28 @@ fn parse_qtn_to_uqtn(s: &str) -> Result<u64, String> {
     }
 }
 
+/// Supports both `--flag value` (including values starting with `-`, such as Base64URL AccountIds)
+/// and `--flag=value`.
 fn get_opt(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
+    let eq_prefix = format!("{}=", flag);
+    for i in 0..args.len() {
+        if let Some(val) = args[i].strip_prefix(&eq_prefix) {
+            return Some(val.to_string());
+        }
+        if args[i] == flag {
+            if let Some(next) = args.get(i + 1) {
+                return Some(next.clone());
+            }
+        }
+    }
+    None
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
-fn fetch_next_nonce(base_url: &str, account_hex: &str) -> Result<(String, u64), String> {
+fn fetch_next_nonce(base_url: &str, account_id: &str) -> Result<(String, u64), String> {
     let st_r = http_request("GET", &format!("{}/chain/status", base_url), None, None, &[])?;
     let st_v: Value = serde_json::from_slice(&st_r.body).map_err(|e| e.to_string())?;
     let chain_id = st_v["chainId"]
@@ -377,7 +442,7 @@ fn fetch_next_nonce(base_url: &str, account_hex: &str) -> Result<(String, u64), 
 
     let ac_r = http_request(
         "GET",
-        &format!("{}/chain/account/{}", base_url, account_hex),
+        &format!("{}/chain/account/{}", base_url, account_id),
         None,
         None,
         &[],
@@ -385,7 +450,7 @@ fn fetch_next_nonce(base_url: &str, account_hex: &str) -> Result<(String, u64), 
     if ac_r.status != 200 {
         return Err(format!(
             "account {} not found on chain (fund first via `qtn-cli faucet`): {}",
-            account_hex,
+            account_id,
             String::from_utf8_lossy(&ac_r.body)
         ));
     }
@@ -394,14 +459,15 @@ fn fetch_next_nonce(base_url: &str, account_hex: &str) -> Result<(String, u64), 
     Ok((chain_id, cur_nonce + 1))
 }
 
-fn submit_tx(
+fn submit_signed_tx(
     base_url: &str,
+    chain_id: &str,
+    nonce: u64,
     key: &KeyFile,
     payload: SystemPrimitivePayload,
     use_cbor: bool,
 ) -> Result<(), String> {
-    let (chain_id, nonce) = fetch_next_nonce(base_url, &key.account_id_hex)?;
-    let tx = key.sign_passkey_tx_payload(&chain_id, nonce, payload)?;
+    let tx = key.sign_passkey_tx_payload(chain_id, nonce, payload)?;
     let url = format!("{}/chain/tx", base_url);
     let resp = if use_cbor {
         let cbor = cbor2::to_canonical_vec(&tx).map_err(|e| e.to_string())?;
@@ -419,22 +485,32 @@ fn submit_tx(
 
 fn print_help() {
     println!(
-        r#"qtn-cli v0.4.0 — QuantumTrust Network User & Developer CLI
+        r#"qtn-cli v0.5.0 — QuantumTrust Network User & Developer CLI
 
 GLOBAL FLAGS:
   --url <URL>     Node HTTP base URL (default: http://127.0.0.1:18880)
 
+NOTE ON ACCOUNT IDS:
+  Every account uses a single unified 16-byte AccountId encoded as 22 canonical Base64URL
+  characters (no padding, 22nd char in {{A, Q, g, w}}). System IDs 0..=u32::MAX start with
+  AAAAAAAAAAAAAAAA and cannot be registered. Values starting with '-' can also be passed as
+  --id=-xxx or --to=-xxx.
+
 COMMANDS:
-  keygen --alg mldsa65|es256 --out <key.json> [--cred-id <id>]
+  keygen --alg mldsa65|es256 --out <key.json> [--cred-id <id>] [--prefix <pat>] [--suffix <pat>] [--ignore-case] [--threads <n>]
       Generate a FIPS 204 ML-DSA-65 (COSE -49, RFC 9964) or NIST P-256 ES256 (COSE -7) Passkey.
+      Optionally mines a vanity AccountId (single Keccak-f[1600] per attempt for both algorithms).
+
+  vanity (--key <key.json> [--out <key.json>] | --alg mldsa65|es256 --pubkey <hex>) [--prefix <pat>] [--suffix <pat>] [--ignore-case] [--threads <n>]
+      Parallel zero-private-key vanity AccountId miner (finds derivation_nonce: u128).
 
   status
       Print live PoS-BFT chain status, supply/burn totals, reward pools, and P2P cluster health.
 
   faucet --key <key.json> [--liquid 100] [--bond 20] [--pq-lock]
-      Register or fund a Passkey account on a local devnet node.
+      Register (verifying derivation_nonce) or fund an account on a local devnet node.
 
-  account (--key <key.json> | --id <64-hex>)
+  account (--key <key.json> | --id <22-b64url>)
       Inspect balances, proportional Quota energy, nonce, pq_lock, delegations, and COSE_Key CBOR.
 
   blocks [--from 0] [--limit 20]
@@ -445,16 +521,17 @@ COMMANDS:
 
   tx <SUBCOMMAND> --key <key.json> [--cbor]
       Sign & submit a COSE_Sign1 transaction (use --cbor for compact RFC 8949 binary CBOR):
-        transfer         --to <64-hex> --amount <QTN>
+        transfer         --to <22-b64url> --amount <QTN>
         bond             --amount <QTN>
         unbond           --amount <QTN>
         claim
-        delegate         --validator <64-hex> --amount <QTN>
-        undelegate       --validator <64-hex> --amount <QTN>
+        delegate         --validator <22-b64url> --amount <QTN>
+        undelegate       --validator <22-b64url> --amount <QTN>
         add-key          --new-key <new.json> [--enable-pq-lock]
         revoke-key       --cred-id <id>
-        set-guardian     --guardian <64-hex | none>
+        set-guardian     --guardian <22-b64url | none>
         register-account --new-key <new.json> [--bond <QTN>] [--liquid <QTN>] [--pq-lock]
+                         (automatically attaches mandatory COSE_Sign1 PoP signed by --new-key)
         sponsor-burn     --ref <label> --amount <QTN>
 
   iccsa <register|rotate|get|revoke>
@@ -506,61 +583,85 @@ fn run() -> Result<(), String> {
         "keygen" => {
             let alg_in = get_opt(&args, "--alg").unwrap_or_else(|| "mldsa65".to_string());
             let out = get_opt(&args, "--out").ok_or("keygen requires --out <key.json>")?;
+            let prefix = get_opt(&args, "--prefix").unwrap_or_default();
+            let suffix = get_opt(&args, "--suffix").unwrap_or_default();
+            let ignore_case = has_flag(&args, "--ignore-case");
+            let threads: usize = get_opt(&args, "--threads")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let vanity_filter = if !prefix.is_empty() || !suffix.is_empty() {
+                Some(VanityFilter::new(&prefix, &suffix, ignore_case)?)
+            } else {
+                None
+            };
             let mut rng = os_seeded_rng();
-            let kf = match alg_in.to_lowercase().as_str() {
-                "mldsa65" | "ml-dsa-65" | "-49" => {
-                    let mut xi = [0u8; 32];
-                    rng.fill(&mut xi);
-                    let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
-                    let pk_b = pk.into_bytes();
-                    let cred_id = get_opt(&args, "--cred-id").unwrap_or_else(|| "pq-key-1".into());
-                    let cred = PasskeyCredential {
-                        cred_id: cred_id.clone(),
-                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                        public_key_bytes: pk_b.to_vec(),
-                    };
-                    let acct_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_b);
-                    KeyFile {
-                        version: 4,
-                        cred_id,
-                        alg: "ML-DSA-65".into(),
-                        account_id_hex: hex::encode(acct_id),
-                        public_key_hex: hex::encode(pk_b),
-                        secret_key_hex: hex::encode(sk.into_bytes()),
-                        cose_key_cbor_hex: hex::encode(cred.to_cose_key_cbor()?),
-                        jwk: AcmeJwk::from_mldsa65_pk(&pk_b),
-                        acme_kid: None,
+            let (cose_alg, alg_label, cred_id, pk_bytes, sk_hex, jwk) =
+                match alg_in.to_lowercase().as_str() {
+                    "mldsa65" | "ml-dsa-65" | "-49" => {
+                        let mut xi = [0u8; 32];
+                        rng.fill(&mut xi);
+                        let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&xi);
+                        let pk_b = pk.into_bytes();
+                        let cred_id =
+                            get_opt(&args, "--cred-id").unwrap_or_else(|| "pq-key-1".into());
+                        (
+                            CosePasskeyAlg::MlDsa65PostQuantum,
+                            "ML-DSA-65".to_string(),
+                            cred_id,
+                            pk_b.to_vec(),
+                            hex::encode(sk.into_bytes()),
+                            AcmeJwk::from_mldsa65_pk(&pk_b),
+                        )
                     }
-                }
-                "es256" | "p256" | "-7" => {
-                    let sk = loop {
-                        let mut b = [0u8; 32];
-                        rng.fill(&mut b);
-                        if let Ok(k) = P256SigningKey::from_slice(&b) {
-                            break k;
-                        }
-                    };
-                    let pk_sec1 = sk.verifying_key().to_sec1_bytes().to_vec();
-                    let cred_id = get_opt(&args, "--cred-id").unwrap_or_else(|| "es256-key-1".into());
-                    let cred = PasskeyCredential {
-                        cred_id: cred_id.clone(),
-                        alg: CosePasskeyAlg::Es256Classical,
-                        public_key_bytes: pk_sec1.clone(),
-                    };
-                    let acct_id = derive_account_id(CosePasskeyAlg::Es256Classical, &pk_sec1);
-                    KeyFile {
-                        version: 4,
-                        cred_id,
-                        alg: "ES256".into(),
-                        account_id_hex: hex::encode(acct_id),
-                        public_key_hex: hex::encode(&pk_sec1),
-                        secret_key_hex: hex::encode(sk.to_bytes()),
-                        cose_key_cbor_hex: hex::encode(cred.to_cose_key_cbor()?),
-                        jwk: AcmeJwk::from_p256_sec1(&pk_sec1)?,
-                        acme_kid: None,
+                    "es256" | "p256" | "-7" => {
+                        let sk = loop {
+                            let mut b = [0u8; 32];
+                            rng.fill(&mut b);
+                            if let Ok(k) = P256SigningKey::from_slice(&b) {
+                                break k;
+                            }
+                        };
+                        let pk_sec1 = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
+                        let cred_id =
+                            get_opt(&args, "--cred-id").unwrap_or_else(|| "es256-key-1".into());
+                        let jwk = AcmeJwk::from_p256_sec1(&pk_sec1)?;
+                        (
+                            CosePasskeyAlg::Es256Classical,
+                            "ES256".to_string(),
+                            cred_id,
+                            pk_sec1,
+                            hex::encode(sk.to_bytes()),
+                            jwk,
+                        )
                     }
-                }
-                other => return Err(format!("unsupported --alg '{}' (use mldsa65 or es256)", other)),
+                    other => {
+                        return Err(format!("unsupported --alg '{}' (use mldsa65 or es256)", other))
+                    }
+                };
+            let cred = PasskeyCredential {
+                cred_id: cred_id.clone(),
+                alg: cose_alg,
+                public_key_bytes: pk_bytes.clone(),
+            };
+            let t0 = Instant::now();
+            let (acct_id, dnonce, attempts) = if let Some(ref filter) = vanity_filter {
+                mine_vanity_account_id(cose_alg, &pk_bytes, filter, threads)?
+            } else {
+                let id = try_derive_user_account_id(cose_alg, &pk_bytes, 0)
+                    .map_err(|e| e.to_string())?;
+                (id, 0u128, 1u64)
+            };
+            let elapsed_ms = t0.elapsed().as_millis() as u64;
+            let kf = KeyFile {
+                version: 5,
+                cred_id,
+                alg: alg_label,
+                account_id: acct_id.to_base64url(),
+                derivation_nonce: dnonce.to_string(),
+                public_key_hex: hex::encode(&pk_bytes),
+                secret_key_hex: sk_hex,
+                cose_key_cbor_hex: hex::encode(cred.to_cose_key_cbor()?),
+                jwk,
             };
             kf.save(&out)?;
             println!(
@@ -569,12 +670,85 @@ fn run() -> Result<(), String> {
                     "savedTo": out,
                     "alg": kf.alg,
                     "credId": kf.cred_id,
-                    "accountIdHex": kf.account_id_hex,
+                    "accountId": kf.account_id,
+                    "accountIdU128": acct_id.to_u128().to_string(),
+                    "accountIdHex": hex::encode(acct_id.to_bytes()),
+                    "uxChecksum": acct_id.ux_checksum(),
+                    "derivationNonce": kf.derivation_nonce,
+                    "vanityAttempts": attempts,
+                    "elapsedMs": elapsed_ms,
                     "jwkThumbprint": kf.jwk.rfc7638_thumbprint(),
                     "coseKeyCborBytes": kf.cose_key_cbor_hex.len() / 2,
                 }))
                 .unwrap()
             );
+        }
+        "vanity" => {
+            let prefix = get_opt(&args, "--prefix").unwrap_or_default();
+            let suffix = get_opt(&args, "--suffix").unwrap_or_default();
+            let ignore_case = has_flag(&args, "--ignore-case");
+            let threads: usize = get_opt(&args, "--threads")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            let filter = VanityFilter::new(&prefix, &suffix, ignore_case)?;
+
+            if let Some(kp) = get_opt(&args, "--key") {
+                let mut kf = KeyFile::load(&kp)?;
+                let alg = kf.cose_alg()?;
+                let pk_raw = hex::decode(&kf.public_key_hex).map_err(|e| e.to_string())?;
+                let t0 = Instant::now();
+                let (acct_id, dnonce, attempts) =
+                    mine_vanity_account_id(alg, &pk_raw, &filter, threads)?;
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                kf.account_id = acct_id.to_base64url();
+                kf.derivation_nonce = dnonce.to_string();
+                let out_path = get_opt(&args, "--out").unwrap_or(kp);
+                kf.save(&out_path)?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "savedTo": out_path,
+                        "alg": kf.alg,
+                        "accountId": kf.account_id,
+                        "derivationNonce": kf.derivation_nonce,
+                        "expectedAttempts": filter.expected_attempts() as u64,
+                        "attempts": attempts,
+                        "elapsedMs": elapsed_ms,
+                    }))
+                    .unwrap()
+                );
+            } else if let Some(pk_hex) = get_opt(&args, "--pubkey") {
+                let alg_in = get_opt(&args, "--alg").unwrap_or_else(|| "mldsa65".to_string());
+                let alg = match alg_in.to_lowercase().as_str() {
+                    "mldsa65" | "ml-dsa-65" | "-49" => CosePasskeyAlg::MlDsa65PostQuantum,
+                    "es256" | "p256" | "-7" => CosePasskeyAlg::Es256Classical,
+                    other => {
+                        return Err(format!("unsupported --alg '{}' (use mldsa65 or es256)", other))
+                    }
+                };
+                let pk_raw = hex::decode(pk_hex.trim()).map_err(|e| e.to_string())?;
+                let canonical_pk =
+                    canonicalize_public_key_bytes(alg, &pk_raw).map_err(|e| e.to_string())?;
+                let t0 = Instant::now();
+                let (acct_id, dnonce, attempts) =
+                    mine_vanity_account_id(alg, &canonical_pk, &filter, threads)?;
+                let elapsed_ms = t0.elapsed().as_millis() as u64;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "mode": "zero-private-key",
+                        "alg": if alg == CosePasskeyAlg::MlDsa65PostQuantum { "ML-DSA-65" } else { "ES256" },
+                        "accountId": acct_id.to_base64url(),
+                        "derivationNonce": dnonce.to_string(),
+                        "expectedAttempts": filter.expected_attempts() as u64,
+                        "attempts": attempts,
+                        "elapsedMs": elapsed_ms,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                return Err("vanity requires --key <key.json> or --pubkey <hex>".into());
+            }
         }
         "status" => {
             let cs = http_request("GET", &format!("{}/chain/status", base_url), None, None, &[])?;
@@ -600,7 +774,8 @@ fn run() -> Result<(), String> {
             let bond = parse_qtn_to_uqtn(&get_opt(&args, "--bond").unwrap_or_else(|| "20".into()))?;
             let pq_lock = has_flag(&args, "--pq-lock");
             let body = serde_json::to_vec(&json!({
-                "account_id_hex": kf.account_id_hex,
+                "account_id": kf.account_id,
+                "derivation_nonce": kf.derivation_nonce,
                 "cred_id": kf.cred_id,
                 "alg": kf.alg,
                 "public_key_hex": kf.public_key_hex,
@@ -622,16 +797,16 @@ fn run() -> Result<(), String> {
             }
         }
         "account" => {
-            let id_hex = if let Some(kp) = get_opt(&args, "--key") {
-                KeyFile::load(&kp)?.account_id_hex
+            let id_str = if let Some(kp) = get_opt(&args, "--key") {
+                KeyFile::load(&kp)?.account_id
             } else if let Some(id) = get_opt(&args, "--id") {
-                id
+                parse_account_id(&id)?.to_base64url()
             } else {
-                return Err("account requires --key <key.json> or --id <64-hex>".into());
+                return Err("account requires --key <key.json> or --id <22-b64url>".into());
             };
             let r = http_request(
                 "GET",
-                &format!("{}/chain/account/{}", base_url, id_hex),
+                &format!("{}/chain/account/{}", base_url, id_str),
                 None,
                 None,
                 &[],
@@ -662,9 +837,10 @@ fn run() -> Result<(), String> {
             let kp = get_opt(&args, "--key").ok_or("tx requires --key <key.json>")?;
             let kf = KeyFile::load(&kp)?;
             let use_cbor = has_flag(&args, "--cbor");
+            let (chain_id, nonce) = fetch_next_nonce(&base_url, &kf.account_id)?;
             let payload = match sub.as_str() {
                 "transfer" => SystemPrimitivePayload::TransferQtn {
-                    to: parse_hex_32(&get_opt(&args, "--to").ok_or("transfer requires --to")?)?,
+                    to: parse_account_id(&get_opt(&args, "--to").ok_or("transfer requires --to")?)?,
                     amount_uqtn: parse_qtn_to_uqtn(
                         &get_opt(&args, "--amount").ok_or("transfer requires --amount")?,
                     )?,
@@ -681,7 +857,7 @@ fn run() -> Result<(), String> {
                 },
                 "claim" => SystemPrimitivePayload::ClaimUnbonded,
                 "delegate" => SystemPrimitivePayload::DelegateStake {
-                    validator_account: parse_hex_32(
+                    validator_account: parse_account_id(
                         &get_opt(&args, "--validator").ok_or("delegate requires --validator")?,
                     )?,
                     amount_uqtn: parse_qtn_to_uqtn(
@@ -689,7 +865,7 @@ fn run() -> Result<(), String> {
                     )?,
                 },
                 "undelegate" => SystemPrimitivePayload::UndelegateStake {
-                    validator_account: parse_hex_32(
+                    validator_account: parse_account_id(
                         &get_opt(&args, "--validator").ok_or("undelegate requires --validator")?,
                     )?,
                     amount_uqtn: parse_qtn_to_uqtn(
@@ -713,7 +889,7 @@ fn run() -> Result<(), String> {
                     let guardian_account = if g == "none" {
                         None
                     } else {
-                        Some(parse_hex_32(&g)?)
+                        Some(parse_account_id(&g)?)
                     };
                     SystemPrimitivePayload::SetGuardianRecovery { guardian_account }
                 }
@@ -724,10 +900,14 @@ fn run() -> Result<(), String> {
                     )?;
                     let bond = parse_qtn_to_uqtn(&get_opt(&args, "--bond").unwrap_or_else(|| "0".into()))?;
                     let liq = parse_qtn_to_uqtn(&get_opt(&args, "--liquid").unwrap_or_else(|| "0".into()))?;
+                    let pq_lock = has_flag(&args, "--pq-lock");
+                    let initial_pop = nk.sign_registration_pop(&chain_id, pq_lock)?;
                     SystemPrimitivePayload::RegisterAccount {
                         new_account_id: nk.account_id()?,
                         initial_cred: nk.to_credential()?,
-                        pq_lock: has_flag(&args, "--pq-lock"),
+                        derivation_nonce: nk.derivation_nonce()?,
+                        initial_pop,
+                        pq_lock,
                         initial_bond_uqtn: bond,
                         initial_liquid_uqtn: liq,
                     }
@@ -740,15 +920,15 @@ fn run() -> Result<(), String> {
                 },
                 other => return Err(format!("unknown tx subcommand '{}'", other)),
             };
-            submit_tx(&base_url, &kf, payload, use_cbor)?;
+            submit_signed_tx(&base_url, &chain_id, nonce, &kf, payload, use_cbor)?;
         }
         "iccsa" => {
             let sub = args.get(1).ok_or("iccsa requires register|rotate|get|revoke")?;
             match sub.as_str() {
                 "register" | "rotate" => {
                     let kp = get_opt(&args, "--key").ok_or("requires --key")?;
-                    let mut kf = KeyFile::load(&kp)?;
-                    ensure_acme_account(&kp, &mut kf, &base_url)?;
+                    let kf = KeyFile::load(&kp)?;
+                    ensure_acme_account(&kf, &base_url)?;
                     let uri = get_opt(&args, "--uri").ok_or("requires --uri")?;
                     let spki_hash = get_opt(&args, "--spki-hash").ok_or("requires --spki-hash")?;
                     let url = format!("{}/pki/iccsa/{}", base_url, sub);
@@ -758,7 +938,7 @@ fn run() -> Result<(), String> {
                         spki_sha256_hex: spki_hash,
                     })
                     .unwrap();
-                    let jws = make_jws(&kf, &url, &nonce, false, &pay)?;
+                    let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
                     let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
                     println!("{}", String::from_utf8_lossy(&r.body));
                     if r.status != 200 {
@@ -776,8 +956,8 @@ fn run() -> Result<(), String> {
                 }
                 "revoke" => {
                     let kp = get_opt(&args, "--key").ok_or("requires --key")?;
-                    let mut kf = KeyFile::load(&kp)?;
-                    ensure_acme_account(&kp, &mut kf, &base_url)?;
+                    let kf = KeyFile::load(&kp)?;
+                    ensure_acme_account(&kf, &base_url)?;
                     let uri = get_opt(&args, "--uri").ok_or("requires --uri")?;
                     let reason: u8 = get_opt(&args, "--reason")
                         .and_then(|v| v.parse().ok())
@@ -789,7 +969,7 @@ fn run() -> Result<(), String> {
                         reason_code: reason,
                     })
                     .unwrap();
-                    let jws = make_jws(&kf, &url, &nonce, false, &pay)?;
+                    let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
                     let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
                     println!("{}", String::from_utf8_lossy(&r.body));
                     if r.status != 200 {
@@ -828,13 +1008,9 @@ fn run() -> Result<(), String> {
         "vetkd" => {
             let sub = args.get(1).ok_or("vetkd requires encrypt|derive")?;
             let kp = get_opt(&args, "--key").ok_or("vetkd requires --key <key.json>")?;
-            let mut kf = KeyFile::load(&kp)?;
-            let kid = ensure_acme_account(&kp, &mut kf, &base_url)?;
-            let acct_id = kid
-                .rsplit('/')
-                .next()
-                .ok_or("malformed acme_kid")?
-                .to_string();
+            let kf = KeyFile::load(&kp)?;
+            ensure_acme_account(&kf, &base_url)?;
+            let acct_id = kf.account_id.clone();
             let mpk_r = http_request("GET", &format!("{}/pki/vetkd/mpk", base_url), None, None, &[])?;
             let mpk: PqVetKdMasterPublicKey =
                 serde_json::from_slice(&mpk_r.body).map_err(|e| e.to_string())?;
@@ -889,7 +1065,7 @@ fn run() -> Result<(), String> {
                         transport_public_key: tpk,
                     })
                     .unwrap();
-                    let jws = make_jws(&kf, &url, &nonce, false, &pay)?;
+                    let jws = make_jws_with_base(&kf, &base_url, &url, &nonce, false, &pay)?;
                     let r = http_request("POST", &url, Some("application/jose+json"), None, &jws)?;
                     if r.status != 200 {
                         return Err(format!(

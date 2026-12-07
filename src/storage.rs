@@ -1,4 +1,4 @@
-//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `v0.4.0`).
+//! Atomic RFC 8949 Canonical CBOR Disk Persistence (`cbor2`, `v0.5.0`).
 //!
 //! Persists single-host Devnet state across restarts so Root/ICA certificates, Passkey accounts,
 //! `QTN` balances, proportional `Quota` energy epochs, delegations, SMT-CT transparency tree,
@@ -21,7 +21,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-pub const STORAGE_SCHEMA_VERSION: u32 = 4;
+pub const STORAGE_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct DevnetKeystoreFile {

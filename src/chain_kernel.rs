@@ -32,6 +32,11 @@
 //! - **90-day leaf validity** (`<= 100-day` Chrome 2027 cap), **126-bit random serials**, pure
 //!   `serverAuth` EKU, and **OS CSPRNG** (`os_seeded_rng()`).
 
+pub use crate::account_id::{
+    canonicalize_public_key_bytes, derive_account_id, serde_u128_nonce, try_derive_user_account_id,
+    validate_canonical_public_key_bytes, verify_user_account_derivation, AccountId,
+    AccountIdDeriver, AccountIdError,
+};
 use crate::dkg::PqKeyTranscript;
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, FastConsensusPlane};
 use crate::mtc_cqrp::DEFAULT_LEAF_VALIDITY_BLOCKS;
@@ -69,7 +74,7 @@ use sha2::Sha256;
 use sha3::Sha3_256;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-pub const DEFAULT_CHAIN_ID: &str = "qtn-sovereign-devnet-4";
+pub const DEFAULT_CHAIN_ID: &str = "qtn-sovereign-devnet-5";
 
 mod serde_pk_bytes {
     use crate::ring::PK_BYTES;
@@ -123,7 +128,7 @@ pub const FEE_THRESHOLD_X509_UQTN: u64 = 1_000_000; // 1.00 QTN
 pub const FLOOR_BURN_VETKD_UQTN: u64 = 50_000; // 0.05 QTN
 pub const FLOOR_BURN_X509_UQTN: u64 = 100_000; // 0.10 QTN
 
-pub type AccountId = [u8; 32];
+// `AccountId` is re-exported from `crate::account_id` (16-byte strongly-typed newtype).
 
 /// Computes deterministic epoch-halving base block emission down to `TAIL_BLOCK_REWARD_UQTN`.
 pub fn block_base_emission_uqtn(height: u64) -> u64 {
@@ -148,7 +153,7 @@ pub struct PasskeyCredential {
     pub cred_id: String,
     pub alg: CosePasskeyAlg,
     /// `MlDsa65PostQuantum`: exact 1,952 B FIPS 204 PK.
-    /// `Es256Classical`: SEC1 encoded NIST P-256 verifying key (33 B compressed or 65 B uncompressed).
+    /// `Es256Classical`: canonical 33 B compressed SEC1 encoded NIST P-256 verifying key (`0x02`/`0x03`).
     pub public_key_bytes: Vec<u8>,
 }
 
@@ -252,7 +257,7 @@ impl PasskeyCredential {
             Ok(Self {
                 cred_id,
                 alg: CosePasskeyAlg::Es256Classical,
-                public_key_bytes: vk.to_sec1_bytes().to_vec(),
+                public_key_bytes: vk.to_encoded_point(true).as_bytes().to_vec(),
             })
         } else {
             Err("unsupported COSE_Key (kty, alg) combination".into())
@@ -260,13 +265,14 @@ impl PasskeyCredential {
     }
 }
 
-/// Passkey Account Abstraction State with Irreversible Quantum Ratchet (`pq_lock`),
+/// Unified On-Chain Account Abstraction State with Irreversible Quantum Ratchet (`pq_lock`),
 /// Proportional Weighted `Quota` Energy, and 14-Day Unbonding Queue.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct PasskeyAccountState {
+pub struct AccountState {
     pub account_id: AccountId,
     pub credentials: BTreeMap<String, PasskeyCredential>,
-    /// Once `true`, classical `COSE -7 (ES256)` Passkeys are permanently barred from **ALL** txs!
+    /// Once `true`, classical `COSE -7 (ES256)` Passkeys are permanently barred from **ALL** txs
+    /// and ACME v2 requests!
     pub pq_lock: bool,
     pub key_epoch: u64,
     pub tx_nonce: u64,
@@ -289,7 +295,10 @@ pub struct PasskeyAccountState {
     pub guardian_account: Option<AccountId>,
 }
 
-impl PasskeyAccountState {
+/// Compatibility alias for [`AccountState`].
+pub type PasskeyAccountState = AccountState;
+
+impl AccountState {
     /// Maximum energy points this account receives per 24h epoch — strictly linear in `locked_bond_uqtn`!
     pub fn max_epoch_energy(&self) -> u64 {
         (self.locked_bond_uqtn / MICRO_QTN).saturating_mul(ENERGY_UNITS_PER_QTN_PER_EPOCH)
@@ -323,8 +332,8 @@ impl PasskeyAccountState {
 
     fn canonical_hash(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-ACCT-V3|");
-        sha3::Digest::update(&mut h, self.account_id);
+        sha3::Digest::update(&mut h, b"QTN-ACCT-V5|");
+        sha3::Digest::update(&mut h, self.account_id.as_bytes());
         sha3::Digest::update(&mut h, [u8::from(self.pq_lock)]);
         sha3::Digest::update(&mut h, self.key_epoch.to_be_bytes());
         sha3::Digest::update(&mut h, self.tx_nonce.to_be_bytes());
@@ -370,11 +379,20 @@ pub enum SystemPrimitivePayload {
     SetGuardianRecovery {
         guardian_account: Option<AccountId>,
     },
-    /// Opens and funds a brand-new Passkey account directly from `sender`'s liquid balance
+    /// Opens and funds a brand-new unified account directly from `sender`'s liquid balance
     /// (zero unbacked inflation; strict supply conservation).
+    ///
+    /// Enforces:
+    /// 1. `initial_cred` uses canonical public key encoding (33 B compressed SEC1 for `ES256`).
+    /// 2. `new_account_id == derive_account_id(initial_cred.alg, &initial_cred.public_key_bytes, derivation_nonce)`.
+    /// 3. `!new_account_id.is_system_reserved()` (`> u32::MAX`) and not already occupied.
+    /// 4. Mandatory RFC 9052 `COSE_Sign1` Proof-of-Possession (`initial_pop`) signed by `initial_cred`.
     RegisterAccount {
         new_account_id: AccountId,
         initial_cred: PasskeyCredential,
+        #[serde(with = "serde_u128_nonce")]
+        derivation_nonce: u128,
+        initial_pop: Vec<u8>,
         pq_lock: bool,
         initial_bond_uqtn: u64,
         initial_liquid_uqtn: u64,
@@ -495,9 +513,9 @@ impl SignedPasskeyTx {
     /// Complete, length-prefixed canonical transaction digest covering EVERY payload field!
     pub fn signing_digest(&self) -> [u8; 32] {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-PASSKEY-TX-V3|");
+        sha3::Digest::update(&mut h, b"QTN-PASSKEY-TX-V5|");
         hash_str(&mut h, &self.chain_id);
-        sha3::Digest::update(&mut h, self.sender);
+        sha3::Digest::update(&mut h, self.sender.as_bytes());
         hash_str(&mut h, &self.cred_id);
         sha3::Digest::update(&mut h, self.nonce.to_be_bytes());
 
@@ -529,15 +547,19 @@ impl SignedPasskeyTx {
             SystemPrimitivePayload::RegisterAccount {
                 new_account_id,
                 initial_cred,
+                derivation_nonce,
+                initial_pop,
                 pq_lock,
                 initial_bond_uqtn,
                 initial_liquid_uqtn,
             } => {
                 sha3::Digest::update(&mut h, [0x0C]);
-                sha3::Digest::update(&mut h, new_account_id);
+                sha3::Digest::update(&mut h, new_account_id.as_bytes());
                 hash_str(&mut h, &initial_cred.cred_id);
                 sha3::Digest::update(&mut h, (initial_cred.alg as i32).to_be_bytes());
                 hash_bytes(&mut h, &initial_cred.public_key_bytes);
+                sha3::Digest::update(&mut h, derivation_nonce.to_be_bytes());
+                hash_bytes(&mut h, initial_pop);
                 sha3::Digest::update(&mut h, [u8::from(*pq_lock)]);
                 sha3::Digest::update(&mut h, initial_bond_uqtn.to_be_bytes());
                 sha3::Digest::update(&mut h, initial_liquid_uqtn.to_be_bytes());
@@ -723,13 +745,132 @@ impl cose2::Verifier for PasskeyEs256Verifier<'_> {
 }
 
 fn tx_cose_aad(chain_id: &str, sender: &AccountId, nonce: u64) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(64 + chain_id.len());
-    aad.extend_from_slice(b"QTN-COSE-TX-V3|");
+    let mut aad = Vec::with_capacity(48 + chain_id.len());
+    aad.extend_from_slice(b"QTN-COSE-TX-V5|");
     aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
     aad.extend_from_slice(chain_id.as_bytes());
-    aad.extend_from_slice(sender);
+    aad.extend_from_slice(sender.as_bytes());
     aad.extend_from_slice(&nonce.to_be_bytes());
     aad
+}
+
+/// Canonical digest signed by the newly registered account's initial private key as its
+/// mandatory RFC 9052 `COSE_Sign1` Proof-of-Possession (`RegisterAccount::initial_pop`).
+pub fn account_registration_pop_digest(
+    chain_id: &str,
+    new_account_id: AccountId,
+    derivation_nonce: u128,
+    cred_id: &str,
+    pq_lock: bool,
+) -> [u8; 32] {
+    let mut h = <Sha3_256 as sha3::Digest>::new();
+    sha3::Digest::update(&mut h, b"QTN-ACCOUNT-POP-V5|");
+    hash_str(&mut h, chain_id);
+    sha3::Digest::update(&mut h, new_account_id.as_bytes());
+    sha3::Digest::update(&mut h, derivation_nonce.to_be_bytes());
+    hash_str(&mut h, cred_id);
+    sha3::Digest::update(&mut h, [u8::from(pq_lock)]);
+    sha3::Digest::finalize(h).into()
+}
+
+fn account_pop_cose_aad(
+    chain_id: &str,
+    new_account_id: AccountId,
+    derivation_nonce: u128,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(64 + chain_id.len());
+    aad.extend_from_slice(b"QTN-COSE-POP-V5|");
+    aad.extend_from_slice(&(chain_id.len() as u32).to_be_bytes());
+    aad.extend_from_slice(chain_id.as_bytes());
+    aad.extend_from_slice(new_account_id.as_bytes());
+    aad.extend_from_slice(&derivation_nonce.to_be_bytes());
+    aad
+}
+
+/// Signs the mandatory `COSE_Sign1` Proof-of-Possession envelope required by `RegisterAccount`.
+#[inline(never)]
+pub fn sign_account_registration_pop(
+    chain_id: &str,
+    new_account_id: AccountId,
+    derivation_nonce: u128,
+    cred_id: &str,
+    pq_lock: bool,
+    mldsa_sk: Option<&ml_dsa_65::PrivateKey>,
+    p256_sk: Option<&P256SigningKey>,
+) -> Vec<u8> {
+    let digest = account_registration_pop_digest(
+        chain_id,
+        new_account_id,
+        derivation_nonce,
+        cred_id,
+        pq_lock,
+    );
+    let aad = account_pop_cose_aad(chain_id, new_account_id, derivation_nonce);
+    let mut msg = Sign1Message::new(Some(digest.to_vec()));
+    if let Some(sk) = mldsa_sk {
+        let signer = PasskeyMlDsaSigner {
+            kid: cred_id.as_bytes(),
+            sk,
+        };
+        msg.sign_and_encode(&signer, Some(&aad))
+            .expect("encode COSE_Sign1 PoP (-49)")
+    } else if let Some(sk) = p256_sk {
+        let signer = PasskeyEs256Signer {
+            kid: cred_id.as_bytes(),
+            sk,
+        };
+        msg.sign_and_encode(&signer, Some(&aad))
+            .expect("encode COSE_Sign1 PoP (-7)")
+    } else {
+        panic!("sign_account_registration_pop requires mldsa_sk or p256_sk");
+    }
+}
+
+/// Verifies the mandatory `COSE_Sign1` Proof-of-Possession envelope for `RegisterAccount`.
+#[inline(never)]
+pub fn verify_account_registration_pop(
+    chain_id: &str,
+    new_account_id: AccountId,
+    derivation_nonce: u128,
+    cred: &PasskeyCredential,
+    pq_lock: bool,
+    pop_sig: &[u8],
+) -> Result<(), String> {
+    if pop_sig.is_empty() {
+        return Err("INVALID_ACCOUNT_POP: missing mandatory COSE_Sign1 Proof-of-Possession".into());
+    }
+    let digest = account_registration_pop_digest(
+        chain_id,
+        new_account_id,
+        derivation_nonce,
+        &cred.cred_id,
+        pq_lock,
+    );
+    let aad = account_pop_cose_aad(chain_id, new_account_id, derivation_nonce);
+    let verified_msg = match cred.alg {
+        CosePasskeyAlg::MlDsa65PostQuantum => {
+            let pk_arr: [u8; PK_BYTES] = cred
+                .public_key_bytes
+                .as_slice()
+                .try_into()
+                .map_err(|_| "bad ML-DSA-65 Passkey PK length (expected 1952 B)")?;
+            let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_arr).map_err(|_| "bad PK")?;
+            let verifier = PasskeyMlDsaVerifier { pk: &pk };
+            Sign1Message::verify_and_decode(&verifier, pop_sig, Some(&aad))
+                .map_err(|e| format!("INVALID_ACCOUNT_POP: COSE_Sign1 (-49 ML-DSA-65) failed: {}", e))?
+        }
+        CosePasskeyAlg::Es256Classical => {
+            let vk = P256VerifyingKey::from_sec1_bytes(&cred.public_key_bytes)
+                .map_err(|_| "bad NIST P-256 SEC1 Passkey public key")?;
+            let verifier = PasskeyEs256Verifier { vk: &vk };
+            Sign1Message::verify_and_decode(&verifier, pop_sig, Some(&aad))
+                .map_err(|e| format!("INVALID_ACCOUNT_POP: COSE_Sign1 (-7 ES256) failed: {}", e))?
+        }
+    };
+    if verified_msg.payload.as_deref() != Some(digest.as_slice()) {
+        return Err("INVALID_ACCOUNT_POP: COSE_Sign1 payload digest mismatch".into());
+    }
+    Ok(())
 }
 
 /// Signs a transaction into a standards-compliant **RFC 9052 `COSE_Sign1`** byte envelope
@@ -967,7 +1108,7 @@ pub struct FinalizedBlockSummary {
 /// Result returned when the unified HTTP ACME / PKI gateway settles a service fee against `QuantumTrustChain`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct GatewayFeeReceipt {
-    pub payer_account_hex: String,
+    pub payer_account: AccountId,
     pub sponsored: bool,
     pub sponsor_id: Option<String>,
     pub used_energy: bool,
@@ -998,33 +1139,12 @@ pub struct ChainLedgerSnapshot {
     pub completed_receipts: Vec<(u64, ThresholdSyscallReceipt)>,
 }
 
-/// Derives a deterministic 32-byte `AccountId` from a credential algorithm tag and public key bytes.
-pub fn derive_account_id(alg: CosePasskeyAlg, public_key_bytes: &[u8]) -> AccountId {
-    let mut h = <Sha3_256 as sha3::Digest>::new();
-    sha3::Digest::update(&mut h, b"QTN-ACCOUNT-ID-V4|");
-    sha3::Digest::update(&mut h, (alg as i32).to_be_bytes());
-    sha3::Digest::update(&mut h, (public_key_bytes.len() as u32).to_be_bytes());
-    sha3::Digest::update(&mut h, public_key_bytes);
-    sha3::Digest::finalize(h).into()
-}
-
-fn validate_passkey_credential(cred: &PasskeyCredential) -> Result<(), String> {
+pub fn validate_passkey_credential(cred: &PasskeyCredential) -> Result<(), String> {
     if cred.cred_id.is_empty() || cred.cred_id.len() > 128 {
         return Err("cred_id must be 1..=128 bytes".into());
     }
-    if cred.alg == CosePasskeyAlg::MlDsa65PostQuantum {
-        let pk_arr: [u8; PK_BYTES] = cred
-            .public_key_bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| "bad ML-DSA-65 PK length (expected 1952 B)")?;
-        ml_dsa_65::PublicKey::try_from_bytes(pk_arr)
-            .map_err(|_| "malformed ML-DSA-65 public key")?;
-    } else {
-        P256VerifyingKey::from_sec1_bytes(&cred.public_key_bytes)
-            .map_err(|_| "malformed NIST P-256 SEC1 public key")?;
-    }
-    Ok(())
+    validate_canonical_public_key_bytes(cred.alg, &cred.public_key_bytes)
+        .map_err(|e| e.to_string())
 }
 
 #[derive(Clone, Debug)]
@@ -1069,7 +1189,7 @@ impl FinalizedPublicBlock {
         cumulative_burned_uqtn: u64,
     ) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-BLOCK-STATE-ROOT-V3|");
+        sha3::Digest::update(&mut h, b"QTN-BLOCK-STATE-ROOT-V5|");
         hash_str(&mut h, chain_id);
         sha3::Digest::update(&mut h, height.to_be_bytes());
         sha3::Digest::update(&mut h, prev_block_hash);
@@ -1085,10 +1205,10 @@ impl FinalizedPublicBlock {
 
     pub fn header_hash(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut h, b"QTN-BLOCK-HEADER-V3|");
+        sha3::Digest::update(&mut h, b"QTN-BLOCK-HEADER-V5|");
         sha3::Digest::update(&mut h, self.block_state_root);
         sha3::Digest::update(&mut h, self.fast_plane_finality_sig.c_tilde);
-        sha3::Digest::update(&mut h, self.pos_seal.proposer_account);
+        sha3::Digest::update(&mut h, self.pos_seal.proposer_account.as_bytes());
         sha3::Digest::update(&mut h, self.pos_seal.view_round.to_be_bytes());
         sha3::Digest::finalize(h).into()
     }
@@ -1198,7 +1318,7 @@ fn compute_accounts_root(accounts: &BTreeMap<AccountId, PasskeyAccountState>) ->
         .values()
         .map(PasskeyAccountState::canonical_hash)
         .collect();
-    hash_digest_list(b"QTN-ACCOUNTS-ROOT-V3|", &hashes)
+    hash_digest_list(b"QTN-ACCOUNTS-ROOT-V5|", &hashes)
 }
 
 pub struct QuantumTrustChain {
@@ -1255,14 +1375,15 @@ impl QuantumTrustChain {
         vetkd_mpk: PqVetKdMasterPublicKey,
         public_bundle_queue: VecDeque<PreSignatureBundlePublic>,
     ) -> Self {
-        let signer_pool_account = [0xEE; 32];
-        let archive_pool_account = [0xAA; 32];
-        let insurance_pool_account = [0xDD; 32];
+        let signer_pool_account = AccountId::SIGNER_POOL;
+        let archive_pool_account = AccountId::ARCHIVE_POOL;
+        let insurance_pool_account = AccountId::INSURANCE_POOL;
         let mut accounts = BTreeMap::new();
         for sys_acct in [
             signer_pool_account,
             archive_pool_account,
             insurance_pool_account,
+            AccountId::TREASURY_POOL,
         ] {
             accounts.insert(
                 sys_acct,
@@ -1326,7 +1447,8 @@ impl QuantumTrustChain {
         }
     }
 
-    /// Registers a genesis Passkey Account, preventing silent supply double-counting on duplicate IDs.
+    /// Registers a genesis/user account, enforcing non-reserved ID, canonical public key encoding,
+    /// `pq_lock` compatibility, and duplicate rejection (strict supply accounting).
     pub fn register_passkey_account(
         &mut self,
         account_id: AccountId,
@@ -1335,8 +1457,13 @@ impl QuantumTrustChain {
         locked_bond_uqtn: u64,
         initial_liquid_uqtn: u64,
     ) -> Result<(), String> {
+        account_id.ensure_registrable().map_err(|e| e.to_string())?;
         if self.accounts.contains_key(&account_id) {
-            return Err("account_id already registered".into());
+            return Err("ACCOUNT_ID_ALREADY_EXISTS: account_id already registered".into());
+        }
+        validate_passkey_credential(&initial_cred)?;
+        if pq_lock && initial_cred.alg != CosePasskeyAlg::MlDsa65PostQuantum {
+            return Err("cannot create pq_lock account with classical COSE -7 credential".into());
         }
         let added = locked_bond_uqtn
             .checked_add(initial_liquid_uqtn)
@@ -1350,7 +1477,7 @@ impl QuantumTrustChain {
         credentials.insert(initial_cred.cred_id.clone(), initial_cred);
         self.accounts.insert(
             account_id,
-            PasskeyAccountState {
+            AccountState {
                 account_id,
                 credentials,
                 pq_lock,
@@ -1369,16 +1496,46 @@ impl QuantumTrustChain {
         Ok(())
     }
 
-    /// **Devnet Faucet helper**: registers a new Passkey account if absent, or tops up an existing
-    /// account's `liquid_uqtn` and `locked_bond_uqtn` while maintaining strict supply accounting.
+    /// Registers a new user account while strictly verifying `derive_account_id(alg, pk, derivation_nonce)`.
+    pub fn register_derived_account(
+        &mut self,
+        account_id: AccountId,
+        initial_cred: PasskeyCredential,
+        derivation_nonce: u128,
+        pq_lock: bool,
+        locked_bond_uqtn: u64,
+        initial_liquid_uqtn: u64,
+    ) -> Result<(), String> {
+        validate_passkey_credential(&initial_cred)?;
+        verify_user_account_derivation(
+            account_id,
+            initial_cred.alg,
+            &initial_cred.public_key_bytes,
+            derivation_nonce,
+        )
+        .map_err(|e| e.to_string())?;
+        self.register_passkey_account(
+            account_id,
+            initial_cred,
+            pq_lock,
+            locked_bond_uqtn,
+            initial_liquid_uqtn,
+        )
+    }
+
+    /// **Devnet Faucet helper**: registers a new account if absent (verifying `derivation_nonce`
+    /// and rejecting reserved `0..=u32::MAX` IDs), or tops up an existing non-reserved account's
+    /// `liquid_uqtn` and `locked_bond_uqtn` while maintaining strict supply accounting.
     pub fn faucet_credit_devnet(
         &mut self,
         account_id: AccountId,
         initial_cred: Option<PasskeyCredential>,
+        derivation_nonce: u128,
         pq_lock: bool,
         add_bond_uqtn: u64,
         add_liquid_uqtn: u64,
-    ) -> Result<&PasskeyAccountState, String> {
+    ) -> Result<&AccountState, String> {
+        account_id.ensure_registrable().map_err(|e| e.to_string())?;
         let added = add_bond_uqtn
             .checked_add(add_liquid_uqtn)
             .ok_or("faucet supply overflow")?;
@@ -1401,13 +1558,10 @@ impl QuantumTrustChain {
                 .ok_or("total supply overflow")?;
         } else {
             let cred = initial_cred.ok_or("initial_cred required when creating a new account")?;
-            validate_passkey_credential(&cred)?;
-            if pq_lock && cred.alg != CosePasskeyAlg::MlDsa65PostQuantum {
-                return Err("cannot create pq_lock account with classical COSE -7 credential".into());
-            }
-            self.register_passkey_account(
+            self.register_derived_account(
                 account_id,
                 cred,
+                derivation_nonce,
                 pq_lock,
                 add_bond_uqtn,
                 add_liquid_uqtn,
@@ -1604,9 +1758,9 @@ impl QuantumTrustChain {
             .saturating_add(sponsor_burn_added);
 
         let mut note_h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut note_h, b"QTN-GATEWAY-OP-V4|");
+        sha3::Digest::update(&mut note_h, b"QTN-GATEWAY-OP-V5|");
         sha3::Digest::update(&mut note_h, new_height.to_be_bytes());
-        sha3::Digest::update(&mut note_h, billed_acct);
+        sha3::Digest::update(&mut note_h, billed_acct.as_bytes());
         hash_str(&mut note_h, note);
         let op_digest: Hash256 = sha3::Digest::finalize(note_h).into();
 
@@ -1680,7 +1834,7 @@ impl QuantumTrustChain {
         self.block_summaries.push(blk.to_summary(note));
         self.finalized_chain.push(blk.clone());
         let receipt = GatewayFeeReceipt {
-            payer_account_hex: hex::encode(billed_acct),
+            payer_account: billed_acct,
             sponsored,
             sponsor_id,
             used_energy,
@@ -1830,6 +1984,12 @@ impl QuantumTrustChain {
                 chain_id, tx.chain_id
             ));
         }
+        if tx.sender.is_system_reserved() {
+            return Err(
+                "ACCOUNT_ID_SYSTEM_RESERVED: system reserved accounts cannot sign transactions"
+                    .into(),
+            );
+        }
         let acct = accounts
             .get(&tx.sender)
             .ok_or_else(|| "unknown sender PasskeyAccount".to_string())?;
@@ -1969,7 +2129,7 @@ impl QuantumTrustChain {
                     ..
                 } => {
                     let enforced_scope = compute_kernel_vetkd_scope("dmsg-vault");
-                    let bound_id = format!("{}:{}", hex::encode(&tx.sender[..8]), identity_suffix);
+                    let bound_id = format!("{}:{}", tx.sender, identity_suffix);
                     verify_ciphertext_zk_proof(&self.vetkd_mpk, &enforced_scope, &bound_id, ciphertext)?;
                 }
                 SystemPrimitivePayload::CallTimelockDerive {
@@ -2038,6 +2198,12 @@ impl QuantumTrustChain {
                         if *g == tx.sender {
                             return Err("guardian_account cannot be self".into());
                         }
+                        if g.is_system_reserved() {
+                            return Err(
+                                "ACCOUNT_ID_SYSTEM_RESERVED: guardian_account cannot be a system reserved account"
+                                    .into(),
+                            );
+                        }
                         if !staged_accounts.contains_key(g) {
                             return Err("guardian_account must be an existing registered account".into());
                         }
@@ -2046,20 +2212,37 @@ impl QuantumTrustChain {
                 SystemPrimitivePayload::RegisterAccount {
                     new_account_id,
                     initial_cred,
+                    derivation_nonce,
+                    initial_pop,
                     pq_lock,
                     initial_bond_uqtn,
                     initial_liquid_uqtn,
                 } => {
-                    if staged_accounts.contains_key(new_account_id) {
-                        return Err("new_account_id is already registered".into());
-                    }
                     validate_passkey_credential(initial_cred)?;
+                    verify_user_account_derivation(
+                        *new_account_id,
+                        initial_cred.alg,
+                        &initial_cred.public_key_bytes,
+                        *derivation_nonce,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    if staged_accounts.contains_key(new_account_id) {
+                        return Err("ACCOUNT_ID_ALREADY_EXISTS: new_account_id is already registered".into());
+                    }
                     if *pq_lock && initial_cred.alg != CosePasskeyAlg::MlDsa65PostQuantum {
                         return Err(
                             "cannot enable pq_lock on new account without COSE -49 ML-DSA-65 credential"
                                 .into(),
                         );
                     }
+                    verify_account_registration_pop(
+                        &self.chain_id,
+                        *new_account_id,
+                        *derivation_nonce,
+                        initial_cred,
+                        *pq_lock,
+                        initial_pop,
+                    )?;
                     initial_bond_uqtn
                         .checked_add(*initial_liquid_uqtn)
                         .ok_or("initial account funding overflow")?;
@@ -2075,6 +2258,12 @@ impl QuantumTrustChain {
                 } => {
                     if *amount_uqtn == 0 {
                         return Err("delegation amount must be > 0".into());
+                    }
+                    if validator_account.is_system_reserved() {
+                        return Err(
+                            "ACCOUNT_ID_SYSTEM_RESERVED: cannot delegate stake to a system reserved account"
+                                .into(),
+                        );
                     }
                     if !staged_accounts.contains_key(validator_account) {
                         return Err("validator_account must be a registered account".into());
@@ -2190,6 +2379,12 @@ impl QuantumTrustChain {
                         .collect();
                 }
                 SystemPrimitivePayload::TransferQtn { to, .. } => {
+                    if to.is_system_reserved() {
+                        return Err(
+                            "ACCOUNT_ID_SYSTEM_RESERVED: cannot transfer QTN to ZERO or a system reserved account"
+                                .into(),
+                        );
+                    }
                     if !staged_accounts.contains_key(to) {
                         return Err(
                             "recipient account must be registered with a Passkey credential first"
@@ -2287,6 +2482,7 @@ impl QuantumTrustChain {
                     pq_lock,
                     initial_bond_uqtn,
                     initial_liquid_uqtn,
+                    ..
                 } => {
                     let total_fund = initial_bond_uqtn + initial_liquid_uqtn;
                     staged_accounts.get_mut(&tx.sender).unwrap().liquid_uqtn -= total_fund;
@@ -2403,7 +2599,7 @@ impl QuantumTrustChain {
                     let call_id = staged_next_call_id;
                     staged_next_call_id += 1;
                     let enforced_scope = compute_kernel_vetkd_scope("dmsg-vault");
-                    let bound_id = format!("{}:{}", hex::encode(&tx.sender[..8]), identity_suffix);
+                    let bound_id = format!("{}:{}", tx.sender, identity_suffix);
                     newly_queued_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
                         call_id,
                         enqueued_height: new_height,

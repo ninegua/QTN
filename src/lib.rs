@@ -1,3 +1,4 @@
+pub mod account_id;
 pub mod acme_server;
 pub mod chain_kernel;
 pub mod csr;
@@ -20,10 +21,11 @@ pub mod x509;
 mod tests {
     use crate::acme_server::start_networked_qtn_acme_cluster;
     use crate::chain_kernel::{
-        block_base_emission_uqtn, compute_kernel_vetkd_scope, sign_passkey_tx,
-        verify_finalized_block, CosePasskeyAlg, PasskeyCredential, QuantumTrustChain,
-        SystemPrimitivePayload, ThresholdSyscallReceipt, ACCOUNT_STAKE_BOND_UQTN,
-        BASE_BLOCK_REWARD_UQTN, FLOOR_BURN_X509_UQTN, HALVING_INTERVAL_BLOCKS, MICRO_QTN,
+        block_base_emission_uqtn, compute_kernel_vetkd_scope, derive_account_id,
+        sign_account_registration_pop, sign_passkey_tx, verify_finalized_block, AccountId,
+        CosePasskeyAlg, PasskeyCredential, QuantumTrustChain, SystemPrimitivePayload,
+        ThresholdSyscallReceipt, ACCOUNT_STAKE_BOND_UQTN, BASE_BLOCK_REWARD_UQTN,
+        DEFAULT_CHAIN_ID, FLOOR_BURN_X509_UQTN, HALVING_INTERVAL_BLOCKS, MICRO_QTN,
         TAIL_BLOCK_REWARD_UQTN, UNBOND_COOLDOWN_BLOCKS,
     };
     use crate::dkg::{proactive_refresh_shares, run_distributed_keygen};
@@ -75,12 +77,13 @@ mod tests {
             let mut raw = [0u8; 32];
             rng.fill(&mut raw);
             if let Ok(sk) = P256SigningKey::from_slice(&raw) {
-                let pk_sec1 = sk.verifying_key().to_sec1_bytes().to_vec();
+                let pk_sec1 = sk.verifying_key().to_encoded_point(true).as_bytes().to_vec();
                 return (pk_sec1, sk);
             }
         }
     }
 
+    #[inline(never)]
     fn boot_test_sovereign_chain() -> (QuantumTrustChain, BTreeMap<NodeId, ml_dsa_65::PrivateKey>) {
         let mut rng = ChaCha20Rng::seed_from_u64(909);
         let (_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", 19999);
@@ -597,33 +600,35 @@ mod tests {
     fn test_passkey_quantum_ratchet_blocks_all_classical_ops_and_tx_tampering() {
         let mut rng = ChaCha20Rng::seed_from_u64(2026_77);
         let (mut chain, _) = boot_test_sovereign_chain();
-        let alice_acct = [0x11; 32];
-        let bob_acct = [0x22; 32];
-        let val_acct = [0x99; 32];
-
         let (alice_p256_pk, alice_p256_sk) = keygen_p256(&mut rng);
         let (bob_pq_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let bob_pk_bytes = bob_pq_pk.into_bytes();
+        let alice_acct = derive_account_id(CosePasskeyAlg::Es256Classical, &alice_p256_pk, 0);
+        let bob_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &bob_pk_bytes, 0);
+        let val_acct = AccountId::GATEWAY_PROPOSER;
         chain
-            .register_passkey_account(
+            .register_derived_account(
                 alice_acct,
                 PasskeyCredential {
                     cred_id: "iphone-es256".into(),
                     alg: CosePasskeyAlg::Es256Classical,
                     public_key_bytes: alice_p256_pk,
                 },
+                0,
                 false,
                 ACCOUNT_STAKE_BOND_UQTN,
                 5 * MICRO_QTN,
             )
             .unwrap();
         chain
-            .register_passkey_account(
+            .register_derived_account(
                 bob_acct,
                 PasskeyCredential {
                     cred_id: "bob-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: bob_pq_pk.into_bytes().to_vec(),
+                    public_key_bytes: bob_pk_bytes.to_vec(),
                 },
+                0,
                 true,
                 ACCOUNT_STAKE_BOND_UQTN,
                 0,
@@ -719,19 +724,21 @@ mod tests {
     fn test_sybil_invariant_quota_floor_burn_atomicity_and_slashing() {
         let mut rng = ChaCha20Rng::seed_from_u64(2026_88);
         let (mut chain, attestor_sks) = boot_test_sovereign_chain();
-        let whale = [0x22; 32];
-        let val_acct = [0x88; 32];
+        let val_acct = AccountId::GATEWAY_PROPOSER;
         let (whale_pk, whale_sk) = keygen_ml_dsa_65(&mut rng);
+        let whale_pk_bytes = whale_pk.into_bytes();
+        let whale = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &whale_pk_bytes, 0);
 
         // Whale stakes 100 QTN -> 200 energy pts/epoch
         chain
-            .register_passkey_account(
+            .register_derived_account(
                 whale,
                 PasskeyCredential {
                     cred_id: "whale-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: whale_pk.into_bytes().to_vec(),
+                    public_key_bytes: whale_pk_bytes.to_vec(),
                 },
+                0,
                 true,
                 100 * MICRO_QTN,
                 10 * MICRO_QTN,
@@ -742,18 +749,19 @@ mod tests {
 
         // Sybil splits 100 QTN into 10 x 10 QTN accounts -> EXACTLY same 200 total energy pts!
         let mut sybil_total_energy = 0u64;
-        for i in 0..10u8 {
-            let mut id = [0x50; 32];
-            id[31] = i;
+        for i in 0..10u128 {
             let (pk, _) = keygen_ml_dsa_65(&mut rng);
+            let pk_bytes = pk.into_bytes();
+            let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, i);
             chain
-                .register_passkey_account(
+                .register_derived_account(
                     id,
                     PasskeyCredential {
                         cred_id: "s".into(),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                        public_key_bytes: pk.into_bytes().to_vec(),
+                        public_key_bytes: pk_bytes.to_vec(),
                     },
+                    i,
                     true,
                     10 * MICRO_QTN,
                     0,
@@ -895,18 +903,20 @@ mod tests {
     fn test_onchain_vetkd_timelock_and_cross_module_zk_rejection() {
         let mut rng = ChaCha20Rng::seed_from_u64(2026_99);
         let (mut chain, _) = boot_test_sovereign_chain();
-        let bidder = [0x33; 32];
-        let val_acct = [0x77; 32];
+        let val_acct = AccountId::GATEWAY_PROPOSER;
         let (bid_pk, bid_sk) = keygen_ml_dsa_65(&mut rng);
+        let bid_pk_bytes = bid_pk.into_bytes();
+        let bidder = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &bid_pk_bytes, 0);
 
         chain
-            .register_passkey_account(
+            .register_derived_account(
                 bidder,
                 PasskeyCredential {
                     cred_id: "bidder-cose49".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: bid_pk.into_bytes().to_vec(),
+                    public_key_bytes: bid_pk_bytes.to_vec(),
                 },
+                0,
                 true,
                 25 * MICRO_QTN, // 50 energy pts
                 1 * MICRO_QTN,  // covers 0.05 QTN floor burn
@@ -1193,37 +1203,45 @@ mod tests {
     fn test_chain_kernel_v4_bond_delegate_revoke_key_lockout_guard_and_register_account() {
         let mut rng = ChaCha20Rng::seed_from_u64(40_404);
         let (mut chain, _) = boot_test_sovereign_chain();
-        let alice = [0x31; 32];
-        let val = [0x32; 32];
-        let bob = [0x33; 32];
-
         let (a_pk1, a_sk1) = keygen_ml_dsa_65(&mut rng);
         let (a_pk2, a_sk2) = keygen_ml_dsa_65(&mut rng);
         let (a_es_pk, _) = keygen_p256(&mut rng);
         let (v_pk, _) = keygen_ml_dsa_65(&mut rng);
-        let (b_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let (b_pk, b_sk) = keygen_ml_dsa_65(&mut rng);
+        let a_pk1_bytes = a_pk1.into_bytes().to_vec();
+        let v_pk_bytes = v_pk.into_bytes().to_vec();
+        let b_pk_bytes = b_pk.into_bytes().to_vec();
+        let a_sk1 = Box::new(a_sk1);
+        let a_sk2 = Box::new(a_sk2);
+        let b_sk = Box::new(b_sk);
+        let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &a_pk1_bytes, 0);
+        let val = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &v_pk_bytes, 0);
+        let bob_nonce: u128 = 42_000_000_000_000_000_000_000_007;
+        let bob = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &b_pk_bytes, bob_nonce);
 
         chain
-            .register_passkey_account(
+            .register_derived_account(
                 alice,
                 PasskeyCredential {
                     cred_id: "pq-1".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: a_pk1.into_bytes().to_vec(),
+                    public_key_bytes: a_pk1_bytes,
                 },
+                0,
                 true,
                 10 * MICRO_QTN,
                 100 * MICRO_QTN,
             )
             .unwrap();
         chain
-            .register_passkey_account(
+            .register_derived_account(
                 val,
                 PasskeyCredential {
                     cred_id: "val-1".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: v_pk.into_bytes().to_vec(),
+                    public_key_bytes: v_pk_bytes,
                 },
+                0,
                 true,
                 50 * MICRO_QTN,
                 0,
@@ -1279,7 +1297,8 @@ mod tests {
             .contains("LOCKOUT_GUARD"));
 
         // 3. Add backup PQ key -> revoke old PQ key -> BondStake -> Delegate -> Undelegate -> RegisterAccount -> SponsorBurn
-        let tx_add_pq2 = sign_passkey_tx(
+        let mut batch_txs = Vec::with_capacity(8);
+        batch_txs.push(sign_passkey_tx(
             alice,
             "pq-1",
             2,
@@ -1293,8 +1312,8 @@ mod tests {
             },
             Some(&a_sk1),
             None,
-        );
-        let tx_rev_pq1 = sign_passkey_tx(
+        ));
+        batch_txs.push(sign_passkey_tx(
             alice,
             "pq-2",
             3,
@@ -1303,8 +1322,8 @@ mod tests {
             },
             Some(&a_sk2),
             None,
-        );
-        let tx_bond = sign_passkey_tx(
+        ));
+        batch_txs.push(sign_passkey_tx(
             alice,
             "pq-2",
             4,
@@ -1313,8 +1332,8 @@ mod tests {
             },
             Some(&a_sk2),
             None,
-        );
-        let tx_del = sign_passkey_tx(
+        ));
+        batch_txs.push(sign_passkey_tx(
             alice,
             "pq-2",
             5,
@@ -1324,8 +1343,8 @@ mod tests {
             },
             Some(&a_sk2),
             None,
-        );
-        let tx_undel = sign_passkey_tx(
+        ));
+        batch_txs.push(sign_passkey_tx(
             alice,
             "pq-2",
             6,
@@ -1335,8 +1354,17 @@ mod tests {
             },
             Some(&a_sk2),
             None,
+        ));
+        let bob_pop = sign_account_registration_pop(
+            DEFAULT_CHAIN_ID,
+            bob,
+            bob_nonce,
+            "bob-pq",
+            true,
+            Some(&b_sk),
+            None,
         );
-        let tx_reg_bob = sign_passkey_tx(
+        batch_txs.push(sign_passkey_tx(
             alice,
             "pq-2",
             7,
@@ -1345,16 +1373,18 @@ mod tests {
                 initial_cred: PasskeyCredential {
                     cred_id: "bob-pq".into(),
                     alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: b_pk.into_bytes().to_vec(),
+                    public_key_bytes: b_pk_bytes,
                 },
+                derivation_nonce: bob_nonce,
+                initial_pop: bob_pop,
                 pq_lock: true,
                 initial_bond_uqtn: 10 * MICRO_QTN,
                 initial_liquid_uqtn: 5 * MICRO_QTN,
             },
             Some(&a_sk2),
             None,
-        );
-        let tx_guard = sign_passkey_tx(
+        ));
+        batch_txs.push(sign_passkey_tx(
             alice,
             "pq-2",
             8,
@@ -1363,8 +1393,8 @@ mod tests {
             },
             Some(&a_sk2),
             None,
-        );
-        let tx_sburn = sign_passkey_tx(
+        ));
+        batch_txs.push(sign_passkey_tx(
             alice,
             "pq-2",
             9,
@@ -1374,17 +1404,9 @@ mod tests {
             },
             Some(&a_sk2),
             None,
-        );
+        ));
 
-        let blk = chain
-            .produce_and_finalize_block(
-                val,
-                vec![
-                    tx_add_pq2, tx_rev_pq1, tx_bond, tx_del, tx_undel, tx_reg_bob, tx_guard,
-                    tx_sburn,
-                ],
-            )
-            .unwrap();
+        let blk = chain.produce_and_finalize_block(val, batch_txs).unwrap();
         assert_eq!(blk.tx_count, 8);
         assert_eq!(chain.accounts[&alice].locked_bond_uqtn, 25 * MICRO_QTN);
         assert_eq!(chain.accounts[&alice].delegated_uqtn, 15 * MICRO_QTN);
@@ -1500,7 +1522,9 @@ mod tests {
 
         let mut rng = ChaCha20Rng::seed_from_u64(55_555);
         let (u_pk, _) = keygen_ml_dsa_65(&mut rng);
-        let u_acct = [0x77; 32];
+        let u_pk_bytes = u_pk.into_bytes();
+        let u_nonce: u128 = 98765432101234567890;
+        let u_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &u_pk_bytes, u_nonce);
 
         let (root_der_1, ica_der_1, height_1, next_bid_1, mtc_win_1);
         {
@@ -1518,8 +1542,9 @@ mod tests {
                         Some(PasskeyCredential {
                             cred_id: "u-pq".into(),
                             alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                            public_key_bytes: u_pk.into_bytes().to_vec(),
+                            public_key_bytes: u_pk_bytes.to_vec(),
                         }),
+                        u_nonce,
                         true,
                         40 * MICRO_QTN,
                         25 * MICRO_QTN,
@@ -1527,7 +1552,7 @@ mod tests {
                     .unwrap();
                 st.chain
                     .settle_gateway_operation(
-                        [0xBB; 32],
+                        AccountId::GATEWAY_PROPOSER,
                         u_acct,
                         None,
                         10,
@@ -1579,5 +1604,320 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_v5_unified_account_id_pop_reserved_guards_and_full_128bit_vetkd() {
+        let mut rng = ChaCha20Rng::seed_from_u64(50_505);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let (a_pk, a_sk) = keygen_ml_dsa_65(&mut rng);
+        let a_pk_b = a_pk.into_bytes();
+        let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &a_pk_b, 0);
+        chain
+            .register_derived_account(
+                alice,
+                PasskeyCredential {
+                    cred_id: "alice-pq".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: a_pk_b.to_vec(),
+                },
+                0,
+                true,
+                50 * MICRO_QTN,
+                100 * MICRO_QTN,
+            )
+            .unwrap();
+
+        // 1. Direct registration & faucet MUST reject system reserved IDs (0..=u32::MAX)
+        for reserved in [
+            AccountId::ZERO,
+            AccountId::SIGNER_POOL,
+            AccountId::ARCHIVE_POOL,
+            AccountId::INSURANCE_POOL,
+            AccountId::TREASURY_POOL,
+            AccountId::from_system_u32(0x8000_0001),
+            AccountId::SYSTEM_RESERVED_MAX_ID,
+        ] {
+            let (pk, _) = keygen_ml_dsa_65(&mut rng);
+            let err = chain
+                .register_passkey_account(
+                    reserved,
+                    PasskeyCredential {
+                        cred_id: "bad".into(),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: pk.into_bytes().to_vec(),
+                    },
+                    true,
+                    0,
+                    0,
+                )
+                .unwrap_err();
+            assert!(err.contains("ACCOUNT_ID_SYSTEM_RESERVED"), "got {}", err);
+        }
+
+        // 2. Non-canonical 65-byte uncompressed ES256 public key MUST be rejected on-chain
+        let (es_comp_pk, es_sk) = keygen_p256(&mut rng);
+        let es_uncomp_pk = es_sk.verifying_key().to_encoded_point(false).as_bytes().to_vec();
+        assert_eq!(es_uncomp_pk.len(), 65);
+        let es_id = derive_account_id(CosePasskeyAlg::Es256Classical, &es_comp_pk, 7);
+        assert!(chain
+            .register_derived_account(
+                es_id,
+                PasskeyCredential {
+                    cred_id: "es-uncomp".into(),
+                    alg: CosePasskeyAlg::Es256Classical,
+                    public_key_bytes: es_uncomp_pk,
+                },
+                7,
+                false,
+                0,
+                0,
+            )
+            .unwrap_err()
+            .contains("non-canonical public key"));
+
+        // 3. Decision 1: RegisterAccount MUST reject missing PoP, wrong-key PoP, tampered pq_lock PoP, and wrong nonce
+        let (b_pk, b_sk) = keygen_ml_dsa_65(&mut rng);
+        let b_pk_b = b_pk.into_bytes();
+        let b_nonce = 12345u128;
+        let bob = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &b_pk_b, b_nonce);
+        let b_cred = PasskeyCredential {
+            cred_id: "bob-1".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: b_pk_b.to_vec(),
+        };
+
+        // 3a. Empty PoP
+        let tx_no_pop = sign_passkey_tx(
+            alice,
+            "alice-pq",
+            1,
+            SystemPrimitivePayload::RegisterAccount {
+                new_account_id: bob,
+                initial_cred: b_cred.clone(),
+                derivation_nonce: b_nonce,
+                initial_pop: vec![],
+                pq_lock: true,
+                initial_bond_uqtn: 0,
+                initial_liquid_uqtn: MICRO_QTN,
+            },
+            Some(&a_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_no_pop])
+            .unwrap_err()
+            .contains("INVALID_ACCOUNT_POP"));
+
+        // 3b. PoP signed by wrong key (Alice instead of Bob)
+        let wrong_pop = sign_account_registration_pop(
+            DEFAULT_CHAIN_ID,
+            bob,
+            b_nonce,
+            "bob-1",
+            true,
+            Some(&a_sk),
+            None,
+        );
+        let tx_wrong_pop = sign_passkey_tx(
+            alice,
+            "alice-pq",
+            1,
+            SystemPrimitivePayload::RegisterAccount {
+                new_account_id: bob,
+                initial_cred: b_cred.clone(),
+                derivation_nonce: b_nonce,
+                initial_pop: wrong_pop,
+                pq_lock: true,
+                initial_bond_uqtn: 0,
+                initial_liquid_uqtn: MICRO_QTN,
+            },
+            Some(&a_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_wrong_pop])
+            .unwrap_err()
+            .contains("INVALID_ACCOUNT_POP"));
+
+        // 3c. PoP signed for pq_lock=false, attacker flips pq_lock=true
+        let flipped_pop = sign_account_registration_pop(
+            DEFAULT_CHAIN_ID,
+            bob,
+            b_nonce,
+            "bob-1",
+            false,
+            Some(&b_sk),
+            None,
+        );
+        let tx_flip_pop = sign_passkey_tx(
+            alice,
+            "alice-pq",
+            1,
+            SystemPrimitivePayload::RegisterAccount {
+                new_account_id: bob,
+                initial_cred: b_cred.clone(),
+                derivation_nonce: b_nonce,
+                initial_pop: flipped_pop,
+                pq_lock: true,
+                initial_bond_uqtn: 0,
+                initial_liquid_uqtn: MICRO_QTN,
+            },
+            Some(&a_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_flip_pop])
+            .unwrap_err()
+            .contains("INVALID_ACCOUNT_POP"));
+
+        // 3d. Wrong derivation_nonce (mismatch)
+        let tx_bad_nonce = sign_passkey_tx(
+            alice,
+            "alice-pq",
+            1,
+            SystemPrimitivePayload::RegisterAccount {
+                new_account_id: bob,
+                initial_cred: b_cred.clone(),
+                derivation_nonce: b_nonce + 1,
+                initial_pop: vec![1, 2, 3],
+                pq_lock: true,
+                initial_bond_uqtn: 0,
+                initial_liquid_uqtn: MICRO_QTN,
+            },
+            Some(&a_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_bad_nonce])
+            .unwrap_err()
+            .contains("ACCOUNT_ID_DERIVATION_MISMATCH"));
+
+        // 3e. Valid RegisterAccount roundtrips cleanly through canonical CBOR and JSON!
+        let valid_pop = sign_account_registration_pop(
+            DEFAULT_CHAIN_ID,
+            bob,
+            b_nonce,
+            "bob-1",
+            true,
+            Some(&b_sk),
+            None,
+        );
+        let tx_ok = sign_passkey_tx(
+            alice,
+            "alice-pq",
+            1,
+            SystemPrimitivePayload::RegisterAccount {
+                new_account_id: bob,
+                initial_cred: b_cred,
+                derivation_nonce: b_nonce,
+                initial_pop: valid_pop,
+                pq_lock: true,
+                initial_bond_uqtn: 10 * MICRO_QTN,
+                initial_liquid_uqtn: MICRO_QTN,
+            },
+            Some(&a_sk),
+            None,
+        );
+        let j_rt: crate::chain_kernel::SignedPasskeyTx =
+            serde_json::from_slice(&serde_json::to_vec(&tx_ok).unwrap()).unwrap();
+        let c_rt: crate::chain_kernel::SignedPasskeyTx =
+            cbor2::from_slice(&cbor2::to_canonical_vec(&j_rt).unwrap()).unwrap();
+        chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![c_rt])
+            .unwrap();
+        assert_eq!(chain.accounts[&bob].liquid_uqtn, MICRO_QTN);
+
+        // 4. Decision 3: TransferQtn, SetGuardianRecovery, DelegateStake MUST reject system reserved IDs
+        for pool in [
+            AccountId::ZERO,
+            AccountId::SIGNER_POOL,
+            AccountId::ARCHIVE_POOL,
+            AccountId::INSURANCE_POOL,
+            AccountId::TREASURY_POOL,
+        ] {
+            let tx_xfer_sys = sign_passkey_tx(
+                alice,
+                "alice-pq",
+                2,
+                SystemPrimitivePayload::TransferQtn {
+                    to: pool,
+                    amount_uqtn: MICRO_QTN,
+                },
+                Some(&a_sk),
+                None,
+            );
+            assert!(chain
+                .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_xfer_sys])
+                .unwrap_err()
+                .contains("ACCOUNT_ID_SYSTEM_RESERVED"));
+        }
+        let tx_guard_sys = sign_passkey_tx(
+            alice,
+            "alice-pq",
+            2,
+            SystemPrimitivePayload::SetGuardianRecovery {
+                guardian_account: Some(AccountId::SIGNER_POOL),
+            },
+            Some(&a_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_guard_sys])
+            .unwrap_err()
+            .contains("ACCOUNT_ID_SYSTEM_RESERVED"));
+        let tx_del_sys = sign_passkey_tx(
+            alice,
+            "alice-pq",
+            2,
+            SystemPrimitivePayload::DelegateStake {
+                validator_account: AccountId::SIGNER_POOL,
+                amount_uqtn: MICRO_QTN,
+            },
+            Some(&a_sk),
+            None,
+        );
+        assert!(chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_del_sys])
+            .unwrap_err()
+            .contains("ACCOUNT_ID_SYSTEM_RESERVED"));
+
+        // 5. Full 128-bit (22-char Base64URL) `vetKD` identity binding in `CallAppVaultDerive`
+        let scope = compute_kernel_vetkd_scope("dmsg-vault");
+        let full_id = format!("{}:vault-1", alice);
+        assert_eq!(alice.to_base64url().len(), 22);
+        let secret = b"Full128BitAccountIdVetKdSecret!";
+        let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &scope, &full_id, secret, &mut rng);
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        let tx_vk = sign_passkey_tx(
+            alice,
+            "alice-pq",
+            2,
+            SystemPrimitivePayload::CallAppVaultDerive {
+                identity_suffix: "vault-1".into(),
+                ciphertext: ct.clone(),
+                tpk,
+            },
+            Some(&a_sk),
+            None,
+        );
+        chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![tx_vk])
+            .unwrap();
+        let blk_rec = chain
+            .produce_and_finalize_block(AccountId::GATEWAY_PROPOSER, vec![])
+            .unwrap();
+        let ThresholdSyscallReceipt::VetKdDerived {
+            aggregated_share,
+            identity,
+            ..
+        } = &blk_rec.delivered_receipts[0]
+        else {
+            panic!("expected VetKdDerived");
+        };
+        assert_eq!(identity, &full_id);
+        let pt =
+            client_decrypt_with_vetkd_share(&chain.vetkd_mpk, &tsk, &ct, aggregated_share).unwrap();
+        assert_eq!(pt.as_slice(), secret);
     }
 }

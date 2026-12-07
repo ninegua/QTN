@@ -1,9 +1,9 @@
-# QuantumTrust Network User & Developer Guide (`v0.4.0`)
+# QuantumTrust Network User & Developer Guide (`v0.5.0`)
 
-**[English](USER_GUIDE.md) | [简体中文](USER_GUIDE.zh-CN.md)** · [HTTP / CBOR / COSE API Reference](API_REFERENCE.md) · [Protocol & Crypto Blueprint](QUANTUMTRUST_BLUEPRINT.md)
+**[English](USER_GUIDE.md) | [简体中文](USER_GUIDE.zh-CN.md)** · [AccountId Spec](ACCOUNT_ID_DESIGN.md) · [HTTP / CBOR / COSE API Reference](API_REFERENCE.md) · [Protocol & Crypto Blueprint](QUANTUMTRUST_BLUEPRINT.md)
 
-> **Maturity & Safety Notice (`v0.4.0` — Devnet Prototype)**
-> `qtn-core v0.4.0` delivers a complete, persistent **single-host Devnet minimum usable loop** featuring unified ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + `DNS-01` wildcards, `EAB` sponsor billing), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, `COSE_Sign1` Passkey transactions, and `qtn-cli`.
+> **Maturity & Safety Notice (`v0.5.0` — Devnet Prototype)**
+> `qtn-core v0.5.0` delivers a complete, persistent **single-host Devnet minimum usable loop** featuring unified 16-byte `AccountId`s, ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + `DNS-01` wildcards, `EAB` sponsor billing), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, `COSE_Sign1` Passkey transactions, and `qtn-cli`.
 > **It is NOT production software — do NOT use it as a production TLS trust anchor or hold real funds.** Multi-host BFT consensus, interactive malicious-secure MPC DKG, encrypted P2P transport (mTLS / `X25519MLKEM768`), and FIPS 140-3 Level 3 HSM integration are tracked on the mainnet roadmap ([§7.3](#73-prototype-boundaries--mainnet-roadmap)).
 
 ---
@@ -76,7 +76,7 @@ Terminal 2 — generate post-quantum keys, fund from devnet faucet, bond stake, 
 ./target/release/qtn-cli tx bond --key ./alice.json --amount 10 --cbor
 
 # Send 5 QTN encoded in RFC 8949 canonical CBOR with RFC 9052 COSE_Sign1 (-49)
-BOB_ID=$(python3 -c 'import json; print(json.load(open("bob.json"))["account_id_hex"])')
+BOB_ID=$(python3 -c 'import json; print(json.load(open("bob.json"))["account_id"])')
 ./target/release/qtn-cli tx transfer --key ./alice.json --to "$BOB_ID" --amount 5 --cbor
 
 ./target/release/qtn-cli account --key ./alice.json

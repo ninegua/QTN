@@ -5,9 +5,9 @@ use qtn_core::acme_server::{
     start_gateway_with_config, start_networked_qtn_acme_cluster, GatewayConfig,
 };
 use qtn_core::chain_kernel::{
-    compute_kernel_vetkd_scope, sign_passkey_tx, verify_finalized_block, CosePasskeyAlg,
-    PasskeyCredential, SystemPrimitivePayload, ThresholdSyscallReceipt, ACCOUNT_STAKE_BOND_UQTN,
-    MICRO_QTN,
+    compute_kernel_vetkd_scope, derive_account_id, sign_passkey_tx, verify_finalized_block,
+    CosePasskeyAlg, PasskeyCredential, SystemPrimitivePayload, ThresholdSyscallReceipt,
+    ACCOUNT_STAKE_BOND_UQTN, MICRO_QTN,
 };
 use qtn_core::mtc_cqrp::{issue_threshold_mtc_tree_head, MtcTlsHandshakeBundle};
 use qtn_core::pki_chain::{DAcmeReplicaAttestation, QuantumTrustPkiBlockchain};
@@ -163,7 +163,7 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
     fs::write(
         "certs_out/mtc_tree_head.json",
         serde_json::to_vec_pretty(&serde_json::json!({
-            "version": "0.4.0-devnet-prototype",
+            "version": "0.5.0-devnet-prototype",
             "rootPublicKeyHex": hex::encode(pki.root_ca.transcript.pk_bytes),
             "mirrorWitnessPublicKeysHex": witness_pks
                 .iter()
@@ -196,7 +196,7 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
 
 fn run_quantumtrust_v4_simulation() {
     println!("==========================================================================================");
-    println!(" QuantumTrust Network (qtn-core v0.4.0 — Devnet Prototype, NOT for production)");
+    println!(" QuantumTrust Network (qtn-core v0.5.0 — Devnet Prototype, NOT for production)");
     println!(" Domain: quantumtrust.network · GitHub: github.com/quantumtrust-network/qtn-core");
     println!(" Features: PoS-BFT · CBOR/COSE (RFC 8949/9052/9964) · >=128b PQ · ZK-vetKD · Dynamic UTC");
     println!("==========================================================================================\n");
@@ -217,15 +217,16 @@ fn run_quantumtrust_v4_simulation() {
     }
     chain.dacme_attestor_pks = attestor_pks;
 
-    let alice_id = [0xA1; 32];
-    let enterprise_id = [0xB2; 32];
-    let validator_id = [0xC3; 32];
-
-    // Real NIST P-256 (COSE -7 / ES256) legacy Passkey for Alice
+    // Real NIST P-256 (COSE -7 / ES256) legacy Passkey for Alice (canonical 33 B compressed SEC1)
     let mut p256_bytes = [0u8; 32];
     rng.fill(&mut p256_bytes);
     let alice_p256_sk = P256SigningKey::from_slice(&p256_bytes).unwrap();
-    let alice_p256_vk_sec1 = alice_p256_sk.verifying_key().to_sec1_bytes().to_vec();
+    let alice_p256_vk_sec1 = alice_p256_sk
+        .verifying_key()
+        .to_encoded_point(true)
+        .as_bytes()
+        .to_vec();
+    let alice_id = derive_account_id(CosePasskeyAlg::Es256Classical, &alice_p256_vk_sec1, 0);
     let (alice_pq_pk, alice_pq_sk) = keygen_ml_dsa_65(&mut rng);
 
     let alice_init_cred = PasskeyCredential {
@@ -235,9 +236,10 @@ fn run_quantumtrust_v4_simulation() {
     };
     let alice_cose_key_len = alice_init_cred.to_cose_key_cbor().unwrap().len();
     chain
-        .register_passkey_account(
+        .register_derived_account(
             alice_id,
             alice_init_cred,
+            0,
             false,
             25 * MICRO_QTN, // 50 weighted energy pts / 24h epoch
             1 * MICRO_QTN,  // Covers mandatory 0.05 QTN vetKD floor burn
@@ -245,14 +247,17 @@ fn run_quantumtrust_v4_simulation() {
         .unwrap();
 
     let (ent_pk, ent_sk) = keygen_ml_dsa_65(&mut rng);
+    let ent_pk_bytes = ent_pk.into_bytes();
+    let enterprise_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &ent_pk_bytes, 0);
     chain
-        .register_passkey_account(
+        .register_derived_account(
             enterprise_id,
             PasskeyCredential {
                 cred_id: "cdn-hsm-cose49".into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                public_key_bytes: ent_pk.into_bytes().to_vec(),
+                public_key_bytes: ent_pk_bytes.to_vec(),
             },
+            0,
             true,
             50 * MICRO_QTN, // 100 weighted energy pts / 24h epoch (= 1 X.509 issuance)
             10 * MICRO_QTN,
@@ -260,14 +265,17 @@ fn run_quantumtrust_v4_simulation() {
         .unwrap();
 
     let (val_pk, _) = keygen_ml_dsa_65(&mut rng);
+    let val_pk_bytes = val_pk.into_bytes();
+    let validator_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &val_pk_bytes, 0);
     chain
-        .register_passkey_account(
+        .register_derived_account(
             validator_id,
             PasskeyCredential {
                 cred_id: "val-pos-cose49".into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                public_key_bytes: val_pk.into_bytes().to_vec(),
+                public_key_bytes: val_pk_bytes.to_vec(),
             },
+            0,
             true,
             1_000 * MICRO_QTN, // Active PoS validator bond
             0,
@@ -422,7 +430,7 @@ fn run_quantumtrust_v4_simulation() {
             .unwrap();
 
     println!("\n------------------------------------------------------------------------------------------");
-    println!(" QuantumTrust v0.4.0 Sovereign PoS-BFT Ledger Audit (After Block #6)");
+    println!(" QuantumTrust v0.5.0 Sovereign PoS-BFT Ledger Audit (After Block #6)");
     println!("------------------------------------------------------------------------------------------");
     println!("  Alice ES256 COSE_Key CBOR     : {} B (RFC 9052 EC2 P-256)", alice_cose_key_len);
     println!("  Enforced System Syscall Scope : `{}` (ZK-proof verified)", enforced_scope);
@@ -459,7 +467,7 @@ fn run_quantumtrust_v4_simulation() {
 
 fn print_usage() {
     println!(
-        r#"QuantumTrust Network Node (`qtn-core` v0.4.0 — Devnet Prototype)
+        r#"QuantumTrust Network Node (`qtn-core` v0.5.0 — Devnet Prototype)
 
 USAGE:
   qtn-core                              Run local PoS-BFT simulation & export certs_out/*
@@ -603,7 +611,7 @@ fn main() {
             (st.base_url.clone(), st.chain.height, st.mtc_window_id)
         };
         println!("==========================================================================================");
-        println!(" QuantumTrust Network Cluster v0.4.0 (Devnet Prototype — NOT for production)");
+        println!(" QuantumTrust Network Cluster v0.5.0 (Devnet Prototype — NOT for production)");
         println!(" Listen URL    : http://{} (external base: {})", bound_addr, base_url);
         println!(" Chain State   : height=#{} | MTC window=#{} | storage={}", height, mtc_win, persisted);
         println!(" Challenges    : http-01 ({}) | dns-01 ({})", http01_mode, dns_info);

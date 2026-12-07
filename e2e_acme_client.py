@@ -271,7 +271,7 @@ def start_node(data_dir: str):
 
 def main():
     print("==========================================================================================")
-    print(" Live E2E Test v0.4.0: Unified ACME v2 (ML-DSA-65 + ES256 + DNS-01) · Chain RPC · qtn-cli")
+    print(" Live E2E Test v0.5.0: Unified 16B AccountId · ACME v2 (ML-DSA-65 + ES256 + DNS-01) · Chain RPC · qtn-cli")
     print(f" Client Crypto Engine: {backend.openssl_version_text()}")
     print("==========================================================================================\n")
 
@@ -286,7 +286,7 @@ def main():
     server_proc = start_node(data_dir)
     try:
         directory = wait_for_server(BASE_URL)
-        assert "0.4.0" in directory["meta"]["version"]
+        assert "0.5.0" in directory["meta"]["version"]
         assert "keyChange" in directory and "renewalInfo" in directory
         assert set(directory["meta"]["supportedAccountJwsAlgs"]) == {"ML-DSA-65", "ES256"}
         assert set(directory["meta"]["supportedChallenges"]) == {"http-01", "dns-01"}
@@ -538,12 +538,35 @@ def main():
         )
         assert kc_code == 200, kc_body
         nonce = get_header_ci(kc_hdrs, "Replay-Nonce")
-        assert json.loads(kc_body)["pqLock"] is True and json.loads(kc_body)["jwkAlg"] == "ML-DSA-65"
+        kc_json = json.loads(kc_body)
+        assert kc_json["pqLock"] is True and kc_json["jwkAlg"] == "ML-DSA-65"
+        es_acct_id = es_kid.rsplit("/", 1)[1]
+        assert len(es_acct_id) == 22 and not es_acct_id.startswith("acct-") and kc_json["accountId"] == es_acct_id
+        # Decision 2: default keyChange preserves old credential on chain (blocked by pqLock + activeCredId switch)
+        c_code, _, c_body = http_req("GET", f"{BASE_URL}/chain/account/{es_acct_id}")
+        assert c_code == 200 and len(json.loads(c_body)["credentials"]) == 2
         # Old ES256 key MUST now be rejected!
         old_c, old_h, _ = http_req("POST", es_kid, sign_jws_es256(es_sk, es_kid, nonce, None, kid=es_kid), "application/jose+json")
         assert old_c == 403
         nonce = get_header_ci(old_h, "Replay-Nonce")
-        print("[12. ACME keyChange + pqLock OK] ES256 -> ML-DSA-65 rotated | old ES256 barred -> 403")
+        # Decision 2 opt-in: rotate again with `revokeOldChainKey: true` and verify previous active cred removed!
+        new_pq_sk2 = mldsa.MLDSA65PrivateKey.generate()
+        new_pq_jwk2 = make_pq_jwk(new_pq_sk2.public_key())
+        inner_jws2 = json.loads(sign_jws_pq(
+            new_pq_sk2, directory["keyChange"], None,
+            {"account": es_kid, "oldKey": new_pq_jwk, "revokeOldChainKey": True}, jwk=new_pq_jwk2
+        ))
+        kc2_code, kc2_hdrs, kc2_body = http_req(
+            "POST", directory["keyChange"],
+            sign_jws_pq(new_pq_sk, directory["keyChange"], nonce, inner_jws2, kid=es_kid),
+            "application/jose+json",
+        )
+        assert kc2_code == 200, kc2_body
+        nonce = get_header_ci(kc2_hdrs, "Replay-Nonce")
+        c2_code, _, c2_body = http_req("GET", f"{BASE_URL}/chain/account/{es_acct_id}")
+        assert c2_code == 200 and len(json.loads(c2_body)["credentials"]) == 2  # old pq replaced, not grown to 3
+        new_pq_sk, new_pq_jwk = new_pq_sk2, new_pq_jwk2
+        print(f"[12. ACME keyChange + pqLock OK] Unified ID={es_acct_id} | ES256->ML-DSA-65 | revokeOldChainKey verified")
 
         # 13. Track B `mtls` profile with SPIFFE URI SAN!
         spiffe = "spiffe://quantumtrust.network/agent/gateway-1"
@@ -580,20 +603,60 @@ def main():
         assert uris_out == [spiffe]
         print(f"[13. Track B mTLS + SPIFFE OK]   Dual EKU (serverAuth+clientAuth) | URI={spiffe}")
 
-        # 14. End-to-end `qtn-cli` test (keygen, faucet, bond, transfer --cbor, iccsa, vetkd, verify)
+        # 14. End-to-end `qtn-cli` test (vanity keygen, faucet, PoP register-account, bond, transfer --cbor, system-pool block, split-brain check, iccsa, vetkd, verify)
         alice_k = os.path.join(cli_tmp, "alice.json")
         bob_k = os.path.join(cli_tmp, "bob.json")
-        run_cli("keygen", "--alg", "mldsa65", "--out", alice_k)
+        carol_k = os.path.join(cli_tmp, "carol.json")
+        legacy_k = os.path.join(cli_tmp, "legacy.json")
+        legacy_pq_k = os.path.join(cli_tmp, "legacy_pq.json")
+        alice_info = json.loads(run_cli("keygen", "--alg", "mldsa65", "--prefix", "QT", "--out", alice_k))
+        assert len(alice_info["accountId"]) == 22 and alice_info["accountId"].startswith("QT")
+        # Zero-private-key outsourced vanity miner smoke test
+        with open(alice_k) as f:
+            alice_kf = json.load(f)
+        van_out = json.loads(run_cli("vanity", "--alg", "mldsa65", "--pubkey", alice_kf["public_key_hex"], "--prefix", "AB"))
+        assert van_out["mode"] == "zero-private-key" and van_out["accountId"].startswith("AB")
+
         bob_info = json.loads(run_cli("keygen", "--alg", "mldsa65", "--out", bob_k))
+        carol_info = json.loads(run_cli("keygen", "--alg", "mldsa65", "--prefix", "CA", "--out", carol_k))
         run_cli("faucet", "--url", BASE_URL, "--key", alice_k, "--liquid", "50", "--bond", "20", "--pq-lock")
         run_cli("faucet", "--url", BASE_URL, "--key", bob_k, "--liquid", "1", "--bond", "10", "--pq-lock")
+        # Decision 1: sponsored on-chain register-account with mandatory COSE_Sign1 PoP + vanity nonce over CBOR!
+        reg_out = json.loads(run_cli("tx", "register-account", "--url", BASE_URL, "--key", alice_k, "--new-key", carol_k, "--bond", "5", "--liquid", "2", "--pq-lock", "--cbor"))
+        assert reg_out["status"] == "finalized"
+        carol_acct = json.loads(run_cli("account", "--url", BASE_URL, f"--id={carol_info['accountId']}"))
+        assert carol_acct["accountId"] == carol_info["accountId"] and carol_acct["liquidUqtn"] == 2_000_000
+
+        # Decision 3 + Reserved ID guard: faucet & transfer to SIGNER_POOL (AAAAAAAAAAAAAAAAAAAAAQ) MUST fail!
+        bad_f_code, _, _ = http_req("POST", f"{BASE_URL}/chain/faucet", json.dumps({"account_id": "AAAAAAAAAAAAAAAAAAAAAQ", "add_liquid_uqtn": 1}).encode(), "application/json")
+        assert bad_f_code == 400
+        bad_xfer = subprocess.run(
+            ["./target/release/qtn-cli", "tx", "transfer", "--url", BASE_URL, "--key", alice_k, "--to", "AAAAAAAAAAAAAAAAAAAAAQ", "--amount", "1", "--cbor"],
+            capture_output=True, text=True,
+        )
+        assert bad_xfer.returncode != 0 and "ACCOUNT_ID_SYSTEM_RESERVED" in (bad_xfer.stdout + bad_xfer.stderr)
+
         run_cli("tx", "bond", "--url", BASE_URL, "--key", alice_k, "--amount", "10", "--cbor")
-        tx_out = json.loads(run_cli("tx", "transfer", "--url", BASE_URL, "--key", alice_k, "--to", bob_info["accountIdHex"], "--amount", "5", "--cbor"))
+        tx_out = json.loads(run_cli("tx", "transfer", "--url", BASE_URL, "--key", alice_k, f"--to={bob_info['accountId']}", "--amount", "5", "--cbor"))
         assert tx_out["status"] == "finalized" and tx_out["encoding"] == "cbor"
         run_cli("iccsa", "register", "--url", BASE_URL, "--key", alice_k, "--uri", "agent://alice.dmsg/v1", "--spki-hash", "11" * 32)
         assert json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", "agent://alice.dmsg/v1"))["is_active"] is True
         run_cli("iccsa", "revoke", "--url", BASE_URL, "--key", alice_k, "--uri", "agent://alice.dmsg/v1")
         assert json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", "agent://alice.dmsg/v1"))["is_active"] is False
+
+        # Single source of truth (no split-brain): enabling pq_lock on-chain via `qtn-cli tx add-key --enable-pq-lock`
+        # MUST immediately block ACME ES256 requests using the same unified AccountId!
+        run_cli("keygen", "--alg", "es256", "--out", legacy_k)
+        run_cli("keygen", "--alg", "mldsa65", "--out", legacy_pq_k)
+        run_cli("faucet", "--url", BASE_URL, "--key", legacy_k, "--liquid", "10", "--bond", "10")
+        run_cli("iccsa", "register", "--url", BASE_URL, "--key", legacy_k, "--uri", "agent://legacy.dmsg/v1", "--spki-hash", "22" * 32)
+        run_cli("tx", "add-key", "--url", BASE_URL, "--key", legacy_k, "--new-key", legacy_pq_k, "--enable-pq-lock", "--cbor")
+        blocked_acme = subprocess.run(
+            ["./target/release/qtn-cli", "iccsa", "revoke", "--url", BASE_URL, "--key", legacy_k, "--uri", "agent://legacy.dmsg/v1"],
+            capture_output=True, text=True,
+        )
+        assert blocked_acme.returncode != 0 and "QUANTUM_RATCHET_REJECTED" in (blocked_acme.stdout + blocked_acme.stderr)
+
         ct_path = os.path.join(cli_tmp, "secret.ct.json")
         run_cli("vetkd", "encrypt", "--url", BASE_URL, "--key", alice_k, "--suffix", "box-1", "--message", "hello-pq-world", "--out", ct_path)
         dec = json.loads(run_cli("vetkd", "derive", "--url", BASE_URL, "--key", alice_k, "--ct", ct_path))
@@ -604,7 +667,7 @@ def main():
         run_cli("mtc", "bundle", "--url", BASE_URL, "--serial", wc_serial_hex, "--cbor", "--out", bd_file)
         v_mtc = json.loads(run_cli("verify", "mtc", "--tree-head", th_file, "--bundle", bd_file))
         assert v_mtc["status"] == "VALID" and v_mtc["verifiedMirrorCosignatures"] == 2
-        print("[14. qtn-cli Full Workflow OK]   keygen · faucet · tx(--cbor) · iccsa · vetkd · verify mtc")
+        print(f"[14. qtn-cli Full Workflow OK]   vanity({alice_info['accountId']}) · PoP register · reserved block · no split-brain · vetkd · verify mtc")
 
         # 15. Verify `/chain/status` burns & Prometheus `/metrics` BEFORE cold restart
         _, _, cs_before_b = http_req("GET", f"{BASE_URL}/chain/status")
@@ -632,7 +695,7 @@ def main():
         print(f"[16. Cold Restart Persist OK]    Same Root CA · height=#{cs_after['height']} · MTC win=#{cs_after['mtcWindowId']} · Bob=6.00 QTN")
 
         print("\n==========================================================================================")
-        print(" ALL v0.4.0 LIVE ACME v2 + ES256 + DNS-01 + CHAIN RPC + PERSISTENCE + CLI CHECKS PASSED!")
+        print(" ALL v0.5.0 LIVE ACME v2 + UNIFIED ACCOUNT ID + ES256 + DNS-01 + CHAIN RPC + PERSISTENCE + CLI CHECKS PASSED!")
         print("==========================================================================================")
     finally:
         dnsd.stop()
