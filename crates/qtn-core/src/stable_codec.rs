@@ -27,6 +27,7 @@ use crate::chain_kernel::{
 use crate::fast_plane::Q_C;
 use crate::identity::IdentityRegistration;
 use crate::rewards::StakingRewardLedger;
+use crate::system_ops::SystemOp;
 use crate::mtc_cqrp::{IndependentMirrorCosignature, MtcTlsHandshakeBundle, SignedMtcTreeHead};
 use crate::p2p_node::SignedNodeAcmeAttestation;
 use crate::pki_chain::PkiBlockHeader;
@@ -736,6 +737,12 @@ pub struct FinalizedBlockSummaryRepr {
     #[cbor(key = 31)]
     #[serde(default, skip_serializing_if = "is_empty_bytes")]
     pub aux_root: ByteBuf,
+    #[cbor(key = 32)]
+    #[serde(default, skip_serializing_if = "is_empty_bytes")]
+    pub system_ops_root: ByteBuf,
+    #[cbor(key = 33)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub system_op_kinds: Vec<String>,
 }
 
 impl StableCodec for FinalizedBlockSummary {
@@ -785,6 +792,11 @@ impl StableCodec for FinalizedBlockSummary {
             aux_root: ByteBuf::from(
                 hex::decode(&self.aux_root_hex).map_err(|_| "invalid aux_root_hex".to_string())?,
             ),
+            system_ops_root: ByteBuf::from(
+                hex::decode(&self.system_ops_root_hex)
+                    .map_err(|_| "invalid system_ops_root_hex".to_string())?,
+            ),
+            system_op_kinds: self.system_op_kinds.clone(),
         })
     }
 
@@ -821,6 +833,8 @@ impl StableCodec for FinalizedBlockSummary {
             gas_refunded: repr.gas_refunded,
             emission_slots: repr.emission_slots,
             aux_root_hex: hex::encode(&repr.aux_root),
+            system_ops_root_hex: hex::encode(&repr.system_ops_root),
+            system_op_kinds: repr.system_op_kinds,
         })
     }
 }
@@ -1311,6 +1325,10 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 26)]
     #[serde(default)]
     pub staking_rewards: StakingRewardLedger,
+    /// Gateway system-operation journal awaiting the next block.
+    #[cbor(key = 27)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_system_ops: Vec<SystemOp>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1360,6 +1378,7 @@ impl StableCodec for ChainLedgerSnapshot {
             clock_genesis_unix_ms: self.clock_genesis_unix_ms,
             last_block_timestamp_ms: self.last_block_timestamp_ms,
             staking_rewards: self.staking_rewards.clone(),
+            pending_system_ops: self.pending_system_ops.clone(),
         })
     }
 
@@ -1407,6 +1426,7 @@ impl StableCodec for ChainLedgerSnapshot {
             clock_genesis_unix_ms: repr.clock_genesis_unix_ms,
             last_block_timestamp_ms: repr.last_block_timestamp_ms,
             staking_rewards: repr.staking_rewards,
+            pending_system_ops: repr.pending_system_ops,
         })
     }
 }

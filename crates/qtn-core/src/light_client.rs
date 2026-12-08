@@ -115,6 +115,10 @@ pub fn verify_account_proof_json(
         hash_field(blk, "pendingSyscallsRootHex")?,
         hash_field(blk, "receiptsRootHex")?,
     );
+    let (system_ops_root, block_entropy) = (
+        hash_field(blk, "systemOpsRootHex")?,
+        hash_field(blk, "blockEntropyHex")?,
+    );
     let state_root = FinalizedPublicBlock::compute_state_root(&StateRootInputs {
         chain_id: &chain_id,
         height,
@@ -133,6 +137,8 @@ pub fn verify_account_proof_json(
         reserve_rate_uqtn: u64_field(blk, "reserveRateUqtn")?,
         gas_refunded: u64_field(blk, "gasRefunded")?,
         emission_slots: u64_field(blk, "emissionSlots")?,
+        system_ops_root: &system_ops_root,
+        block_entropy: &block_entropy,
     });
     if !ct_eq_bytes(&state_root, &hash_field(blk, "blockStateRootHex")?) {
         return Err("ACCOUNT_PROOF_INVALID: block fields do not recompute blockStateRootHex".into());

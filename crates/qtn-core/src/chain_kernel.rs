@@ -61,6 +61,7 @@ use crate::clock::{emission_slots, unix_now_ms, ChainClock};
 use crate::identity::{authorize_identity_claim, IdentityRegistration, IdentityRegistry};
 use crate::merkle::{account_leaf_hash, merkle_proof, merkle_root, MerkleProof};
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
+use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{is_safe_dns_name, NetworkedP2pCluster, GATEWAY_VETKD_SESSION_NAMESPACE};
 use crate::pki_chain::{
@@ -78,12 +79,12 @@ use crate::smt_ct::{
 };
 use crate::stash::{NonceSamplingMode, PqPreSignatureStash, PreSignatureBundlePublic};
 use crate::time_util::{
-    format_x509_time_from_unix, leaf_validity_window, parse_x509_time,
+    format_x509_time_from_unix, leaf_validity_window_at, parse_x509_time,
     DEFAULT_LEAF_VALIDITY_DAYS, SHORTLIVED_LEAF_VALIDITY_DAYS,
 };
 use crate::x509::{
     assemble_x509_certificate_der, build_tbs_certificate_der, encode_spki_ml_dsa_65,
-    generate_random_serial_16, validate_subscriber_revocation_reason, CertProfile,
+    derive_serial_16, validate_subscriber_revocation_reason, CertProfile,
     DistinguishedName, TbsCertParams, REVOCATION_REASON_SUPERSEDED,
 };
 use cbor2::Cbor;
@@ -1828,16 +1829,28 @@ pub struct FinalizedBlockSummary {
     #[cbor(key = 31)]
     #[serde(default)]
     pub aux_root_hex: String,
+    #[cbor(key = 32)]
+    #[serde(default)]
+    pub system_ops_root_hex: String,
+    /// Kinds of the gateway system operations carried by the block (in order).
+    #[cbor(key = 33)]
+    #[serde(default)]
+    pub system_op_kinds: Vec<String>,
 }
 
 /// Credential + mandatory Proof-of-Possession required to OPEN a new account via the devnet faucet.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct FaucetAccountOpening {
+    #[cbor(key = 1)]
     pub credential: PasskeyCredential,
+    #[cbor(key = 2)]
+    #[serde(with = "serde_u128_nonce")]
     pub derivation_nonce: u128,
+    #[cbor(key = 3)]
     pub pq_lock: bool,
     /// `COSE_Sign1` PoP over `account_registration_pop_digest(...)` (same as `RegisterAccount`).
-    pub pop_cose_sign1: Vec<u8>,
+    #[cbor(key = 4)]
+    pub pop_cose_sign1: ByteBuf,
 }
 
 /// Result returned when the unified HTTP ACME / PKI gateway settles a pure-BME `Gas` fee against `QuantumTrustChain`.
@@ -1933,6 +1946,10 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 26)]
     #[serde(default)]
     pub staking_rewards: StakingRewardLedger,
+    /// Gateway system operations applied after the last block (sealed into the next one).
+    #[cbor(key = 27)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_system_ops: Vec<SystemOp>,
 }
 
 /// Revokes (`superseded(4)`) the record `identity_uri` currently points at, if it is a still
@@ -2120,6 +2137,17 @@ pub struct FinalizedPublicBlock {
     pub gas_refunded: u64,
     /// Slots this block paid emission for (`1` per block in manual-clock mode).
     pub emission_slots: u64,
+    /// Full user transactions (block body; `tx_merkle_root` commits their signing digests).
+    pub txs: Vec<SignedPasskeyTx>,
+    /// Gateway system operations applied since the previous block, in order (block body).
+    pub system_ops: Vec<SystemOp>,
+    /// `V7` commitment to `system_ops`.
+    pub system_ops_root: Hash256,
+    /// Fee settled by a gateway-operation block (`None` for transaction blocks).
+    pub gateway_fee: Option<GatewayFeeRecord>,
+    /// Proposer CSPRNG seed; certificate serials of transactions are derived from it, so they
+    /// are unpredictable before the block and reproducible after it.
+    pub block_entropy: Hash256,
 }
 
 /// Inputs of the `V7` block state root.
@@ -2141,6 +2169,8 @@ pub struct StateRootInputs<'a> {
     pub reserve_rate_uqtn: u64,
     pub gas_refunded: u64,
     pub emission_slots: u64,
+    pub system_ops_root: &'a Hash256,
+    pub block_entropy: &'a Hash256,
 }
 
 /// Result of the five-pool E-RoT emission settlement for one block.
@@ -2165,7 +2195,11 @@ struct BlockSealInputs {
     new_height: u64,
     timestamp_unix_ms: u64,
     prev_block_hash: Hash256,
-    tx_digests: Vec<Hash256>,
+    /// User transactions (transaction blocks) ...
+    txs: Vec<SignedPasskeyTx>,
+    /// ... or the settled gateway fee (gateway-operation blocks).
+    gateway_fee: Option<GatewayFeeRecord>,
+    block_entropy: Hash256,
     delivered_receipts: Vec<ThresholdSyscallReceipt>,
     gas_minted: u64,
     gas_consumed: u64,
@@ -2200,6 +2234,8 @@ impl FinalizedPublicBlock {
         sha3::Digest::update(&mut h, i.reserve_rate_uqtn.to_be_bytes());
         sha3::Digest::update(&mut h, i.gas_refunded.to_be_bytes());
         sha3::Digest::update(&mut h, i.emission_slots.to_be_bytes());
+        sha3::Digest::update(&mut h, i.system_ops_root);
+        sha3::Digest::update(&mut h, i.block_entropy);
         sha3::Digest::finalize(h).into()
     }
 
@@ -2223,6 +2259,8 @@ impl FinalizedPublicBlock {
             reserve_rate_uqtn: self.reserve_rate_uqtn,
             gas_refunded: self.gas_refunded,
             emission_slots: self.emission_slots,
+            system_ops_root: &self.system_ops_root,
+            block_entropy: &self.block_entropy,
         })
     }
 
@@ -2268,6 +2306,8 @@ impl FinalizedPublicBlock {
             gas_refunded: self.gas_refunded,
             emission_slots: self.emission_slots,
             aux_root_hex: hex::encode(self.aux_root),
+            system_ops_root_hex: hex::encode(self.system_ops_root),
+            system_op_kinds: self.system_ops.iter().map(|op| op.kind().to_string()).collect(),
             note: note.into(),
         }
     }
@@ -2301,6 +2341,18 @@ pub fn verify_finalized_block(
         }
     }
 
+    if compute_system_ops_root(&block.system_ops) != block.system_ops_root {
+        return Err("system_ops_root does not match the block's system operations".into());
+    }
+    if block.gateway_fee.is_some() && !block.txs.is_empty() {
+        return Err("a gateway-operation block carries no user transactions".into());
+    }
+    let tx_digests = block_tx_digests(block.height, &block.txs, block.gateway_fee.as_ref());
+    if block.tx_count != tx_digests.len()
+        || hash_digest_list(b"QTN-TX-ROOT-V3|", &tx_digests) != block.tx_merkle_root
+    {
+        return Err("tx_merkle_root does not match the block's transactions".into());
+    }
     let expected_receipts_root = hash_digest_list(
         b"QTN-RECEIPTS-ROOT-V3|",
         &block
@@ -2499,6 +2551,9 @@ pub struct QuantumTrustChain {
     pub staking_rewards: StakingRewardLedger,
     /// 35% validator / delegator reward reserve (`AccountId::VALIDATOR_POOL`).
     pub validator_pool_account: AccountId,
+    /// Journal of gateway system operations applied since the last block (see
+    /// [`crate::system_ops`]); drained into the next sealed block.
+    pub pending_system_ops: Vec<SystemOp>,
     /// On-chain identity registry (`identity_uri -> owner + current SMT-CT record`), shared by
     /// `RegisterMtcCert`, `/pki/iccsa/*`, ACME `dns:` bindings and Track B URI SANs.
     pub identity_registry: IdentityRegistry,
@@ -2607,6 +2662,7 @@ impl QuantumTrustChain {
             clock: ChainClock::Manual,
             last_block_timestamp_ms: 0,
             staking_rewards: StakingRewardLedger::default(),
+            pending_system_ops: Vec::new(),
             delegations: BTreeMap::new(),
             cert_owners: BTreeMap::new(),
             identity_registry: BTreeMap::new(),
@@ -2635,7 +2691,7 @@ impl QuantumTrustChain {
 
     /// Registers a genesis/user account, enforcing non-reserved ID, canonical public key encoding,
     /// `pq_lock` compatibility, and duplicate rejection (strict supply accounting).
-    pub fn register_passkey_account(
+    pub(crate) fn register_passkey_account(
         &mut self,
         account_id: AccountId,
         initial_cred: PasskeyCredential,
@@ -2684,7 +2740,7 @@ impl QuantumTrustChain {
     }
 
     /// Registers a new user account while strictly verifying `derive_account_id(alg, pk, derivation_nonce)`.
-    pub fn register_derived_account(
+    pub(crate) fn register_derived_account(
         &mut self,
         account_id: AccountId,
         initial_cred: PasskeyCredential,
@@ -2711,7 +2767,9 @@ impl QuantumTrustChain {
     }
 
     /// Marks or clears an account's L2 threshold-HSM signer tier (`28-day` unbond cooldown vs `14-day` L1).
-    pub fn set_l2_signer_status(
+    /// Test helper only: the prototype has no transaction for joining the L2 signer tier yet.
+    #[cfg(test)]
+    pub(crate) fn set_l2_signer_status(
         &mut self,
         account_id: AccountId,
         is_l2_signer: bool,
@@ -2904,7 +2962,7 @@ impl QuantumTrustChain {
     /// Direct kernel helper performing a strict 100%-burn pure-BME `QTN -> Gas` conversion
     /// (`payer` permanently burns `gas_amount * mint_rate_uqtn` `uQTN` to credit `recipient.minted_gas`).
     /// Enforces non-reserved recipient, per-window mint cap, slippage limit, and supply conservation.
-    pub fn mint_gas_by_burning_qtn(
+    pub(crate) fn mint_gas_by_burning_qtn(
         &mut self,
         payer: AccountId,
         recipient: AccountId,
@@ -3010,7 +3068,10 @@ impl QuantumTrustChain {
     ///
     /// Reserved `0..=u32::MAX` IDs are rejected and strict supply accounting is maintained.
     /// (Mainnet `Gas` is minted exclusively via permanent `QTN` burns.)
-    pub fn faucet_credit_devnet(
+    ///
+    /// Gateway code must not call this directly: use [`SystemOp::FaucetCredit`] (journaled and
+    /// sealed into a block); direct calls are crate-internal (unit tests).
+    pub(crate) fn faucet_credit_devnet(
         &mut self,
         account_id: AccountId,
         opening: Option<FaucetAccountOpening>,
@@ -3133,11 +3194,21 @@ impl QuantumTrustChain {
 
     /// Computes all `V7` roots from the COMMITTED ledger state, signs the block-finality statement
     /// and appends the block (shared by transaction blocks and gateway-operation blocks).
-    fn seal_block(&mut self, i: BlockSealInputs) -> FinalizedPublicBlock {
+    /// Seals the (already committed) staged state into a block. Live production signs it with the
+    /// fast plane; replay (`replay = Some(recorded)`) instead requires the recomputed block to
+    /// match the recorded one and adopts its finality signature.
+    fn seal_block(
+        &mut self,
+        i: BlockSealInputs,
+        replay: Option<&FinalizedPublicBlock>,
+    ) -> Result<FinalizedPublicBlock, String> {
+        let system_ops = std::mem::take(&mut self.pending_system_ops);
+        let system_ops_root = compute_system_ops_root(&system_ops);
+        let tx_digests = block_tx_digests(i.new_height, &i.txs, i.gateway_fee.as_ref());
         let smt_ct_root = self.smt_ct.root();
         let accounts_root = compute_accounts_root(&self.accounts);
         let aux_root = self.aux_root();
-        let tx_merkle_root = hash_digest_list(b"QTN-TX-ROOT-V3|", &i.tx_digests);
+        let tx_merkle_root = hash_digest_list(b"QTN-TX-ROOT-V3|", &tx_digests);
         let pending_syscalls_root = hash_digest_list(
             b"QTN-PENDING-SYSCALLS-V3|",
             &self
@@ -3172,19 +3243,37 @@ impl QuantumTrustChain {
             reserve_rate_uqtn: i.reserve_rate_uqtn,
             gas_refunded: i.gas_refunded,
             emission_slots: i.emission_slots,
+            system_ops_root: &system_ops_root,
+            block_entropy: &i.block_entropy,
         });
-        let consensus_quorum: Vec<u32> = (1..=self.fast_consensus.pk.threshold as u32).collect();
-        let r1 = self.fast_consensus.preprocess_round1(
-            &consensus_quorum,
-            ConsensusSession {
-                purpose: ConsensusPurpose::BlockFinality,
-                height: i.new_height,
-                view_round: 0,
-                state_root: block_state_root,
-            },
-            &mut self.rng,
-        );
-        let fast_plane_finality_sig = self.fast_consensus.certify(r1);
+        let fast_plane_finality_sig = match replay {
+            Some(recorded) => {
+                if recorded.block_state_root != block_state_root {
+                    return Err(format!(
+                        "REPLAY_DIVERGED: block #{} recomputes state root {} but commits {}",
+                        i.new_height,
+                        hex::encode(block_state_root),
+                        hex::encode(recorded.block_state_root)
+                    ));
+                }
+                recorded.fast_plane_finality_sig.clone()
+            }
+            None => {
+                let consensus_quorum: Vec<u32> =
+                    (1..=self.fast_consensus.pk.threshold as u32).collect();
+                let r1 = self.fast_consensus.preprocess_round1(
+                    &consensus_quorum,
+                    ConsensusSession {
+                        purpose: ConsensusPurpose::BlockFinality,
+                        height: i.new_height,
+                        view_round: 0,
+                        state_root: block_state_root,
+                    },
+                    &mut self.rng,
+                );
+                self.fast_consensus.certify(r1)
+            }
+        };
         let pos_seal = ServiceStakedPosSeal {
             proposer_account: i.proposer_account,
             epoch: i.new_height / EPOCH_BLOCKS,
@@ -3204,7 +3293,7 @@ impl QuantumTrustChain {
             pending_syscalls_root,
             receipts_root,
             block_state_root,
-            tx_count: i.tx_digests.len(),
+            tx_count: tx_digests.len(),
             gas_minted: i.gas_minted,
             gas_consumed: i.gas_consumed,
             gas_mint_rate_uqtn: i.gas_mint_rate_uqtn,
@@ -3228,10 +3317,23 @@ impl QuantumTrustChain {
             aux_root,
             gas_refunded: i.gas_refunded,
             emission_slots: i.emission_slots,
+            txs: i.txs,
+            system_ops,
+            system_ops_root,
+            gateway_fee: i.gateway_fee,
+            block_entropy: i.block_entropy,
         };
+        if let Some(recorded) = replay {
+            if let Some(field) = replay_mismatch(&blk, recorded) {
+                return Err(format!(
+                    "REPLAY_DIVERGED: block #{} field '{}' differs from the recorded block",
+                    i.new_height, field
+                ));
+            }
+        }
         self.last_block_header_hash = blk.header_hash();
         self.retain_finalized_block(&blk, i.note);
-        blk
+        Ok(blk)
     }
 
     /// `V7` auxiliary state root: commits every piece of ledger state that is not in the SMT-CT
@@ -3301,7 +3403,7 @@ impl QuantumTrustChain {
     /// `acme-rot-<n>` id is chosen; an already-bound identical key is reused), the ratchet and the
     /// credential cap hold, and the post-state must satisfy [`check_credential_invariants`].
     /// Applied atomically; returns the credential id now backing the ACME account key.
-    pub fn rotate_credential_from_gateway(
+    pub(crate) fn rotate_credential_from_gateway(
         &mut self,
         account: AccountId,
         alg: CosePasskeyAlg,
@@ -3498,17 +3600,59 @@ impl QuantumTrustChain {
     ///   `shortfall * mint_rate_uqtn` `uQTN` on demand if needed (100% permanently burned).
     /// - When `sponsor` is `None`, strictly requires `payer_account.total_gas() >= gas_cost`
     ///   (except `gas_cost == 0` for protocol-subsidized emergency WebPKI revocation).
+    ///
+    /// `op.ops` (gateway [`SystemOp`]s: certificate records, identity bindings, account opening,
+    /// faucet credits, ...) are applied first and sealed into the SAME block as the fee; if any
+    /// operation or the fee fails, the ledger is rolled back and nothing is journaled.
     pub fn settle_gateway_operation(
         &mut self,
         proposer_account: AccountId,
-        payer_account: AccountId,
-        sponsor: Option<(AccountId, String)>,
-        gas_cost: u64,
-        note: &str,
+        op: GatewayOperation,
     ) -> Result<(FinalizedPublicBlock, GatewayFeeReceipt), String> {
-        let now_ms = unix_now_ms();
-        let new_height = self.clock.next_height(self.height, now_ms)?;
-        let timestamp_unix_ms = now_ms.max(self.last_block_timestamp_ms);
+        let (sponsor_account, sponsor_id) = match op.sponsor {
+            Some((a, id)) => (Some(a), Some(id)),
+            None => (None, None),
+        };
+        let fee = GatewayFeeRecord {
+            payer_account: op.payer_account,
+            sponsor_account,
+            sponsor_id,
+            gas_cost: op.gas_cost,
+            note: op.note,
+        };
+        if op.ops.is_empty() {
+            return self.execute_fee_block(proposer_account, fee, op.at_height, None);
+        }
+        // Cheap pre-checks before touching the ledger.
+        self.check_next_block_slot(op.at_height)?;
+        let undo = LedgerUndo::capture(self);
+        let mut res = Ok(());
+        for sys_op in op.ops {
+            res = self.apply_system_op(sys_op);
+            if res.is_err() {
+                break;
+            }
+        }
+        let out = res.and_then(|_| self.execute_fee_block(proposer_account, fee, op.at_height, None));
+        if out.is_err() {
+            undo.restore(self);
+        }
+        out
+    }
+
+    /// Settles a gateway fee in its own block (live: `replay = None`; replay: inputs from the
+    /// recorded block).
+    fn execute_fee_block(
+        &mut self,
+        proposer_account: AccountId,
+        fee: GatewayFeeRecord,
+        at_height: Option<u64>,
+        replay: Option<&FinalizedPublicBlock>,
+    ) -> Result<(FinalizedPublicBlock, GatewayFeeReceipt), String> {
+        let payer_account = fee.payer_account;
+        let sponsor = fee.sponsor();
+        let gas_cost = fee.gas_cost;
+        let (new_height, timestamp_unix_ms, block_entropy) = self.next_block_slot(at_height, replay)?;
         let emission_slots = emission_slots(self.height, new_height);
         if gas_cost > MAX_BLOCK_GAS {
             return Err(format!(
@@ -3646,18 +3790,16 @@ impl QuantumTrustChain {
         self.cumulative_burned_uqtn = settlement.new_cum_burned;
         self.staking_rewards = staged_rewards;
 
-        let mut note_h = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut note_h, b"QTN-GATEWAY-OP-V5|");
-        sha3::Digest::update(&mut note_h, new_height.to_be_bytes());
-        sha3::Digest::update(&mut note_h, billed_acct.as_bytes());
-        hash_str(&mut note_h, note);
-        let op_digest: Hash256 = sha3::Digest::finalize(note_h).into();
-        let blk = self.seal_block(BlockSealInputs {
+        let note = fee.note.clone();
+        let blk = self.seal_block(
+            BlockSealInputs {
             proposer_account,
             new_height,
             timestamp_unix_ms,
             prev_block_hash,
-            tx_digests: vec![op_digest],
+            txs: Vec::new(),
+            gateway_fee: Some(fee),
+            block_entropy,
             delivered_receipts: Vec::new(),
             gas_minted,
             gas_consumed: gas_cost,
@@ -3667,8 +3809,10 @@ impl QuantumTrustChain {
             reserve_rate_uqtn: active_reserve,
             emission_slots,
             settlement,
-            note: note.to_string(),
-        });
+            note,
+        },
+            replay,
+        )?;
         let receipt = GatewayFeeReceipt {
             payer_account: billed_acct,
             sponsored,
@@ -3731,6 +3875,7 @@ impl QuantumTrustChain {
             clock_genesis_unix_ms: self.clock.genesis_unix_ms(),
             last_block_timestamp_ms: self.last_block_timestamp_ms,
             staking_rewards: self.staking_rewards.clone(),
+            pending_system_ops: self.pending_system_ops.clone(),
         }
     }
 
@@ -3831,6 +3976,7 @@ impl QuantumTrustChain {
         self.clock = ChainClock::from_genesis_ms(snap.clock_genesis_unix_ms);
         self.last_block_timestamp_ms = snap.last_block_timestamp_ms;
         self.staking_rewards = snap.staking_rewards;
+        self.pending_system_ops = snap.pending_system_ops;
         self.smt_ct = smt;
         self.next_call_id = snap.next_call_id;
         self.next_bundle_id = self.next_bundle_id.max(snap.next_bundle_id);
@@ -3992,9 +4138,18 @@ impl QuantumTrustChain {
         proposer_account: AccountId,
         candidate_txs: Vec<SignedPasskeyTx>,
     ) -> Result<FinalizedPublicBlock, String> {
-        let now_ms = unix_now_ms();
-        let new_height = self.clock.next_height(self.height, now_ms)?;
-        let timestamp_unix_ms = now_ms.max(self.last_block_timestamp_ms);
+        self.execute_tx_block(proposer_account, candidate_txs, None)
+    }
+
+    /// Transaction-block state transition shared by live production (`replay = None`) and
+    /// replay (height, timestamp, entropy and syscall receipts taken from the recorded block).
+    fn execute_tx_block(
+        &mut self,
+        proposer_account: AccountId,
+        candidate_txs: Vec<SignedPasskeyTx>,
+        replay: Option<&FinalizedPublicBlock>,
+    ) -> Result<FinalizedPublicBlock, String> {
+        let (new_height, timestamp_unix_ms, block_entropy) = self.next_block_slot(None, replay)?;
         let emission_slots = emission_slots(self.height, new_height);
         let prev_block_hash = self
             .finalized_chain
@@ -4032,16 +4187,15 @@ impl QuantumTrustChain {
         let active_reserve = staged_gas_rate.reserve_rate_uqtn;
 
         let mut newly_queued_syscalls: Vec<QueuedThresholdSyscall> = Vec::new();
-        let mut tx_digests: Vec<Hash256> = Vec::with_capacity(candidate_txs.len());
+        let mut applied_txs: Vec<SignedPasskeyTx> = Vec::with_capacity(candidate_txs.len());
 
         let mut block_gas_minted = 0u64;
         let mut block_gas_consumed = 0u64;
         let mut block_gas_mint_burned_uqtn = 0u64;
-        let mut temp_rng = os_seeded_rng();
 
-        for tx in candidate_txs {
+        for (tx_index, tx) in candidate_txs.into_iter().enumerate() {
             Self::verify_passkey_auth_on(&self.chain_id, &staged_accounts, &tx)?;
-            tx_digests.push(tx.signing_digest());
+            applied_txs.push(tx.clone());
 
             let gas_cost = match &tx.payload {
                 SystemPrimitivePayload::RotateOrAddPasskey { .. }
@@ -4806,7 +4960,7 @@ impl QuantumTrustChain {
                     } else {
                         DEFAULT_LEAF_VALIDITY_BLOCKS
                     };
-                    let serial_be = generate_random_serial_16(&mut temp_rng);
+                    let serial_be = derive_serial_16(&block_entropy, tx_index as u64);
                     let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
                     // Re-binding an identity (owner rotation or DNS-proven transfer) supersedes
                     // its previous record so stale proofs stop verifying.
@@ -4868,7 +5022,7 @@ impl QuantumTrustChain {
                         DEFAULT_LEAF_VALIDITY_DAYS
                     };
                     let call_id = allocate_call_id(&mut staged_next_call_id)?;
-                    let serial_be = generate_random_serial_16(&mut temp_rng);
+                    let serial_be = derive_serial_16(&block_entropy, tx_index as u64);
                     let spki_sha256: Hash256 =
                         <Sha256 as sha2::Digest>::digest(encode_spki_ml_dsa_65(&subject_pk)).into();
                     let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
@@ -4899,7 +5053,7 @@ impl QuantumTrustChain {
                     staged_cert_owners.insert(serial_be.clone(), tx.sender);
                     let smt_proof = staged_smt.generate_proof(&smt_key);
                     let (_, _, not_before_utc, not_after_utc) =
-                        leaf_validity_window(validity_days);
+                        leaf_validity_window_at(timestamp_unix_ms / 1_000, validity_days);
                     let tbs_der = build_tbs_certificate_der(&TbsCertParams {
                         serial_be: serial_be.clone(),
                         issuer: self.ica_dn.clone(),
@@ -4947,9 +5101,28 @@ impl QuantumTrustChain {
         let mut delivered_receipts = Vec::with_capacity(ready_syscalls.len());
         let mut block_gas_refunded = 0u64;
         let default_vetkd_quorum: Vec<NodeId> = (1..=self.vetkd_mpk.threshold as u32).collect();
+        // Replay: the threshold network is not re-queried; the recorded receipts (committed in
+        // `receipts_root`) must answer exactly the queued calls, in order.
+        let recorded_receipts = replay.map(|b| &b.delivered_receipts);
+        if let Some(rec) = recorded_receipts {
+            if rec.len() != ready_syscalls.len()
+                || rec.iter().zip(&ready_syscalls).any(|(r, c)| r.call_id() != c.call_id())
+            {
+                self.pending_syscalls = ready_syscalls;
+                return Err(format!(
+                    "REPLAY_DIVERGED: block #{} receipts do not answer the queued syscalls",
+                    new_height
+                ));
+            }
+        }
 
-        for call in &ready_syscalls {
-            let res: Result<ThresholdSyscallReceipt, String> = match call {
+        for (call_index, call) in ready_syscalls.iter().enumerate() {
+            let res: Result<ThresholdSyscallReceipt, String> = match recorded_receipts {
+                Some(rec) => match &rec[call_index] {
+                    ThresholdSyscallReceipt::SyscallFailed { error, .. } => Err(error.clone()),
+                    ok => Ok(ok.clone()),
+                },
+                None => match call {
                 QueuedThresholdSyscall::VetKdDerive {
                     call_id,
                     enforced_scope,
@@ -4989,6 +5162,7 @@ impl QuantumTrustChain {
                         winning_slot: win_slot,
                     }
                 }),
+                },
             };
 
             match res {
@@ -5081,13 +5255,16 @@ impl QuantumTrustChain {
         // =========================================================================
         // STAGE 4: Full `V7` Block State Root + `43-of-64` (128-bit+ PQ) BFT Finality
         // =========================================================================
-        let note = format!("passkey-txs:{}", tx_digests.len());
-        Ok(self.seal_block(BlockSealInputs {
+        let note = format!("passkey-txs:{}", applied_txs.len());
+        self.seal_block(
+            BlockSealInputs {
             proposer_account,
             new_height,
             timestamp_unix_ms,
             prev_block_hash,
-            tx_digests,
+            txs: applied_txs,
+            gateway_fee: None,
+            block_entropy,
             delivered_receipts,
             gas_minted: block_gas_minted,
             gas_consumed: block_gas_consumed,
@@ -5098,6 +5275,202 @@ impl QuantumTrustChain {
             emission_slots,
             settlement,
             note,
-        }))
+        },
+            replay,
+        )
     }
+
+    /// Height, timestamp and proposer entropy of the next block. Live: wall clock / manual clock
+    /// (optionally a height pinned in advance) and fresh CSPRNG entropy; replay: the recorded
+    /// block's values, which must extend the current chain.
+    fn next_block_slot(
+        &mut self,
+        at_height: Option<u64>,
+        replay: Option<&FinalizedPublicBlock>,
+    ) -> Result<(u64, u64, Hash256), String> {
+        if let Some(blk) = replay {
+            if blk.height <= self.height || blk.timestamp_unix_ms < self.last_block_timestamp_ms {
+                return Err(format!(
+                    "REPLAY_LINKAGE: block #{} does not extend block #{}",
+                    blk.height, self.height
+                ));
+            }
+            return Ok((blk.height, blk.timestamp_unix_ms, blk.block_entropy));
+        }
+        let now_ms = unix_now_ms();
+        let height = match at_height {
+            Some(h) => {
+                self.clock.check_height(self.height, h, now_ms)?;
+                h
+            }
+            None => self.clock.next_height(self.height, now_ms)?,
+        };
+        let mut entropy = [0u8; 32];
+        rand::Rng::fill_bytes(&mut self.rng, &mut entropy);
+        Ok((height, now_ms.max(self.last_block_timestamp_ms), entropy))
+    }
+
+    /// Fails fast if the next block (optionally pinned to `at_height`) can not be produced now.
+    fn check_next_block_slot(&self, at_height: Option<u64>) -> Result<(), String> {
+        let now_ms = unix_now_ms();
+        match at_height {
+            Some(h) => self.clock.check_height(self.height, h, now_ms),
+            None => self.clock.next_height(self.height, now_ms).map(|_| ()),
+        }
+    }
+
+    /// Height the next block would get if produced now (pin it with
+    /// [`GatewayOperation::at_height`] when data embedded in a certificate depends on it).
+    pub fn next_block_height(&self) -> Result<u64, String> {
+        self.clock.next_height(self.height, unix_now_ms())
+    }
+
+    /// Re-executes a finalized block on top of the current state: verifies its body commitments
+    /// and finality signature under `consensus_pk`, applies its journaled system operations,
+    /// replays its transactions (or gateway fee) with the recorded height / timestamp / entropy /
+    /// syscall receipts, and requires the recomputed block to match the recorded one.
+    ///
+    /// The replaying chain must be booted from the SAME genesis configuration as the producer
+    /// (chain id, ICA identity — it keys SMT-CT records and appears in every TBS —, dACME attestor
+    /// keys, threshold parameters) and restored from a ledger snapshot of the block's parent; the
+    /// snapshot carries ledger state only. Threshold syscall results are taken from the recorded
+    /// receipts, not recomputed. On error the replaying ledger may be partially updated and must
+    /// be discarded.
+    pub fn replay_block(
+        &mut self,
+        blk: &FinalizedPublicBlock,
+        consensus_pk: &ConsensusPublicKey,
+    ) -> Result<(), String> {
+        verify_finalized_block(blk, None, consensus_pk)?;
+        if blk.chain_id != self.chain_id {
+            return Err("REPLAY_LINKAGE: chain_id mismatch".into());
+        }
+        if blk.prev_block_hash != self.last_block_header_hash {
+            return Err(format!(
+                "REPLAY_LINKAGE: block #{} does not link to the current head",
+                blk.height
+            ));
+        }
+        // Operations already applied (journaled) when the starting snapshot was taken must be a
+        // prefix of the block's operations; the rest are applied now.
+        let done = self.pending_system_ops.len();
+        if blk.system_ops.len() < done || blk.system_ops[..done] != self.pending_system_ops[..] {
+            return Err("REPLAY_DIVERGED: pending system operations are not a prefix of the block's".into());
+        }
+        for op in &blk.system_ops[done..] {
+            self.apply_system_op(op.clone())?;
+        }
+        match &blk.gateway_fee {
+            Some(fee) => {
+                self.execute_fee_block(blk.pos_seal.proposer_account, fee.clone(), None, Some(blk))?;
+            }
+            None => {
+                self.execute_tx_block(blk.pos_seal.proposer_account, blk.txs.clone(), Some(blk))?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A gateway service call settled in its own block (see
+/// [`QuantumTrustChain::settle_gateway_operation`]).
+#[derive(Clone, Debug, Default)]
+pub struct GatewayOperation {
+    pub payer_account: AccountId,
+    pub sponsor: Option<(AccountId, String)>,
+    pub gas_cost: u64,
+    pub note: String,
+    /// System operations applied atomically with the fee (sealed into the same block).
+    pub ops: Vec<SystemOp>,
+    /// Seal at exactly this height (certificates embed SMT proofs built for it).
+    pub at_height: Option<u64>,
+}
+
+/// Undo log for [`QuantumTrustChain::settle_gateway_operation`]: everything a system operation
+/// may touch.
+struct LedgerUndo {
+    accounts: BTreeMap<AccountId, PasskeyAccountState>,
+    smt_ct: SparseMerklePkiTree,
+    cert_owners: BTreeMap<Vec<u8>, AccountId>,
+    identity_registry: IdentityRegistry,
+    gas_rate: GasRateState,
+    emission_ema: EmissionEmaState,
+    totals: [u64; 6],
+    journal_len: usize,
+}
+
+impl LedgerUndo {
+    fn capture(c: &QuantumTrustChain) -> Self {
+        Self {
+            accounts: c.accounts.clone(),
+            smt_ct: c.smt_ct.clone(),
+            cert_owners: c.cert_owners.clone(),
+            identity_registry: c.identity_registry.clone(),
+            gas_rate: c.gas_rate.clone(),
+            emission_ema: c.emission_ema.clone(),
+            totals: [
+                c.total_liquid_and_locked_supply_uqtn,
+                c.cumulative_burned_uqtn,
+                c.total_gas_supply,
+                c.cumulative_gas_minted,
+                c.cumulative_gas_consumed,
+                c.cumulative_gas_refunded,
+            ],
+            journal_len: c.pending_system_ops.len(),
+        }
+    }
+
+    fn restore(self, c: &mut QuantumTrustChain) {
+        c.accounts = self.accounts;
+        c.smt_ct = self.smt_ct;
+        c.cert_owners = self.cert_owners;
+        c.identity_registry = self.identity_registry;
+        c.gas_rate = self.gas_rate;
+        c.emission_ema = self.emission_ema;
+        [
+            c.total_liquid_and_locked_supply_uqtn,
+            c.cumulative_burned_uqtn,
+            c.total_gas_supply,
+            c.cumulative_gas_minted,
+            c.cumulative_gas_consumed,
+            c.cumulative_gas_refunded,
+        ] = self.totals;
+        c.pending_system_ops.truncate(self.journal_len);
+    }
+}
+
+/// Digests committed by `tx_merkle_root`: the transactions' signing digests, or the single
+/// gateway-fee digest of a gateway-operation block.
+fn block_tx_digests(
+    height: u64,
+    txs: &[SignedPasskeyTx],
+    gateway_fee: Option<&GatewayFeeRecord>,
+) -> Vec<Hash256> {
+    match gateway_fee {
+        Some(fee) => vec![fee.digest(height)],
+        None => txs.iter().map(SignedPasskeyTx::signing_digest).collect(),
+    }
+}
+
+/// First field (if any) in which a replayed block differs from the recorded one.
+fn replay_mismatch(a: &FinalizedPublicBlock, b: &FinalizedPublicBlock) -> Option<&'static str> {
+    let checks: [(&'static str, bool); 16] = [
+        ("block_state_root", a.block_state_root == b.block_state_root),
+        ("header_hash", a.header_hash() == b.header_hash()),
+        ("tx_count", a.tx_count == b.tx_count),
+        ("gas_minted", a.gas_minted == b.gas_minted),
+        ("gas_consumed", a.gas_consumed == b.gas_consumed),
+        ("gas_mint_burned_uqtn", a.gas_mint_burned_uqtn == b.gas_mint_burned_uqtn),
+        ("burned_uqtn", a.burned_uqtn == b.burned_uqtn),
+        ("burn_recycled_uqtn", a.burn_recycled_uqtn == b.burn_recycled_uqtn),
+        ("insurance_overflow_burned_uqtn", a.insurance_overflow_burned_uqtn == b.insurance_overflow_burned_uqtn),
+        ("validator_pool_uqtn", a.validator_pool_uqtn == b.validator_pool_uqtn),
+        ("signer_pool_uqtn", a.signer_pool_uqtn == b.signer_pool_uqtn),
+        ("archive_pool_uqtn", a.archive_pool_uqtn == b.archive_pool_uqtn),
+        ("treasury_pool_uqtn", a.treasury_pool_uqtn == b.treasury_pool_uqtn),
+        ("insurance_pool_uqtn", a.insurance_pool_uqtn == b.insurance_pool_uqtn),
+        ("pos_seal.base_emission_uqtn", a.pos_seal.base_emission_uqtn == b.pos_seal.base_emission_uqtn),
+        ("pos_seal.total_active_stake_uqtn", a.pos_seal.total_active_stake_uqtn == b.pos_seal.total_active_stake_uqtn),
+    ];
+    checks.iter().find(|(_, ok)| !ok).map(|(name, _)| *name)
 }

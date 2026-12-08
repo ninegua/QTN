@@ -146,19 +146,25 @@ pub fn x509_offset_days_utc(delta_days: i64) -> String {
 }
 
 /// Computes `(not_before_unix, not_after_unix, not_before_x509, not_after_x509)` for a certificate
-/// of `validity_days` backdated by `CLOCK_SKEW_BACKDATE_SECS` (5 min) while guaranteeing
-/// `not_after - not_before == validity_days * 86400` strictly (never exceeding the Chrome cap!).
-pub fn leaf_validity_window(validity_days: i64) -> (u64, u64, String, String) {
-    let now = unix_now_secs() as i64;
-    let not_before = (now - CLOCK_SKEW_BACKDATE_SECS).max(0) as u64;
+/// of `validity_days` issued at `issued_unix_secs`, backdated by `CLOCK_SKEW_BACKDATE_SECS`
+/// (5 min). The validity period is INCLUSIVE of both bounds (RFC 5280 §4.1.2.5, CA/B BR §1.6.1:
+/// `notAfter - notBefore + 1 s`), so it equals `validity_days * 86400` seconds exactly and a
+/// 7-day certificate is a BR "Short-lived Subscriber Certificate" (`<= 604,800 s`).
+pub fn leaf_validity_window_at(issued_unix_secs: u64, validity_days: i64) -> (u64, u64, String, String) {
+    let not_before = issued_unix_secs.saturating_sub(CLOCK_SKEW_BACKDATE_SECS as u64);
     let span = (validity_days.max(1) * SECS_PER_DAY) as u64;
-    let not_after = not_before.saturating_add(span);
+    let not_after = not_before.saturating_add(span - 1);
     (
         not_before,
         not_after,
         format_x509_time_from_unix(not_before),
         format_x509_time_from_unix(not_after),
     )
+}
+
+/// [`leaf_validity_window_at`] for a certificate issued now.
+pub fn leaf_validity_window(validity_days: i64) -> (u64, u64, String, String) {
+    leaf_validity_window_at(unix_now_secs(), validity_days)
 }
 
 /// Computes a dynamic **RFC 9773 ACME Renewal Information (ARI)** `suggestedWindow` `(start, end)`:

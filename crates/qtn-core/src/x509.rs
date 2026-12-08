@@ -53,6 +53,23 @@ pub fn generate_random_serial_16<R: Rng>(rng: &mut R) -> Vec<u8> {
     serial.to_vec()
 }
 
+/// 16-byte serial derived from a block's proposer CSPRNG entropy (same shape as
+/// [`generate_random_serial_16`]): `SHA3-256("QTN-TX-SERIAL-V7|" || entropy || index)`. The serial
+/// is unpredictable before the block is produced (CA/B BR §7.1: >= 64 bits of CSPRNG output)
+/// and reproducible from the block afterwards (deterministic replay).
+pub fn derive_serial_16(block_entropy: &[u8; 32], index: u64) -> Vec<u8> {
+    use sha3::{Digest, Sha3_256};
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-TX-SERIAL-V7|");
+    h.update(block_entropy);
+    h.update(index.to_be_bytes());
+    let d = h.finalize();
+    let mut serial = [0u8; 16];
+    serial.copy_from_slice(&d[..16]);
+    serial[0] = (serial[0] & 0x3F) | 0x40;
+    serial.to_vec()
+}
+
 pub fn der_encode_len(len: usize, out: &mut Vec<u8>) {
     if len < 128 {
         out.push(len as u8);

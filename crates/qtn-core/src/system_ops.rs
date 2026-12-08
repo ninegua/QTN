@@ -1,0 +1,431 @@
+//! Gateway system operations: every ledger change that is not a user-signed transaction.
+//!
+//! Covered: the devnet faucet, ACME account opening and its welcome grant, EAB sponsor seeding,
+//! certificate records written by ACME / ICCSA, identity-registry bindings, ACME revocations and
+//! ACME `keyChange` credential rotation.
+//!
+//! The gateway never writes ledger state directly. It calls [`QuantumTrustChain::apply_system_op`]
+//! (or passes operations to `settle_gateway_operation`, which applies them atomically with the
+//! fee), which validates and applies the operation and appends it to the pending journal. The
+//! next sealed block carries the journal verbatim (`FinalizedPublicBlock::system_ops`) and commits
+//! it in the `V7` state root (`system_ops_root`). Together with the full transactions, the block
+//! entropy and the recorded syscall receipts, a block can be re-executed from the previous state
+//! (`QuantumTrustChain::replay_block`), so every committed state root is reproducible.
+//!
+//! Trust model: system operations are authorized by the GATEWAY OPERATOR, not by user signatures
+//! (the faucet and the welcome grant mint devnet QTN). Replay proves that the published
+//! operations and transactions deterministically produce the committed state; it does not prove
+//! that the operator was entitled to perform them. A production network has to turn them into
+//! signed transactions or drop them.
+
+use crate::chain_kernel::{
+    bind_identity, supersede_identity_record, AccountId, CosePasskeyAlg, FaucetAccountOpening,
+    PasskeyCredential, QuantumTrustChain,
+};
+use crate::smt_ct::{cert_smt_key, CtCertRecord, Hash256};
+use cbor2::Cbor;
+use serde_bytes::{ByteArray, ByteBuf};
+use sha3::{Digest, Sha3_256};
+
+/// Maximum number of journaled operations waiting for the next block.
+pub const MAX_PENDING_SYSTEM_OPS: usize = 1_024;
+
+/// One gateway system operation (canonical CBOR, integer keys; a key reused across variants
+/// always names the same field).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub enum SystemOp {
+    /// Devnet faucet credit (opens the account when `opening` is given).
+    FaucetCredit {
+        #[cbor(key = 1)]
+        account: AccountId,
+        #[cbor(key = 2)]
+        opening: Option<FaucetAccountOpening>,
+        #[cbor(key = 3)]
+        add_bond_uqtn: u64,
+        #[cbor(key = 4)]
+        add_liquid_uqtn: u64,
+        #[cbor(key = 5)]
+        add_gas: u64,
+    },
+    /// Account opening by the gateway (ACME `newAccount`): `derivation_nonce` is checked against
+    /// the credential's public key.
+    RegisterAccount {
+        #[cbor(key = 1)]
+        account: AccountId,
+        #[cbor(key = 3)]
+        add_bond_uqtn: u64,
+        #[cbor(key = 4)]
+        add_liquid_uqtn: u64,
+        #[cbor(key = 6)]
+        credential: PasskeyCredential,
+        #[cbor(key = 7)]
+        #[serde(with = "crate::account_id::serde_u128_nonce")]
+        derivation_nonce: u128,
+        #[cbor(key = 8)]
+        pq_lock: bool,
+    },
+    /// Operator-configured EAB sponsor account (its id comes from the operator configuration and
+    /// is not derived from the key).
+    SeedSponsorAccount {
+        #[cbor(key = 1)]
+        account: AccountId,
+        #[cbor(key = 3)]
+        add_bond_uqtn: u64,
+        #[cbor(key = 4)]
+        add_liquid_uqtn: u64,
+        #[cbor(key = 6)]
+        credential: PasskeyCredential,
+        #[cbor(key = 8)]
+        pq_lock: bool,
+    },
+    /// 100%-burn `QTN -> Gas` conversion (ACME welcome grant).
+    MintGasByBurn {
+        #[cbor(key = 9)]
+        payer: AccountId,
+        #[cbor(key = 10)]
+        recipient: AccountId,
+        #[cbor(key = 11)]
+        gas_amount: u64,
+        #[cbor(key = 12)]
+        max_burn_uqtn: u64,
+    },
+    /// Writes an SMT-CT record (`record_key` must be `cert_smt_key(ica_ski, serial)`).
+    UpsertCertRecord {
+        #[cbor(key = 13)]
+        record_key: ByteArray<32>,
+        #[cbor(key = 15)]
+        height: u64,
+        #[cbor(key = 14)]
+        record: CtCertRecord,
+    },
+    /// Revokes an SMT-CT record (ACME `revokeCert`, ICCSA revoke).
+    RevokeCertRecord {
+        #[cbor(key = 13)]
+        record_key: ByteArray<32>,
+        #[cbor(key = 15)]
+        height: u64,
+        #[cbor(key = 16)]
+        reason_code: u8,
+        #[cbor(key = 17)]
+        revocation_utc: String,
+    },
+    /// Records the account that may revoke a certificate.
+    SetCertOwner {
+        #[cbor(key = 18)]
+        serial_be: ByteBuf,
+        #[cbor(key = 19)]
+        owner: AccountId,
+    },
+    /// Binds an identity URI to the record that currently backs it.
+    BindIdentity {
+        #[cbor(key = 13)]
+        record_key: ByteArray<32>,
+        #[cbor(key = 15)]
+        height: u64,
+        #[cbor(key = 19)]
+        owner: AccountId,
+        #[cbor(key = 20)]
+        identity_uri: String,
+    },
+    /// Revokes (reason `superseded`) the record currently bound to an identity URI, if any.
+    SupersedeIdentity {
+        #[cbor(key = 15)]
+        height: u64,
+        #[cbor(key = 17)]
+        revocation_utc: String,
+        #[cbor(key = 20)]
+        identity_uri: String,
+    },
+    /// ACME `keyChange` credential rotation.
+    RotateCredential {
+        #[cbor(key = 1)]
+        account: AccountId,
+        #[cbor(key = 21)]
+        alg: CosePasskeyAlg,
+        #[cbor(key = 22)]
+        public_key_bytes: ByteBuf,
+        #[cbor(key = 23)]
+        enable_pq_lock: bool,
+        #[cbor(key = 24)]
+        revoke_cred_id: Option<String>,
+    },
+}
+
+impl SystemOp {
+    /// Short name for explorers and block summaries.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::FaucetCredit { .. } => "FaucetCredit",
+            Self::RegisterAccount { .. } => "RegisterAccount",
+            Self::SeedSponsorAccount { .. } => "SeedSponsorAccount",
+            Self::MintGasByBurn { .. } => "MintGasByBurn",
+            Self::UpsertCertRecord { .. } => "UpsertCertRecord",
+            Self::RevokeCertRecord { .. } => "RevokeCertRecord",
+            Self::SetCertOwner { .. } => "SetCertOwner",
+            Self::BindIdentity { .. } => "BindIdentity",
+            Self::SupersedeIdentity { .. } => "SupersedeIdentity",
+            Self::RotateCredential { .. } => "RotateCredential",
+        }
+    }
+
+    /// `SHA3-256("QTN-SYSTEM-OP-V7|" || canonical CBOR)`.
+    pub fn digest(&self) -> Hash256 {
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-SYSTEM-OP-V7|");
+        h.update(cbor2::to_canonical_vec(self).unwrap_or_default());
+        h.finalize().into()
+    }
+}
+
+/// The fee settled by a gateway-operation block (carried in the block body for replay).
+#[derive(Clone, Debug, PartialEq, Eq, Cbor)]
+pub struct GatewayFeeRecord {
+    #[cbor(key = 1)]
+    pub payer_account: AccountId,
+    #[cbor(key = 2)]
+    pub sponsor_account: Option<AccountId>,
+    #[cbor(key = 3)]
+    pub sponsor_id: Option<String>,
+    #[cbor(key = 4)]
+    pub gas_cost: u64,
+    #[cbor(key = 5)]
+    pub note: String,
+}
+
+impl GatewayFeeRecord {
+    /// EAB sponsor `(account, id)`, if the fee is sponsored.
+    pub fn sponsor(&self) -> Option<(AccountId, String)> {
+        match (self.sponsor_account, &self.sponsor_id) {
+            (Some(a), Some(id)) => Some((a, id.clone())),
+            _ => None,
+        }
+    }
+
+    /// Digest committed as the block's single "transaction" (`QTN-GATEWAY-OP-V7|`).
+    pub fn digest(&self, height: u64) -> Hash256 {
+        let mut h = Sha3_256::new();
+        h.update(b"QTN-GATEWAY-OP-V7|");
+        h.update(height.to_be_bytes());
+        h.update(cbor2::to_canonical_vec(self).unwrap_or_default());
+        h.finalize().into()
+    }
+}
+
+/// `V7` system-operations root of a block (`QTN-SYSTEM-OPS-ROOT-V7|`, ordered digests).
+pub fn compute_system_ops_root(ops: &[SystemOp]) -> Hash256 {
+    let mut h = Sha3_256::new();
+    h.update(b"QTN-SYSTEM-OPS-ROOT-V7|");
+    h.update((ops.len() as u64).to_be_bytes());
+    for op in ops {
+        h.update(op.digest());
+    }
+    h.finalize().into()
+}
+
+impl QuantumTrustChain {
+    /// Validates and applies one system operation to the live ledger and journals it for the
+    /// next block. Every variant is atomic: on error nothing changed and nothing is journaled.
+    pub fn apply_system_op(&mut self, op: SystemOp) -> Result<(), String> {
+        if self.pending_system_ops.len() >= MAX_PENDING_SYSTEM_OPS {
+            return Err(format!(
+                "SYSTEM_OP_BACKLOG: {} operations await the next block; retry shortly",
+                MAX_PENDING_SYSTEM_OPS
+            ));
+        }
+        let future_height = |h: u64| {
+            if h > self.height {
+                Ok(())
+            } else {
+                Err(format!(
+                    "INVALID_SYSTEM_OP: height #{} is not after the current block #{}",
+                    h, self.height
+                ))
+            }
+        };
+        match &op {
+            SystemOp::FaucetCredit {
+                account,
+                opening,
+                add_bond_uqtn,
+                add_liquid_uqtn,
+                add_gas,
+            } => {
+                self.faucet_credit_devnet(
+                    *account,
+                    opening.clone(),
+                    *add_bond_uqtn,
+                    *add_liquid_uqtn,
+                    *add_gas,
+                )?;
+            }
+            SystemOp::RegisterAccount {
+                account,
+                add_bond_uqtn,
+                add_liquid_uqtn,
+                credential,
+                derivation_nonce,
+                pq_lock,
+            } => self.register_derived_account(
+                *account,
+                credential.clone(),
+                *derivation_nonce,
+                *pq_lock,
+                *add_bond_uqtn,
+                *add_liquid_uqtn,
+            )?,
+            SystemOp::SeedSponsorAccount {
+                account,
+                add_bond_uqtn,
+                add_liquid_uqtn,
+                credential,
+                pq_lock,
+            } => self.register_passkey_account(
+                *account,
+                credential.clone(),
+                *pq_lock,
+                *add_bond_uqtn,
+                *add_liquid_uqtn,
+            )?,
+            SystemOp::MintGasByBurn {
+                payer,
+                recipient,
+                gas_amount,
+                max_burn_uqtn,
+            } => {
+                self.mint_gas_by_burning_qtn(*payer, *recipient, *gas_amount, *max_burn_uqtn)?;
+            }
+            SystemOp::UpsertCertRecord {
+                record_key,
+                height,
+                record,
+            } => {
+                future_height(*height)?;
+                if **record_key != cert_smt_key(&self.ica_ski, &record.serial_bytes) {
+                    return Err("INVALID_SYSTEM_OP: record_key != cert_smt_key(ica_ski, serial)".into());
+                }
+                self.smt_ct.upsert_record(**record_key, record.clone(), *height);
+            }
+            SystemOp::RevokeCertRecord {
+                record_key,
+                height,
+                reason_code,
+                revocation_utc,
+            } => {
+                future_height(*height)?;
+                self.smt_ct
+                    .revoke_certificate_at(record_key, *reason_code, revocation_utc, *height)
+                    .map_err(String::from)?;
+            }
+            SystemOp::SetCertOwner { serial_be, owner } => {
+                if owner.is_system_reserved() {
+                    return Err("INVALID_SYSTEM_OP: certificate owner must be a user account".into());
+                }
+                self.cert_owners.insert(serial_be.to_vec(), *owner);
+            }
+            SystemOp::BindIdentity {
+                record_key,
+                height,
+                owner,
+                identity_uri,
+            } => {
+                future_height(*height)?;
+                if !self.smt_ct.records.contains_key(&**record_key) {
+                    return Err("INVALID_SYSTEM_OP: identity points at a missing SMT-CT record".into());
+                }
+                bind_identity(
+                    &mut self.identity_registry,
+                    identity_uri,
+                    *owner,
+                    **record_key,
+                    *height,
+                );
+            }
+            SystemOp::SupersedeIdentity {
+                height,
+                revocation_utc,
+                identity_uri,
+            } => {
+                future_height(*height)?;
+                supersede_identity_record(
+                    &mut self.smt_ct,
+                    &self.identity_registry,
+                    identity_uri,
+                    revocation_utc,
+                    *height,
+                )?;
+            }
+            SystemOp::RotateCredential {
+                account,
+                alg,
+                public_key_bytes,
+                enable_pq_lock,
+                revoke_cred_id,
+            } => {
+                self.rotate_credential_from_gateway(
+                    *account,
+                    *alg,
+                    public_key_bytes.to_vec(),
+                    *enable_pq_lock,
+                    revoke_cred_id.as_deref(),
+                )?;
+            }
+        }
+        self.pending_system_ops.push(op);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn system_ops_roundtrip_cbor_json_and_digests() {
+        let cred = PasskeyCredential {
+            cred_id: "c".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: vec![1, 2, 3].into(),
+        };
+        let ops = vec![
+            SystemOp::RegisterAccount {
+                account: AccountId::from_bytes([9; 16]),
+                add_bond_uqtn: 1,
+                add_liquid_uqtn: 2,
+                credential: cred.clone(),
+                derivation_nonce: u128::MAX,
+                pq_lock: true,
+            },
+            SystemOp::FaucetCredit {
+                account: AccountId::from_bytes([8; 16]),
+                opening: Some(FaucetAccountOpening {
+                    credential: cred,
+                    derivation_nonce: u128::MAX - 1,
+                    pq_lock: false,
+                    pop_cose_sign1: vec![7; 4].into(),
+                }),
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: 5,
+                add_gas: 0,
+            },
+            SystemOp::RevokeCertRecord {
+                record_key: ByteArray::new([3; 32]),
+                height: 9,
+                reason_code: 1,
+                revocation_utc: "270101000000Z".into(),
+            },
+        ];
+        for op in &ops {
+            let bytes = cbor2::to_canonical_vec(op).unwrap();
+            assert_eq!(&cbor2::from_slice::<SystemOp>(&bytes).unwrap(), op);
+            // JSON (explorer / block body route): u128 nonces become decimal strings.
+            serde_json::to_value(op).unwrap();
+        }
+        let js = serde_json::to_value(&ops[0]).unwrap();
+        assert_eq!(js["RegisterAccount"]["derivation_nonce"], u128::MAX.to_string());
+        assert_ne!(ops[0].digest(), ops[1].digest());
+        assert_ne!(compute_system_ops_root(&ops), compute_system_ops_root(&ops[..2]));
+        let mut reordered = ops.clone();
+        reordered.swap(0, 1);
+        assert_ne!(compute_system_ops_root(&ops), compute_system_ops_root(&reordered));
+    }
+}

@@ -15,6 +15,7 @@ use qtn_core::pq_vetkd::{
     client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
 };
 use qtn_core::ring::os_seeded_rng;
+use qtn_core::system_ops::SystemOp;
 use qtn_core::time_util::x509_now_utc;
 use qtn_core::x509::{encode_spki_ml_dsa_65, to_pem, DistinguishedName};
 use rand::RngExt;
@@ -236,50 +237,50 @@ fn run_quantumtrust_v4_simulation() {
     };
     let alice_cose_key_len = alice_init_cred.to_cose_key_cbor().unwrap().len();
     chain
-        .register_derived_account(
-            alice_id,
-            alice_init_cred,
-            0,
-            false,
-            25 * MICRO_QTN, // Self-bonded PoS stake (does not mint free Gas under pure BME)
-            5 * MICRO_QTN,  // Liquid QTN to burn into prepaid Gas
-        )
+        .apply_system_op(SystemOp::RegisterAccount {
+            account: alice_id,
+            add_bond_uqtn: 25 * MICRO_QTN, // Self-bonded PoS stake (does not mint free Gas under pure BME)
+            add_liquid_uqtn: 5 * MICRO_QTN, // Liquid QTN to burn into prepaid Gas
+            credential: alice_init_cred,
+            derivation_nonce: 0,
+            pq_lock: false,
+        })
         .unwrap();
 
     let (ent_pk, ent_sk) = keygen_ml_dsa_65(&mut rng);
     let ent_pk_bytes = ent_pk.into_bytes();
     let enterprise_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &ent_pk_bytes, 0);
     chain
-        .register_derived_account(
-            enterprise_id,
-            PasskeyCredential {
+        .apply_system_op(SystemOp::RegisterAccount {
+            account: enterprise_id,
+            add_bond_uqtn: 50 * MICRO_QTN, // Self-bonded PoS stake
+            add_liquid_uqtn: 10 * MICRO_QTN, // Liquid QTN to burn into prepaid Gas & transfers
+            credential: PasskeyCredential {
                 cred_id: "cdn-hsm-cose49".into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
                 public_key_bytes: ent_pk_bytes.to_vec().into(),
             },
-            0,
-            true,
-            50 * MICRO_QTN, // Self-bonded PoS stake
-            10 * MICRO_QTN, // Liquid QTN to burn into prepaid Gas & transfers
-        )
+            derivation_nonce: 0,
+            pq_lock: true,
+        })
         .unwrap();
 
     let (val_pk, _) = keygen_ml_dsa_65(&mut rng);
     let val_pk_bytes = val_pk.into_bytes();
     let validator_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &val_pk_bytes, 0);
     chain
-        .register_derived_account(
-            validator_id,
-            PasskeyCredential {
+        .apply_system_op(SystemOp::RegisterAccount {
+            account: validator_id,
+            add_bond_uqtn: 1_000 * MICRO_QTN, // Active PoS validator bond
+            add_liquid_uqtn: 0,
+            credential: PasskeyCredential {
                 cred_id: "val-pos-cose49".into(),
                 alg: CosePasskeyAlg::MlDsa65PostQuantum,
                 public_key_bytes: val_pk_bytes.to_vec().into(),
             },
-            0,
-            true,
-            1_000 * MICRO_QTN, // Active PoS validator bond
-            0,
-        )
+            derivation_nonce: 0,
+            pq_lock: true,
+        })
         .unwrap();
 
     let sealed_ct = pq_vetkd_encrypt(

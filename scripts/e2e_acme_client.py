@@ -559,7 +559,8 @@ def main():
         assert code == 200
         nonce = get_header_ci(hdrs, "Replay-Nonce")
         wc_leaf = x509.load_pem_x509_certificates(wc_pem)[0]
-        assert (wc_leaf.not_valid_after_utc - wc_leaf.not_valid_before_utc).days == 7
+        # CA/B BR §1.6.1 inclusive validity: notAfter - notBefore + 1 s == 604,800 s (short-lived).
+        assert (wc_leaf.not_valid_after_utc - wc_leaf.not_valid_before_utc).total_seconds() + 1 == 7 * 86_400
         print(f"[11. ES256 + EAB + DNS-01 *. OK] Wildcard *.dmsg.net | 7d shortlived | Sponsor minted {wc_fin['qtnFeeReceipt']['gas_minted']} Gas (burned {wc_fin['qtnFeeReceipt']['total_burned_uqtn']/1e6:.2f} QTN)")
 
         # 12. RFC 8555 §7.3.5 keyChange: upgrade ES256 -> ML-DSA-65 with irreversible pqLock=True!
@@ -783,10 +784,20 @@ def main():
         pools = cs_before["pools"]
         assert pools["validatorPoolUqtn"] == pools["validatorRewardsPendingUqtn"] + pools["validatorRewardsCarryUqtn"]
         assert pools["signerPoolUqtn"] == pools["signerRewardsPendingUqtn"] + pools["signerRewardsCarryUqtn"]
+        # Every gateway state change is a typed system operation sealed into a block.
+        _, _, blocks_b = http_req("GET", f"{BASE_URL}/chain/blocks?limit=200")
+        blocks = json.loads(blocks_b)["blocks"]
+        op_kinds = {k for blk in blocks for k in blk.get("system_op_kinds", [])}
+        for kind in ("FaucetCredit", "RegisterAccount", "UpsertCertRecord", "BindIdentity",
+                     "SetCertOwner", "RevokeCertRecord", "SupersedeIdentity", "RotateCredential"):
+            assert kind in op_kinds, f"missing system op {kind}: {sorted(op_kinds)}"
+        faucet_h = next(blk["height"] for blk in blocks if "FaucetCredit" in blk.get("system_op_kinds", []))
+        _, _, fb = http_req("GET", f"{BASE_URL}/chain/block/{faucet_h}")
+        assert "FaucetCredit" in json.loads(fb)["body"]["systemOps"][0]
         mc, _, mb = http_req("GET", f"{BASE_URL}/metrics")
         assert mc == 200 and b"qtn_certs_issued_total 3" in mb and b"qtn_gas_reserve_rate_uqtn 10000" in mb
         _, _, root_pem_before = http_req("GET", f"{BASE_URL}/pki/root.pem")
-        print(f"[15. Chain + Metrics OK]         height=#{cs_before['height']} | burned={cs_before['cumulativeBurnedUqtn']/1e6:.2f} QTN | totalGas={cs_before['gas']['totalGasSupply']}")
+        print(f"[15. Chain + Metrics OK]         height=#{cs_before['height']} | burned={cs_before['cumulativeBurnedUqtn']/1e6:.2f} QTN | totalGas={cs_before['gas']['totalGasSupply']} | {len(op_kinds)} system-op kinds on-chain")
 
         # 16. Cold restart persistence test (`--data-dir`)!
         server_proc.terminate()

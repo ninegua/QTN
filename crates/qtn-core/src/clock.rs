@@ -84,6 +84,36 @@ impl ChainClock {
     }
 }
 
+impl ChainClock {
+    /// Checks a height pinned in advance (e.g. a certificate whose SMT proof was built for it):
+    /// manual mode needs `prev + 1`; wall-clock mode needs `prev < h <= slot(now) + run-ahead`.
+    pub fn check_height(&self, prev_height: u64, height: u64, now_ms: u64) -> Result<(), String> {
+        let next = prev_height.checked_add(1).ok_or("height overflow")?;
+        match self.slot_at(now_ms) {
+            None if height == next => Ok(()),
+            None => Err(format!(
+                "BLOCK_HEIGHT_MISMATCH: manual clock expects block #{}, got #{}",
+                next, height
+            )),
+            Some(slot) => {
+                if height < next {
+                    return Err(format!(
+                        "BLOCK_HEIGHT_MISMATCH: block #{} is not after #{}",
+                        height, prev_height
+                    ));
+                }
+                if height > slot.saturating_add(MAX_RUN_AHEAD_SLOTS) {
+                    return Err(format!(
+                        "BLOCK_RATE_LIMITED: block #{} would run more than {} slots ahead of wall-clock slot #{}; retry shortly",
+                        height, MAX_RUN_AHEAD_SLOTS, slot
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Number of slots a block at `new_height` (after `prev_height`) pays emission for:
 /// `clamp(new - prev, 1, MAX_EMISSION_SLOTS_PER_BLOCK)`.
 pub fn emission_slots(prev_height: u64, new_height: u64) -> u64 {
@@ -113,6 +143,12 @@ mod tests {
         assert_eq!(emission_slots(10, 11), 1);
         assert_eq!(emission_slots(10, 40), 30);
         assert_eq!(emission_slots(0, 10_000_000), MAX_EMISSION_SLOTS_PER_BLOCK);
+        // Pinned heights: anything after `prev` up to the run-ahead cap (manual: exactly prev+1).
+        assert!(c.check_height(100, 101, g + 500 * SLOT_MS).is_ok());
+        assert!(c.check_height(100, 100, g + 500 * SLOT_MS).is_err());
+        assert!(c.check_height(100, 500 + MAX_RUN_AHEAD_SLOTS + 1, g + 500 * SLOT_MS).is_err());
+        assert!(ChainClock::Manual.check_height(7, 8, 0).is_ok());
+        assert!(ChainClock::Manual.check_height(7, 9, 0).is_err());
         assert_eq!(ChainClock::from_genesis_ms(0), ChainClock::Manual);
         assert_eq!(ChainClock::from_genesis_ms(g).genesis_unix_ms(), g);
     }

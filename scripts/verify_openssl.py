@@ -49,7 +49,8 @@ def main():
     eku = list(leaf_active.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value)
     assert eku == [ExtendedKeyUsageOID.SERVER_AUTH], f"Expected pure serverAuth EKU, got {eku}"
     lifetime = leaf_active.not_valid_after_utc - leaf_active.not_valid_before_utc
-    assert lifetime.days <= 100, f"Leaf validity {lifetime.days}d exceeds Chrome 2027 100-day cap"
+    # Inclusive validity period (CA/B BR §1.6.1): notAfter - notBefore + 1 s.
+    assert lifetime.total_seconds() + 1 <= 100 * 86_400, f"Leaf validity {lifetime.days}d exceeds Chrome 2027 100-day cap"
     cdp = leaf_active.extensions.get_extension_for_class(x509.CRLDistributionPoints).value
     cdp_uris = [gn.value for dp in cdp for gn in dp.full_name]
     aia = leaf_active.extensions.get_extension_for_class(x509.AuthorityInformationAccess).value

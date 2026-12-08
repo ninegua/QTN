@@ -20,6 +20,7 @@ pub mod smt_ct;
 pub mod stable_codec;
 pub mod stash;
 pub mod storage;
+pub mod system_ops;
 pub mod time_util;
 pub mod x509;
 
@@ -123,7 +124,7 @@ mod tests {
             },
             derivation_nonce,
             pq_lock,
-            pop_cose_sign1: pop,
+            pop_cose_sign1: pop.into(),
         }
     }
 
@@ -1791,7 +1792,10 @@ mod tests {
         assert_eq!(format_x509_time_from_unix(y2050), "20500101000000Z");
 
         let (nb, na, nb_s, na_s) = leaf_validity_window(90);
-        assert_eq!(na - nb, 90 * 86_400);
+        // Inclusive validity period (RFC 5280 / CA/B BR): notAfter - notBefore + 1 s == 90 days.
+        assert_eq!(na - nb + 1, 90 * 86_400);
+        let (snb, sna, _, _) = crate::time_util::leaf_validity_window_at(1_800_000_000, 7);
+        assert_eq!((snb, sna - snb + 1), (1_800_000_000 - 300, 604_800));
         assert!(nb_s.ends_with('Z') && na_s.ends_with('Z'));
 
         let (s_ok, e_ok) = compute_ari_window_rfc3339(nb, na, false);
@@ -2494,10 +2498,12 @@ mod tests {
                 st.chain
                     .settle_gateway_operation(
                         AccountId::GATEWAY_PROPOSER,
-                        u_acct,
-                        None,
-                        GAS_COST_MTC_ENTRY,
-                        "persist-test-op",
+                        crate::chain_kernel::GatewayOperation {
+                            payer_account: u_acct,
+                            gas_cost: GAS_COST_MTC_ENTRY,
+                            note: "persist-test-op".into(),
+                            ..Default::default()
+                        },
                     )
                     .unwrap();
                 st.roll_mtc_tree_head();
@@ -2593,7 +2599,7 @@ mod tests {
         // 3. The victim's public key with a PoP signed by somebody else is rejected.
         let mut forged = test_faucet_opening(&chain_id, victim, "v-pq", &v_pk_bytes, &v_sk, true);
         forged.pop_cose_sign1 =
-            sign_account_registration_pop(&chain_id, victim, 0, "v-pq", true, Some(&a_sk), None);
+            sign_account_registration_pop(&chain_id, victim, 0, "v-pq", true, Some(&a_sk), None).into();
         assert!(chain.faucet_credit_devnet(victim, Some(forged), 0, MICRO_QTN, 0).is_err());
         // 4. A PoP minted for another chain id can not be replayed here.
         let foreign = test_faucet_opening("qtn-other-devnet", victim, "v-pq", &v_pk_bytes, &v_sk, true);
@@ -4106,5 +4112,259 @@ mod tests {
         assert_eq!(chain2.staking_rewards, chain.staking_rewards);
         assert_eq!(chain2.aux_root(), chain.aux_root());
         assert_eq!(compute_accounts_root(&chain2.accounts), last.accounts_root);
+    }
+
+    #[test]
+    fn test_block_replay_reproduces_every_state_root_and_rejects_tampering() {
+        use crate::chain_kernel::{compute_accounts_root, ChainLedgerSnapshot, GatewayOperation};
+        use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
+        use crate::system_ops::SystemOp;
+        use crate::x509::{derive_serial_16, generate_random_serial_16};
+        use serde_bytes::{ByteArray, ByteBuf};
+        let mut rng = ChaCha20Rng::seed_from_u64(20_261_209);
+        let (mut chain, attestor_sks) = boot_test_sovereign_chain();
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let pk = chain.fast_consensus.pk.clone();
+        let mldsa_cred = |cid: &str, pk: &[u8]| PasskeyCredential {
+            cred_id: cid.into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: pk.to_vec().into(),
+        };
+
+        // 0. A journaled faucet operation is already pending when the replayer's genesis
+        //    snapshot is taken (it survives the compact-CBOR round trip, snapshot key 27).
+        let (a_pk, a_sk) = keygen_ml_dsa_65(&mut rng);
+        let a_pk_b = a_pk.into_bytes();
+        let alice = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &a_pk_b, 0);
+        let a_open = test_faucet_opening(&chain.chain_id, alice, "a-pq", &a_pk_b, &a_sk, true);
+        chain
+            .apply_system_op(SystemOp::FaucetCredit {
+                account: alice,
+                opening: Some(a_open),
+                add_bond_uqtn: 50 * MICRO_QTN,
+                add_liquid_uqtn: 20 * MICRO_QTN,
+                add_gas: 0,
+            })
+            .unwrap();
+        let genesis_bytes = to_canonical_compact_vec(&chain.export_ledger_snapshot()).unwrap();
+        let mut blocks = Vec::new();
+
+        // 1. Gateway-operation block: ACME-style account opening + welcome burn, atomically with
+        //    the pending journal. A failing operation rolls everything back.
+        let (b_pk, b_sk) = keygen_ml_dsa_65(&mut rng);
+        let b_pk_b = b_pk.into_bytes();
+        let bob = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &b_pk_b, 0);
+        let quote = chain.gas_rate.quote_burn_uqtn(100).unwrap();
+        let open_bob = SystemOp::RegisterAccount {
+            account: bob,
+            add_bond_uqtn: 0,
+            add_liquid_uqtn: 5 * MICRO_QTN + quote,
+            credential: mldsa_cred("b-pq", &b_pk_b),
+            derivation_nonce: 0,
+            pq_lock: true,
+        };
+        let accounts_before = compute_accounts_root(&chain.accounts);
+        let err = chain
+            .settle_gateway_operation(
+                proposer,
+                GatewayOperation {
+                    payer_account: bob,
+                    note: "acme-new-account".into(),
+                    ops: vec![
+                        open_bob.clone(),
+                        SystemOp::MintGasByBurn { payer: bob, recipient: bob, gas_amount: 100, max_burn_uqtn: quote - 1 },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(!err.is_empty());
+        assert_eq!(compute_accounts_root(&chain.accounts), accounts_before, "rolled back");
+        assert_eq!(chain.pending_system_ops.len(), 1, "only the earlier faucet op is pending");
+        let (b1, _) = chain
+            .settle_gateway_operation(
+                proposer,
+                GatewayOperation {
+                    payer_account: bob,
+                    note: "acme-new-account".into(),
+                    ops: vec![
+                        open_bob,
+                        SystemOp::MintGasByBurn { payer: bob, recipient: bob, gas_amount: 100, max_burn_uqtn: quote },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let kinds: Vec<&str> = b1.system_ops.iter().map(SystemOp::kind).collect();
+        assert_eq!(kinds, ["FaucetCredit", "RegisterAccount", "MintGasByBurn"]);
+        assert!(chain.pending_system_ops.is_empty() && chain.accounts[&bob].minted_gas == 100);
+        blocks.push(b1);
+
+        // 2. Transaction block: Gas burn, an identity record (serial derived from the block
+        //    entropy), a threshold X.509 syscall and a transfer.
+        let rate = chain.gas_rate.mint_rate_uqtn;
+        let dom = "replay.dmsg.net".to_string();
+        let (c_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let c_pk_b = c_pk.into_bytes();
+        let spki_hash: [u8; 32] = Sha256::digest(encode_spki_ml_dsa_65(&c_pk_b)).into();
+        let atts: Vec<_> = (1..=9u32)
+            .map(|id| DAcmeReplicaAttestation::sign_new(id, dom.clone(), true, true, spki_hash, &attestor_sks[&id]))
+            .collect();
+        let tx = |nonce: u64, payload| sign_passkey_tx(alice, "a-pq", nonce, payload, Some(&a_sk), None);
+        let b2 = chain
+            .produce_and_finalize_block(
+                proposer,
+                vec![
+                    tx(1, SystemPrimitivePayload::BurnQtnForGas { recipient: alice, gas_amount: 600, max_burn_uqtn: 601 * rate }),
+                    tx(2, SystemPrimitivePayload::RegisterMtcCert {
+                        root_track: crate::pki_chain::RootTrack::SovereignNative,
+                        identity_uri: "urn:dmsg:alice:v1".into(),
+                        spki_sha256: [0x55; 32].into(),
+                        dacme_attestations: vec![],
+                        shortlived: false,
+                    }),
+                    tx(3, SystemPrimitivePayload::RequestThresholdX509Cert {
+                        common_name: dom.clone(),
+                        dns_sans: vec![dom.clone()],
+                        subject_pk: c_pk_b.into(),
+                        dacme_attestations: atts,
+                        shortlived: false,
+                    }),
+                    tx(4, SystemPrimitivePayload::TransferQtn { to: bob, amount_uqtn: MICRO_QTN }),
+                ],
+            )
+            .unwrap();
+        assert_eq!(b2.txs.len(), 4);
+        assert!(chain.cert_owners.contains_key(&derive_serial_16(&b2.block_entropy, 1)));
+        assert_eq!(chain.pending_syscalls.len(), 1);
+        blocks.push(b2);
+        // 3. Empty block delivering the threshold X.509 receipt (recorded for replay).
+        let b3 = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
+        assert_eq!(b3.delivered_receipts.len(), 1);
+        blocks.push(b3);
+
+        // 4. ICCSA-style re-binding with fee: supersede + new record + binding + owner.
+        let h4 = chain.next_block_height().unwrap();
+        let serial4 = generate_random_serial_16(&mut rng);
+        let key4 = cert_smt_key(&chain.ica_ski, &serial4);
+        let uri = "urn:dmsg:alice:v1".to_string();
+        let rev_utc = crate::time_util::format_x509_time_from_unix(1_800_000_000);
+        let (b4, _) = chain
+            .settle_gateway_operation(
+                proposer,
+                GatewayOperation {
+                    payer_account: alice,
+                    gas_cost: GAS_COST_MTC_ENTRY,
+                    note: format!("iccsa-rotate:{}", uri),
+                    ops: vec![
+                        SystemOp::SupersedeIdentity { height: h4, revocation_utc: rev_utc.clone(), identity_uri: uri.clone() },
+                        SystemOp::UpsertCertRecord {
+                            record_key: ByteArray::new(key4),
+                            height: h4,
+                            record: CtCertRecord {
+                                serial_bytes: ByteBuf::from(serial4.clone()),
+                                subject_dn: uri.clone(),
+                                spki_sha256: ByteArray::new([0x77; 32]),
+                                logged_at_height: h4,
+                                updated_at_height: h4,
+                                expires_at_height: h4 + DEFAULT_LEAF_VALIDITY_BLOCKS,
+                                status: CertLifecycleStatus::Active,
+                            },
+                        },
+                        SystemOp::BindIdentity { record_key: ByteArray::new(key4), height: h4, owner: alice, identity_uri: uri.clone() },
+                        SystemOp::SetCertOwner { serial_be: ByteBuf::from(serial4), owner: alice },
+                    ],
+                    at_height: Some(h4),
+                    sponsor: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(b4.height, h4);
+        blocks.push(b4);
+
+        // 5. A revocation is applied and journaled first, then sealed by the next block.
+        let h5 = chain.next_block_height().unwrap();
+        chain
+            .apply_system_op(SystemOp::RevokeCertRecord {
+                record_key: ByteArray::new(key4),
+                height: h5,
+                reason_code: 1,
+                revocation_utc: rev_utc.clone(),
+            })
+            .unwrap();
+        let b5 = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
+        assert_eq!(b5.system_ops.len(), 1);
+        blocks.push(b5);
+
+        // 6. ACME keyChange-style credential rotation (0-Gas gateway block).
+        let (n_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let (b6, _) = chain
+            .settle_gateway_operation(
+                proposer,
+                GatewayOperation {
+                    payer_account: bob,
+                    note: "acme-key-change".into(),
+                    ops: vec![SystemOp::RotateCredential {
+                        account: bob,
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: n_pk.into_bytes().to_vec().into(),
+                        enable_pq_lock: true,
+                        revoke_cred_id: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(chain.accounts[&bob].credentials.len(), 2);
+        blocks.push(b6);
+        for pair in blocks.windows(2) {
+            verify_finalized_block(&pair[1], Some(&pair[0]), &pk).unwrap();
+        }
+        let _ = b_sk;
+
+        // 7. A replayer that starts from the genesis snapshot (same genesis configuration)
+        //    reproduces every block and ends in the identical state.
+        let genesis = || -> ChainLedgerSnapshot { from_compact_slice(&genesis_bytes).unwrap() };
+        // The ledger snapshot carries ledger state only; a replayer boots from the SAME genesis
+        // configuration (chain id, ICA identity, dACME attestor keys, consensus key).
+        let fresh_replica = |snap: ChainLedgerSnapshot| {
+            let (mut r, _) = boot_test_sovereign_chain();
+            r.ica_ski = chain.ica_ski;
+            r.ica_dn = chain.ica_dn.clone();
+            r.restore_ledger_snapshot(snap).unwrap();
+            r
+        };
+        let mut replica = fresh_replica(genesis());
+        assert_eq!(replica.pending_system_ops.len(), 1);
+        for blk in &blocks {
+            replica.replay_block(blk, &pk).unwrap();
+        }
+        assert_eq!(replica.height, chain.height);
+        assert_eq!(replica.last_block_header_hash, chain.last_block_header_hash);
+        assert_eq!(replica.smt_ct.root(), chain.smt_ct.root());
+        assert_eq!(compute_accounts_root(&replica.accounts), compute_accounts_root(&chain.accounts));
+        assert_eq!(replica.aux_root(), chain.aux_root());
+        assert_eq!(replica.total_liquid_and_locked_supply_uqtn, chain.total_liquid_and_locked_supply_uqtn);
+        assert!(replica.pending_system_ops.is_empty() && replica.pending_syscalls.is_empty());
+
+        // 8. Tampering is rejected: body commitments, divergent starting state, wrong order.
+        let mut forged = blocks[1].clone();
+        forged.txs.pop();
+        assert!(verify_finalized_block(&forged, None, &pk).unwrap_err().contains("tx_merkle_root"));
+        let mut forged = blocks[0].clone();
+        if let SystemOp::FaucetCredit { add_liquid_uqtn, .. } = &mut forged.system_ops[0] {
+            *add_liquid_uqtn += 1;
+        }
+        assert!(verify_finalized_block(&forged, None, &pk).unwrap_err().contains("system_ops_root"));
+        let mut skewed = genesis();
+        skewed.cumulative_burned_uqtn += 1;
+        let err = fresh_replica(skewed).replay_block(&blocks[0], &pk).unwrap_err();
+        assert!(err.contains("REPLAY_DIVERGED"), "{err}");
+        let err = fresh_replica(genesis()).replay_block(&blocks[1], &pk).unwrap_err();
+        assert!(err.contains("REPLAY_LINKAGE"), "{err}");
+        let mut no_journal = genesis();
+        no_journal.pending_system_ops.clear();
+        let err = fresh_replica(no_journal).replay_block(&blocks[0], &pk).unwrap_err();
+        assert!(!err.is_empty());
     }
 }

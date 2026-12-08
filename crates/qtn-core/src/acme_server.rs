@@ -34,9 +34,10 @@
 use crate::account_id::{canonicalize_public_key_bytes, parse_u128_nonce_str};
 use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
 use crate::chain_kernel::{
-    bind_identity, block_base_emission_uqtn, compute_accounts_root, derive_account_id, supersede_identity_record, validate_vetkd_identity_suffix,
-    validate_vetkd_request, AccountId, ChainLedgerSnapshot, CosePasskeyAlg,
-    FaucetAccountOpening, GatewayFeeReceipt, PasskeyCredential, QuantumTrustChain, SignedPasskeyTx, BURN_RECYCLE_BPS,
+    block_base_emission_uqtn, compute_accounts_root, derive_account_id,
+    validate_vetkd_identity_suffix, validate_vetkd_request, AccountId, ChainLedgerSnapshot,
+    CosePasskeyAlg, FaucetAccountOpening, GatewayFeeReceipt, GatewayOperation, PasskeyCredential,
+    QuantumTrustChain, SignedPasskeyTx, BURN_RECYCLE_BPS,
     EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
     GAS_COST_MTC_SHORTLIVED, GAS_COST_PQ_VETKD, GAS_COST_REVOCATION, GAS_COST_THRESHOLD_X509,
     GAS_COST_THRESHOLD_X509_SHORTLIVED, GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_UQTN,
@@ -46,6 +47,7 @@ use crate::chain_kernel::{
     TAIL_BLOCK_REWARD_UQTN, TREASURY_POOL_MAX_BPS,
 };
 use crate::csr::{parse_and_verify_mldsa65_csr, verify_and_extract_x509_cert_serial_and_pk};
+use crate::system_ops::SystemOp;
 use crate::fast_plane::{
     ConsensusBlockSignature, ConsensusPurpose, ConsensusSession, FastConsensusPlane,
     PqIccsaCredential,
@@ -1277,17 +1279,18 @@ pub fn start_gateway_with_config(
                 .unwrap_or_else(|| derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0));
             sponsor_accounts.insert(kid.clone(), sid);
             if !chain.accounts.contains_key(&sid) {
-                let _ = chain.register_passkey_account(
-                    sid,
-                    PasskeyCredential {
+                // Journaled `RegisterAccount` system operation (sealed into the next block).
+                let _ = chain.apply_system_op(SystemOp::SeedSponsorAccount {
+                    account: sid,
+                    add_bond_uqtn: 100 * MICRO_QTN,
+                    add_liquid_uqtn: 10_000 * MICRO_QTN,
+                    credential: PasskeyCredential {
                         cred_id: format!("sponsor-{}", kid),
                         alg: CosePasskeyAlg::MlDsa65PostQuantum,
                         public_key_bytes: ByteBuf::from(pk_bytes.to_vec()),
                     },
-                    true,
-                    100 * MICRO_QTN,
-                    10_000 * MICRO_QTN,
-                );
+                    pq_lock: true,
+                });
             }
         }
     }
@@ -1866,6 +1869,15 @@ fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &QuantumTr
 }
 
 /// Builds the `/chain/account/{id}/proof` document (see `qtn-cli verify account-proof`).
+/// Maps a gateway-operation error to an ACME problem `(status, type)`.
+fn gateway_op_problem(e: &str) -> (u16, &'static str) {
+    if e.contains("BLOCK_RATE_LIMITED") || e.contains("SYSTEM_OP_BACKLOG") {
+        (429, "urn:ietf:params:acme:error:rateLimited")
+    } else {
+        (403, "urn:ietf:params:acme:error:unauthorized")
+    }
+}
+
 /// JSON account-proof bundle for `GET /chain/account/{id}/proof` (verified by
 /// [`crate::light_client::verify_account_proof_json`]).
 pub(crate) fn account_proof_json(
@@ -1918,6 +1930,8 @@ pub(crate) fn account_proof_json(
             "reserveRateUqtn": blk.reserve_rate_uqtn,
             "gasRefunded": blk.gas_refunded,
             "emissionSlots": blk.emission_slots,
+            "systemOpsRootHex": hex::encode(blk.system_ops_root),
+            "blockEntropyHex": hex::encode(blk.block_entropy),
             "blockStateRootHex": hex::encode(blk.block_state_root),
         },
         "finalitySignatureCborHex": hex::encode(sig_cbor),
@@ -2706,7 +2720,18 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         };
         let st = shared_state.lock().unwrap();
         if let Some(summary) = st.chain.block_summaries.iter().find(|b| b.height == h) {
-            let body = serde_json::to_vec_pretty(summary).unwrap();
+            let mut v = serde_json::to_value(summary).unwrap();
+            // Full body while the block is retained in memory: the audit trail of every gateway
+            // system operation and user transaction behind the committed state root.
+            if let Some(full) = st.chain.finalized_chain.iter().find(|b| b.height == h) {
+                v["body"] = json!({
+                    "blockEntropyHex": hex::encode(full.block_entropy),
+                    "systemOps": full.system_ops,
+                    "gatewayFee": full.gateway_fee,
+                    "txs": full.txs,
+                });
+            }
+            let body = serde_json::to_vec_pretty(&v).unwrap();
             write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
         } else {
             write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], b"block not found");
@@ -2846,19 +2871,30 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     },
                     derivation_nonce,
                     pq_lock: freq.pq_lock,
-                    pop_cose_sign1: pop_bytes,
+                    pop_cose_sign1: ByteBuf::from(pop_bytes),
                 })
             }
             _ => None,
         };
-        match st.chain.faucet_credit_devnet(
-            acct_id,
-            opening,
-            freq.add_bond_uqtn,
-            freq.add_liquid_uqtn,
-            freq.add_gas,
-        ) {
+        // Recorded as a `FaucetCredit` system operation and sealed in its own block.
+        let res = st.chain.settle_gateway_operation(
+            GATEWAY_PROPOSER_ACCOUNT,
+            GatewayOperation {
+                payer_account: acct_id,
+                note: "devnet-faucet".into(),
+                ops: vec![SystemOp::FaucetCredit {
+                    account: acct_id,
+                    opening,
+                    add_bond_uqtn: freq.add_bond_uqtn,
+                    add_liquid_uqtn: freq.add_liquid_uqtn,
+                    add_gas: freq.add_gas,
+                }],
+                ..Default::default()
+            },
+        );
+        match res {
             Ok(_) => {
+                st.sync_block_header_snapshot();
                 st.persist_snapshot();
                 let resp = format_chain_account_json(&st.chain, &acct_id).unwrap();
                 let body = serde_json::to_vec_pretty(&resp).unwrap();
@@ -3001,27 +3037,14 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         let sponsor = st.resolve_sponsor(&acct);
         let serial_be = generate_random_serial_16(&mut st.rng);
         let smt_key = cert_smt_key(&st.chain.ica_ski, &serial_be);
-        let target_height = st.chain.height + 1;
-        let expires_at = target_height + DEFAULT_LEAF_VALIDITY_BLOCKS;
-
-        let prev_smt = st.chain.smt_ct.clone();
-        // Rotation / DNS-proven transfer: the previous identity record is superseded (reason 4)
-        // so its old offline credentials stop verifying against fresh roots.
-        let rev_utc = x509_now_utc();
-        {
-            let chain = &mut st.chain;
-            if let Err(e) = supersede_identity_record(
-                &mut chain.smt_ct,
-                &chain.identity_registry,
-                &reg_req.identity_uri,
-                &rev_utc,
-                target_height,
-            ) {
-                chain.smt_ct = prev_smt;
-                send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
+        let target_height = match st.chain.next_block_height() {
+            Ok(h) => h,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 429, "urn:ietf:params:acme:error:rateLimited", &e);
                 return;
             }
-        }
+        };
+        let expires_at = target_height + DEFAULT_LEAF_VALIDITY_BLOCKS;
         let rec = CtCertRecord {
             serial_bytes: ByteBuf::from(serial_be.clone()),
             subject_dn: reg_req.identity_uri.clone(),
@@ -3031,32 +3054,53 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
         };
-        let state_root = st.chain.smt_ct.upsert_record(smt_key, rec, target_height);
         let note = if is_rotate {
             format!("iccsa-rotate:{}", reg_req.identity_uri)
         } else {
             format!("iccsa-register:{}", reg_req.identity_uri)
         };
-        let fee_res = st.chain.settle_gateway_operation(
+        // Rotation / DNS-proven transfer: the previous identity record is superseded (reason 4)
+        // in the same block, so its old offline credentials stop verifying against fresh roots.
+        let ops = vec![
+            SystemOp::SupersedeIdentity {
+                height: target_height,
+                revocation_utc: x509_now_utc(),
+                identity_uri: reg_req.identity_uri.clone(),
+            },
+            SystemOp::UpsertCertRecord {
+                record_key: ByteArray::new(smt_key),
+                height: target_height,
+                record: rec,
+            },
+            SystemOp::BindIdentity {
+                record_key: ByteArray::new(smt_key),
+                height: target_height,
+                owner: acct.account_id,
+                identity_uri: reg_req.identity_uri.clone(),
+            },
+            SystemOp::SetCertOwner {
+                serial_be: ByteBuf::from(serial_be.clone()),
+                owner: acct.account_id,
+            },
+        ];
+        let state_root = match st.chain.settle_gateway_operation(
             GATEWAY_PROPOSER_ACCOUNT,
-            acct.account_id,
-            sponsor,
-            GAS_COST_MTC_ENTRY,
-            &note,
-        );
-        if let Err(e) = fee_res {
-            st.chain.smt_ct = prev_smt;
-            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
-            return;
-        }
-        bind_identity(
-            &mut st.chain.identity_registry,
-            &reg_req.identity_uri,
-            acct.account_id,
-            smt_key,
-            target_height,
-        );
-        st.chain.cert_owners.insert(serial_be.clone(), acct.account_id);
+            GatewayOperation {
+                payer_account: acct.account_id,
+                sponsor,
+                gas_cost: GAS_COST_MTC_ENTRY,
+                note,
+                ops,
+                at_height: Some(target_height),
+            },
+        ) {
+            Ok((blk, _)) => blk.smt_ct_root,
+            Err(e) => {
+                let (code, kind) = gateway_op_problem(&e);
+                send_acme_problem(&mut stream, &mut st, code, kind, &e);
+                return;
+            }
+        };
         let proof = st.chain.smt_ct.generate_proof(&smt_key);
         st.sync_block_header_snapshot();
         let blk_sig = st.certify_smt_root(target_height, state_root);
@@ -3122,36 +3166,35 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             return;
         }
         let smt_key: Hash256 = *reg.record_key;
-        let target_height = st.chain.height + 1;
         let rev_utc = x509_now_utc();
-        let prev_smt = st.chain.smt_ct.clone();
-        let state_root = match st.chain.smt_ct.revoke_certificate_at(
-            &smt_key,
-            rreq.reason_code,
-            &rev_utc,
-            target_height,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:alreadyRevoked", e);
-                return;
-            }
-        };
+        // Revocation is never blocked (0 Gas, prepaid at issuance): the record is revoked and
+        // journaled immediately; the block below seals it (or the next one, if rate limited).
+        let target_height = st.chain.next_block_height().unwrap_or(st.chain.height + 1);
+        if let Err(e) = st.chain.apply_system_op(SystemOp::RevokeCertRecord {
+            record_key: ByteArray::new(smt_key),
+            height: target_height,
+            reason_code: rreq.reason_code,
+            revocation_utc: rev_utc.clone(),
+        }) {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:alreadyRevoked", &e);
+            return;
+        }
+        let state_root = st.chain.smt_ct.root();
         let sponsor = st.resolve_sponsor(&acct);
-        let (_, fee_rcpt) = match st.chain.settle_gateway_operation(
-            GATEWAY_PROPOSER_ACCOUNT,
-            acct.account_id,
-            sponsor,
-            GAS_COST_REVOCATION,
-            &format!("iccsa-revoke:{}", rreq.identity_uri),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                st.chain.smt_ct = prev_smt;
-                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
-                return;
-            }
-        };
+        let fee_rcpt = st
+            .chain
+            .settle_gateway_operation(
+                GATEWAY_PROPOSER_ACCOUNT,
+                GatewayOperation {
+                    payer_account: acct.account_id,
+                    sponsor,
+                    gas_cost: GAS_COST_REVOCATION,
+                    note: format!("iccsa-revoke:{}", rreq.identity_uri),
+                    ..Default::default()
+                },
+            )
+            .ok()
+            .map(|(_, r)| r);
         st.sync_block_header_snapshot();
         st.certify_smt_root(target_height, state_root);
         st.roll_mtc_tree_head();
@@ -3240,12 +3283,16 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 let sponsor = st.resolve_sponsor(&acct);
                 if let Err(e) = st.chain.settle_gateway_operation(
                     GATEWAY_PROPOSER_ACCOUNT,
-                    acct.account_id,
-                    sponsor,
-                    GAS_COST_PQ_VETKD,
-                    &format!("vetkd-derive:{}", vreq.identity_suffix),
+                    GatewayOperation {
+                        payer_account: acct.account_id,
+                        sponsor,
+                        gas_cost: GAS_COST_PQ_VETKD,
+                        note: format!("vetkd-derive:{}", vreq.identity_suffix),
+                        ..Default::default()
+                    },
                 ) {
-                    send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                    let (code, kind) = gateway_op_problem(&e);
+                    send_acme_problem(&mut stream, &mut st, code, kind, &e);
                     return;
                 }
                 let ch = st.chain.height;
@@ -3513,33 +3560,46 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 0
             };
             let cid = "acme-1".to_string();
-            if let Err(e) = st.chain.register_derived_account(
-                acct_id,
-                PasskeyCredential {
+            let mut ops = vec![SystemOp::RegisterAccount {
+                account: acct_id,
+                add_bond_uqtn: 0,
+                add_liquid_uqtn: init_liquid,
+                credential: PasskeyCredential {
                     cred_id: cid.clone(),
                     alg: decoded.cose_alg(),
                     public_key_bytes: ByteBuf::from(decoded.as_bytes().to_vec()),
                 },
                 derivation_nonce,
-                false,
-                0,
-                init_liquid,
+                pq_lock: false,
+            }];
+            // Devnet welcome grant: 1,000 prepaid Gas via a real 100%-burn BME conversion (skipped
+            // when the current Gas window has no mint capacity left).
+            if auto_fund && st.chain.gas_rate.remaining_mint_capacity() >= welcome_gas {
+                ops.push(SystemOp::MintGasByBurn {
+                    payer: acct_id,
+                    recipient: acct_id,
+                    gas_amount: welcome_gas,
+                    max_burn_uqtn: gas_burn_seed,
+                });
+            }
+            if let Err(e) = st.chain.settle_gateway_operation(
+                GATEWAY_PROPOSER_ACCOUNT,
+                GatewayOperation {
+                    payer_account: acct_id,
+                    note: "acme-new-account".into(),
+                    ops,
+                    ..Default::default()
+                },
             ) {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    400,
-                    "urn:ietf:params:acme:error:malformed",
-                    &e,
-                );
+                let (code, kind) = if e.contains("BLOCK_RATE_LIMITED") || e.contains("SYSTEM_OP_BACKLOG") {
+                    gateway_op_problem(&e)
+                } else {
+                    (400, "urn:ietf:params:acme:error:malformed")
+                };
+                send_acme_problem(&mut stream, &mut st, code, kind, &e);
                 return;
             }
-            if auto_fund {
-                // Mint 1,000 prepaid Gas via a real 100%-burn BME conversion for seamless devnet ACME UX.
-                let _ = st
-                    .chain
-                    .mint_gas_by_burning_qtn(acct_id, acct_id, welcome_gas, gas_burn_seed);
-            }
+            st.sync_block_header_snapshot();
             cid
         };
 
@@ -3674,18 +3734,37 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         }
 
         let old_cred_id = acct.active_cred_id.clone();
-        let new_cid = match st.chain.rotate_credential_from_gateway(
-            acct.account_id,
-            new_decoded.cose_alg(),
-            new_decoded.as_bytes().to_vec(),
-            req_pq_lock,
-            revoke_old_chain_key.then_some(old_cred_id.as_str()),
+        let new_alg = new_decoded.cose_alg();
+        let new_key = new_decoded.as_bytes().to_vec();
+        // Recorded as a `RotateCredential` system operation and sealed in its own block.
+        if let Err(e) = st.chain.settle_gateway_operation(
+            GATEWAY_PROPOSER_ACCOUNT,
+            GatewayOperation {
+                payer_account: acct.account_id,
+                note: "acme-key-change".into(),
+                ops: vec![SystemOp::RotateCredential {
+                    account: acct.account_id,
+                    alg: new_alg,
+                    public_key_bytes: ByteBuf::from(new_key.clone()),
+                    enable_pq_lock: req_pq_lock,
+                    revoke_cred_id: revoke_old_chain_key.then(|| old_cred_id.clone()),
+                }],
+                ..Default::default()
+            },
         ) {
-            Ok(cid) => cid,
-            Err(e) => {
-                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
-                return;
-            }
+            let (code, kind) = gateway_op_problem(&e);
+            send_acme_problem(&mut stream, &mut st, code, kind, &e);
+            return;
+        }
+        st.sync_block_header_snapshot();
+        let Some(new_cid) = st.chain.accounts.get(&acct.account_id).and_then(|a| {
+            a.credentials
+                .values()
+                .find(|c| c.alg == new_alg && c.public_key_bytes.as_slice() == new_key.as_slice())
+                .map(|c| c.cred_id.clone())
+        }) else {
+            send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", "rotated credential missing");
+            return;
         };
         let updated = {
             let entry = st.accounts.get_mut(&acct.account_id).unwrap();
@@ -4477,7 +4556,14 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         let serial_be = generate_random_serial_16(&mut st.rng);
         let spki_sha256: Hash256 =
             Sha256::digest(encode_spki_ml_dsa_65(&verified_csr.subject_pk)).into();
-        let target_height = st.chain.height + 1;
+        // The certificate embeds an SMT proof for this exact height, so the block is pinned to it.
+        let target_height = match st.chain.next_block_height() {
+            Ok(h) => h,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 429, "urn:ietf:params:acme:error:rateLimited", &e);
+                return;
+            }
+        };
         let expires_at = target_height + validity_blocks;
         let smt_key = cert_smt_key(&st.chain.ica_ski, &serial_be);
         let mut staged_smt = st.chain.smt_ct.clone();
@@ -4491,8 +4577,9 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
         };
-        let state_root = staged_smt.upsert_record(smt_key, rec, target_height);
+        let state_root = staged_smt.upsert_record(smt_key, rec.clone(), target_height);
         let smt_proof = staged_smt.generate_proof(&smt_key);
+        drop(staged_smt);
 
         let (nb_unix, na_unix, not_before_utc, not_after_utc) = leaf_validity_window(validity_days);
         let cdp_url = format!("{}/pki/crl.pem", st.base_url);
@@ -4538,51 +4625,60 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             }
         };
 
-        // Commit the SMT-CT record and settle the fee in the block at `target_height`.
-        let prev_smt = std::mem::replace(&mut st.chain.smt_ct, staged_smt);
+        // One block at `target_height` records the SMT-CT entry, the owner, the registry bindings
+        // (`dns:<name>`, latest validated certificate wins, plus every URI SAN) and the fee. On
+        // any failure nothing is applied and the signed certificate is discarded (never released).
+        let mut ops = vec![
+            SystemOp::UpsertCertRecord {
+                record_key: ByteArray::new(smt_key),
+                height: target_height,
+                record: rec,
+            },
+            SystemOp::SetCertOwner {
+                serial_be: ByteBuf::from(serial_be.clone()),
+                owner: acct.account_id,
+            },
+        ];
+        ops.extend(
+            csr_domains
+                .iter()
+                .map(|d| format!("dns:{}", d))
+                .chain(final_uri_sans.iter().cloned())
+                .map(|uri| SystemOp::BindIdentity {
+                    record_key: ByteArray::new(smt_key),
+                    height: target_height,
+                    owner: acct.account_id,
+                    identity_uri: uri,
+                }),
+        );
         let fee_rcpt: GatewayFeeReceipt = match st.chain.settle_gateway_operation(
             GATEWAY_PROPOSER_ACCOUNT,
-            acct.account_id,
-            sponsor,
-            finalize_gas,
-            &format!("acme-finalize:{}:{}", order.profile_name, ord_domains.join(",")),
+            GatewayOperation {
+                payer_account: acct.account_id,
+                sponsor,
+                gas_cost: finalize_gas,
+                note: format!("acme-finalize:{}:{}", order.profile_name, ord_domains.join(",")),
+                ops,
+                at_height: Some(target_height),
+            },
         ) {
-            Ok((blk, r)) if blk.height == target_height => r,
+            Ok((blk, r)) if blk.smt_ct_root == state_root => r,
             Ok((blk, _)) => {
-                // Unreachable under the gateway lock; never release a certificate whose SMT
-                // proof was built for another height.
-                st.chain.smt_ct = prev_smt;
+                // Unreachable: the block replays exactly the staged upsert. Never release a
+                // certificate whose embedded SMT proof does not match the committed root.
                 let detail = format!(
-                    "internal: certificate staged for block #{} but settled in #{}",
-                    target_height, blk.height
+                    "internal: certificate SMT proof does not match block #{} root",
+                    blk.height
                 );
                 send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &detail);
                 return;
             }
             Err(e) => {
-                // The signed certificate is discarded (never released).
-                st.chain.smt_ct = prev_smt;
-                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                let (code, kind) = gateway_op_problem(&e);
+                send_acme_problem(&mut stream, &mut st, code, kind, &e);
                 return;
             }
         };
-
-        // Registry bindings: `dns:<name>` (latest validated certificate wins) and every URI SAN.
-        let bound: Vec<String> = csr_domains
-            .iter()
-            .map(|d| format!("dns:{}", d))
-            .chain(final_uri_sans.iter().cloned())
-            .collect();
-        for uri in &bound {
-            bind_identity(
-                &mut st.chain.identity_registry,
-                uri,
-                acct.account_id,
-                smt_key,
-                target_height,
-            );
-        }
-        st.chain.cert_owners.insert(serial_be.clone(), acct.account_id);
         st.sync_block_header_snapshot();
         st.certify_smt_root(target_height, state_root);
         st.roll_mtc_tree_head();
@@ -4776,29 +4872,28 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         };
 
         let smt_key = cert_smt_key(&st.chain.ica_ski, &serial_be);
-        let target_height = st.chain.height + 1;
         let rev_utc = x509_now_utc();
-        let prev_smt = st.chain.smt_ct.clone();
-        let state_root = match st.chain.smt_ct.revoke_certificate_at(
-            &smt_key,
+        // The revocation is applied and journaled first: it is NEVER blocked by billing or by the
+        // block rate (public WebPKI rule). The blocks below seal it; if none can be produced right
+        // now, the next block will.
+        let target_height = st.chain.next_block_height().unwrap_or(st.chain.height + 1);
+        if let Err(e) = st.chain.apply_system_op(SystemOp::RevokeCertRecord {
+            record_key: ByteArray::new(smt_key),
+            height: target_height,
             reason_code,
-            &rev_utc,
-            target_height,
-        ) {
-            Ok(r) => r,
-            Err("certificate is already revoked") => {
+            revocation_utc: rev_utc.clone(),
+        }) {
+            if e.contains("already revoked") {
                 send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:alreadyRevoked", "certificate has already been revoked");
-                return;
+            } else {
+                send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", &e);
             }
-            Err(e) => {
-                send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", e);
-                return;
-            }
-        };
+            return;
+        }
+        let state_root = st.chain.smt_ct.root();
 
-        // Emergency key-compromise revocation always succeeds even if owner has 0 liquid QTN
-        // (public WebPKI safety rule: CA MUST NOT refuse revocation due to billing!),
-        // otherwise settle on-chain fee normally when balance/sponsor permits.
+        // Settle the revocation fee when balance / sponsor permit; otherwise fall back to a
+        // protocol-subsidized 0-Gas block (key-compromise revocation by the certificate key).
         if let Some(owner_id) = billing_acct {
             let sponsor = st
                 .accounts
@@ -4806,19 +4901,22 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 .and_then(|m| st.resolve_sponsor(m));
             let res = st.chain.settle_gateway_operation(
                 GATEWAY_PROPOSER_ACCOUNT,
-                owner_id,
-                sponsor,
-                GAS_COST_REVOCATION,
-                &format!("acme-revoke:{}", hex::encode(&serial_be)),
+                GatewayOperation {
+                    payer_account: owner_id,
+                    sponsor,
+                    gas_cost: GAS_COST_REVOCATION,
+                    note: format!("acme-revoke:{}", hex::encode(&serial_be)),
+                    ..Default::default()
+                },
             );
             if res.is_err() {
-                // Fall back to protocol-subsidized emergency block so revocation is NEVER blocked!
                 let _ = st.chain.settle_gateway_operation(
                     GATEWAY_PROPOSER_ACCOUNT,
-                    owner_id,
-                    None,
-                    0,
-                    &format!("acme-emergency-revoke:{}", hex::encode(&serial_be)),
+                    GatewayOperation {
+                        payer_account: owner_id,
+                        note: format!("acme-emergency-revoke:{}", hex::encode(&serial_be)),
+                        ..Default::default()
+                    },
                 );
             }
         } else {
@@ -4826,7 +4924,8 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         }
 
         if let Err(e) = st.rebuild_and_sign_crl(&rev_utc, target_height) {
-            st.chain.smt_ct = prev_smt;
+            // The revocation itself stands (it is already on the ledger); only the CRL refresh
+            // failed and is retried by the next revocation / CRL request.
             send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
             return;
         }
