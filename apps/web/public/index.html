@@ -3,22 +3,22 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>QuantumTrust Network | The Post-Quantum CA With No Single Key</title>
-  <meta name="description" content="A post-quantum certificate authority run as a blockchain: an 11-of-16 threshold ML-DSA-65 root, standard ACME v2, and every certificate sealed in a replayable block.">
+  <title>QuantumTrust Network | Threshold Post-Quantum Certificate Authority</title>
+  <meta name="description" content="A threshold post-quantum certificate authority anchored on a replayable PoS-BFT ledger: an 11-of-16 ML-DSA-65 root, standard ACME v2 issuance, sub-1 KB Sparse Merkle proofs, and 0-Gas revocations.">
   <meta name="theme-color" content="#0B0D10">
   <link rel="canonical" href="https://quantumtrust.network/">
 
   <!-- OpenGraph / Social Card -->
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://quantumtrust.network/">
-  <meta property="og:title" content="QuantumTrust Network">
-  <meta property="og:description" content="A post-quantum certificate authority run as a blockchain. Its ML-DSA-65 root signs only when 11 of 16 signers agree, and every issuance and revocation lands in a replayable block.">
+  <meta property="og:title" content="QuantumTrust Network — Trust a quorum, not a key vault.">
+  <meta property="og:description" content="Post-quantum certificate authority anchored on a replayable PoS-BFT ledger. Its ML-DSA-65 root signs only when 11 of 16 signers concur, over standard ACME v2.">
   <meta property="og:image" content="https://quantumtrust.network/assets/og-card.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="QuantumTrust Network">
-  <meta name="twitter:description" content="No single key. No silent issuance. A post-quantum CA run as a blockchain, over standard ACME v2.">
+  <meta name="twitter:title" content="QuantumTrust Network — Trust a quorum, not a key vault.">
+  <meta name="twitter:description" content="Trust a quorum, not a key vault. 11-of-16 threshold ML-DSA-65 root, Dual-Track WebPKI &amp; Sovereign roots, and standard ACME v2.">
   <meta name="twitter:image" content="https://quantumtrust.network/assets/og-card.png">
 
   <!-- Favicons -->
@@ -78,15 +78,15 @@
         <div class="hero-copy">
           <div class="hero-deadline" id="deadline-pill">
             <span class="hero-deadline-bar" aria-hidden="true"></span>
-            <span id="deadline-text">CHROME STOPS TRUSTING P-256 CA KEYS · 2027-03-15</span>
+            <span id="deadline-text">CHROME DISTRUSTS P-256 CA KEYS · 2027-03-15</span>
           </div>
 
           <h1 class="hero-title" id="hero-title">
-            No single key.<br>No <span class="accent-word">silent issuance.</span>
+            Trust a quorum,<br>not a <span class="accent-word">key vault.</span>
           </h1>
 
           <p class="hero-sub" data-i18n="hero.sub">
-            A post-quantum certificate authority run as a blockchain. Its ML‑DSA‑65 root is split among 16 signers and signs only when 11 agree. Every issuance and revocation lands in a replayable block, and the front door is standard ACME v2.
+            QuantumTrust is a post-quantum certificate authority anchored on a replayable PoS-BFT ledger. Its ML-DSA-65 root is split across 16 signers and signs only when 11 concur. Every issuance, key rotation, and revocation is sealed into a finalized block—accessible over standard ACME v2.
           </p>
 
           <div class="hero-actions">
@@ -114,13 +114,13 @@
             </div>
 
             <div class="specimen-info">
-              <p class="specimen-prompt" data-i18n="hero.prompt">Try to break the quorum.</p>
+              <p class="specimen-prompt" data-i18n="hero.prompt">Fault-tolerance test · f = 5 offline shares</p>
               <p class="specimen-desc" data-i18n="hero.plateDesc">
-                Click any cell to take a signer offline. Up to five can drop out and the root still signs; lose a sixth and signing halts. It fails closed.
+                Click any cell to take a signer offline. Up to 5 of 16 shares can drop out and the root continues signing; lose a 6th and signing halts immediately (fail-closed).
               </p>
               <div class="specimen-controls">
                 <button type="button" class="btn-micro" id="quorum-reset" data-i18n="hero.reset">Restore 11/16</button>
-                <button type="button" class="btn-micro" id="quorum-fault" data-i18n="hero.drop">Take one offline</button>
+                <button type="button" class="btn-micro" id="quorum-fault" data-i18n="hero.drop">Drop 1 signer</button>
               </div>
             </div>
           </div>
@@ -152,13 +152,13 @@
       <div class="container">
         <div class="caa-layout">
           <div class="field-group">
-            <label class="field-label" for="caa-domain" data-i18n="caa.label">Try it on a test domain (RFC 8659)</label>
+            <label class="field-label" for="caa-domain" data-i18n="caa.label">Preview DNS CAA authorization (RFC 8659)</label>
             <input id="caa-domain" class="text-input" type="text" value="example.com" placeholder="example.com" autocomplete="off" spellcheck="false">
           </div>
 
           <div>
             <div class="caa-controls-row">
-              <span class="field-label" data-i18n="caa.recordLabel">CAA record · checked within 8 h of issuance</span>
+              <span class="field-label" data-i18n="caa.recordLabel">CAA resource record · verified within 8 h of finalize</span>
               <label class="checkbox-label" for="caa-wild">
                 <input type="checkbox" id="caa-wild">
                 <span data-i18n="caa.wild">Wildcard (issuewild)</span>
@@ -174,10 +174,10 @@
           </div>
         </div>
 
-        <p class="caa-hint" data-i18n="caa.hint">Publish it alongside your current CA’s record: a CAA set that names only quantumtrust.network stops every other CA from renewing your certificates.</p>
+        <p class="caa-hint" data-i18n="caa.hint">Keep your current CA’s CAA record alongside quantumtrust.network during migration—publishing only quantumtrust.network instructs every other public CA to refuse issuance and renewal.</p>
 
         <div class="standards-row">
-          <span data-i18n="caa.standards">BUILT ON OPEN STANDARDS</span>
+          <span data-i18n="caa.standards">WIRE &amp; PKI STANDARDS</span>
           <ul class="standards-list">
             <li>NIST FIPS 204</li>
             <li>RFC 9881</li>
@@ -196,9 +196,9 @@
     <section class="band reveal-band" id="architecture">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="arch.title">Browser trust takes years. Machines can’t wait.</h2>
+          <h2 data-i18n="arch.title">One finality layer. Two parallel trust roots.</h2>
           <p data-i18n="arch.lead">
-            Getting a new root into browsers takes years of audits. So QuantumTrust runs two roots on one chain: a sovereign root that machines verify for themselves, launching first, and a WebPKI root held to the browsers’ rulebook from its very first certificate.
+            Public browser root inclusion requires multi-year audits, while machine-to-machine systems need post-quantum identity today. QuantumTrust runs both tracks over one PoS-BFT ledger: a sovereign root that services verify directly against chain finality, and a public WebPKI root engineered to browser root-store rules from block zero.
           </p>
         </div>
 
@@ -206,7 +206,7 @@
           <figure class="plate-frame" style="margin:0">
             <img src="assets/vault-optics-plate.png" alt="Dual-track anodized titanium manifold branching from a single gold root apex into silver Track A and gold Track B channels" width="960" height="640" loading="lazy">
             <figcaption class="plate-caption" data-i18n="arch.caption">
-              Silver channel, left: Track A, the public WebPKI root. Gold channel, right: Track B, the sovereign root. One PoS-BFT finality layer runs beneath both.
+              Left (silver): Track A · Public WebPKI Root. Right (gold): Track B · Sovereign Root. Shared 43-of-64 PoS-BFT finality beneath both.
             </figcaption>
           </figure>
 
@@ -220,24 +220,24 @@
               <div role="tabpanel" aria-labelledby="tab-track-b" tabindex="0">
                 <div class="panel-body">
                   <p class="track-summary" data-i18n="arch.bSummary">
-                    Launches first, because machine-to-machine trust doesn’t need a browser’s permission. Any service that embeds the light client checks certificates against chain finality on its own. Built for AI agents, multi-cloud mTLS, encrypted messaging, IoT fleets and confidential key derivation.
+                    Launches first for machine-to-machine workloads that verify trust cryptographically rather than waiting on browser root stores. Any service embedding the light client verifies certificates offline against 43-of-64 block finality—built for AI agents, multi-cloud mTLS, private workspaces, IoT fleets, and threshold key derivation.
                   </p>
                   <div class="track-facts">
                     <div class="fact-box">
                       <div class="fact-label" data-i18n="arch.relying">RELYING PARTIES</div>
-                      <div class="fact-val" data-i18n="arch.bRelying">AI-agent networks (PQ-ICCSA), service meshes, encrypted messaging (dMsg), Web3 RPC nodes.</div>
+                      <div class="fact-val" data-i18n="arch.bRelying">AI-agent networks (PQ-ICCSA), SPIFFE/mTLS service meshes, encrypted workspaces (dMsg), IoT &amp; Web3 RPC nodes.</div>
                     </div>
                     <div class="fact-box">
                       <div class="fact-label" data-i18n="arch.custody">KEY CUSTODY</div>
-                      <div class="fact-val" data-i18n="arch.bCustody">Threshold ML-DSA-65 (11-of-16 root, 9-of-13 issuing CA), backed by slashable QTN stake.</div>
+                      <div class="fact-val" data-i18n="arch.bCustody">Threshold ML-DSA-65 (11-of-16 Root, 9-of-13 Issuing CA) backed by slashable QTN stake.</div>
                     </div>
                     <div class="fact-box">
                       <div class="fact-label" data-i18n="arch.verify">VERIFICATION</div>
-                      <div class="fact-val" data-i18n="arch.bVerify">Fully offline: a light client checks 43-of-64 finality plus a Merkle proof that stays under 1 KB at 100M certificates.</div>
+                      <div class="fact-val" data-i18n="arch.bVerify">Offline light-client check: 43-of-64 lattice finality signature plus a Sparse Merkle proof under 1 KB at 100M active certificates.</div>
                     </div>
                     <div class="fact-box">
                       <div class="fact-label" data-i18n="arch.extra">CONFIDENTIAL PRIMITIVE</div>
-                      <div class="fact-val" data-i18n="arch.bExtra">PQ-vetKD: 9-of-13 threshold MLWE-KEM. No single party can decrypt, and each replica checks a ZK proof before releasing its share. Experimental.</div>
+                      <div class="fact-val" data-i18n="arch.bExtra">PQ-vetKD: 9-of-13 threshold MLWE-KEM with per-replica Fiat-Shamir ZK proof check before share release (2²⁰ query cap, experimental).</div>
                     </div>
                   </div>
                 </div>
@@ -246,24 +246,24 @@
               <div role="tabpanel" aria-labelledby="tab-track-a" hidden="until-found">
                 <div class="panel-body">
                   <p class="track-summary" data-i18n="arch.aSummary">
-                    Held to the browsers’ rulebook from certificate one: serverAuth-only EKU, inclusive validity of 100 days or less, and independent mirror cosignatures, on the path toward Chrome’s MTC-only Quantum-resistant Root Program (CQRP), Mozilla and Apple. The audits take years. The discipline starts now.
+                    Engineered to public browser root-store requirements from certificate one: strict serverAuth-only EKU, inclusive validity of 100 days or less, dynamic RFC 9773 ARI, and independent mirror cosignatures—targeting Chrome’s MTC-only Quantum-resistant Root Program (CQRP), Mozilla, and Apple.
                   </p>
                   <div class="track-facts">
                     <div class="fact-box">
                       <div class="fact-label" data-i18n="arch.relying">RELYING PARTIES</div>
-                      <div class="fact-val" data-i18n="arch.aRelying">Browsers (including Chrome’s quantum-resistant root store, CQRS), public TLS endpoints, standard ACME clients.</div>
+                      <div class="fact-val" data-i18n="arch.aRelying">Public web browsers (targeting Chrome CQRS / CCADB), public HTTPS endpoints, unmodified RFC 8555 ACME v2 clients.</div>
                     </div>
                     <div class="fact-box">
                       <div class="fact-label" data-i18n="arch.custody">KEY CUSTODY</div>
-                      <div class="fact-val" data-i18n="arch.aCustody">Mainnet plan: the non-profit QuantumTrust Authority, t-of-n cosigning on certified FIPS 140-3 Level 3 HSMs. The devnet runs in software.</div>
+                      <div class="fact-val" data-i18n="arch.aCustody">Mainnet target: non-profit QuantumTrust Authority cosigning t-of-n on certified FIPS 140-3 Level 3 HSMs (Devnet v0.5.0 runs in software).</div>
                     </div>
                     <div class="fact-box">
                       <div class="fact-label" data-i18n="arch.format">CERTIFICATE FORMAT</div>
-                      <div class="fact-val" data-i18n="arch.aFormat">Merkle Tree Certificates per IETF PLANTS (7-day + ARI), with RFC 9881 X.509 as fallback. The devnet uses a sparse-tree prototype.</div>
+                      <div class="fact-val" data-i18n="arch.aFormat">IETF PLANTS Merkle Tree Certificates (7-day short-lived + ARI) with RFC 9881 ML-DSA-65 X.509 fallback (Devnet uses a Sparse Merkle prototype).</div>
                     </div>
                     <div class="fact-box">
                       <div class="fact-label" data-i18n="arch.revocation">REVOCATION</div>
-                      <div class="fact-val" data-i18n="arch.aRevocation">Free and never rate-limited. Leaf revocations at /pki/crl.pem; the issuing CA itself is revocable through a Root-signed CRL at /pki/root-crl.pem.</div>
+                      <div class="fact-val" data-i18n="arch.aRevocation">0 Gas (prepaid at issuance) and exempt from block rate limits. Leaf CRL at /pki/crl.pem; Root-signed Issuing CA CRL at /pki/root-crl.pem.</div>
                     </div>
                   </div>
                 </div>
@@ -278,9 +278,9 @@
     <section class="band band-alt reveal-band" id="cryptography">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="crypto.title">Post-quantum from root to leaf.</h2>
+          <h2 data-i18n="crypto.title">Lattice cryptography from root to finality.</h2>
           <p data-i18n="crypto.lead">
-            Root, issuing CA and leaf keys are all ML-DSA-65; block finality and node-to-node RPC run on lattices too. Consensus math is checked integer arithmetic only, because one floating-point rounding difference is a fork waiting to happen.
+            Root, Issuing CA, and leaf certificates sign with ML-DSA-65; block finality, P2P RPC, and confidential key derivation run on Module-LWE/MSIS lattices. Consensus state transitions use checked integer arithmetic exclusively—eliminating floating-point rounding divergence.
           </p>
         </div>
 
@@ -300,9 +300,9 @@
           <article class="bento-cell bento-narrow">
             <div class="bento-pad">
               <div>
-                <h3 data-i18n="crypto.lockTitle">pq_lock: a one-way door</h3>
+                <h3 data-i18n="crypto.lockTitle">pq_lock: irreversible post-quantum ratchet</h3>
                 <p data-i18n="crypto.lockDesc">
-                  Start with an ES256 passkey or the ACME client you already run. Rotate to ML-DSA-65 with keyChange, then engage pq_lock: from that block on, classical ES256 signatures are rejected on every state-changing path. There is no unlock.
+                  Onboard with an existing ES256 passkey or standard ACME client, rotate to ML-DSA-65 via ACME keyChange, then engage pq_lock. Once sealed in a block, classical ES256 signatures are permanently rejected across every state-mutating path.
                 </p>
               </div>
 
@@ -317,8 +317,8 @@
                   <button type="button" class="ratchet-btn" id="ratchet-ml" data-active="false">ML-DSA-65 + lock</button>
                 </div>
                 <div class="ratchet-msg-row" id="ratchet-msg-row" data-tone="idle" role="status">
-                  <span id="ratchet-msg" data-i18n="crypto.lockIdle">Click “ML-DSA-65 + lock” to close the door.</span>
-                  <button type="button" class="link-btn" id="ratchet-reset" hidden data-i18n="crypto.lockReset">Reset demo</button>
+                  <span id="ratchet-msg" data-i18n="crypto.lockIdle">Click “ML-DSA-65 + lock” to engage the ratchet.</span>
+                  <button type="button" class="link-btn" id="ratchet-reset" hidden data-i18n="crypto.lockReset">Reset simulation</button>
                 </div>
               </div>
             </div>
@@ -328,13 +328,13 @@
           <article class="bento-cell bento-narrow bento-dark">
             <div class="bento-pad">
               <div>
-                <h3 data-i18n="crypto.smtTitle">100M certificates, under 1 KB of proof</h3>
+                <h3 data-i18n="crypto.smtTitle">Sub-1 KB inclusion proofs at 100M certificates</h3>
                 <p data-i18n="crypto.smtDesc">
-                  Proofs grow with the log of the tree, not its size: a 110 B header plus 32 B per non-empty sibling in a 256-level SHA3-256 sparse Merkle tree. Expected sizes in the devnet prototype:
+                  Proof byte size scales logarithmically with active certificates: a 110 B header plus 32 B per non-empty sibling in a 256-level SHA3-256 Sparse Merkle Tree. Expected sizes in the v0.5.0 prototype:
                 </p>
               </div>
 
-              <svg class="smt-chart" viewBox="0 0 420 205" role="img" aria-label="CompressedSmtProof byte sizes from 142 bytes at 2 certificates to 960 bytes at 100 million certificates">
+              <svg class="smt-chart" viewBox="0 0 420 205" role="img" aria-label="CompressedSmtProof byte sizes from 158 bytes at 2-3 certificates to 960 bytes at 100 million certificates">
                 <g stroke="#272D38" stroke-width="1">
                   <line x1="56" y1="22" x2="404" y2="22" stroke-dasharray="3 3"/>
                   <line x1="56" y1="62" x2="404" y2="62" stroke-dasharray="3 3"/>
@@ -378,31 +378,31 @@
           <article class="bento-cell bento-wide">
             <div class="bento-pad">
               <div>
-                <h3 data-i18n="crypto.paramsTitle">Every parameter, on the table</h3>
+                <h3 data-i18n="crypto.paramsTitle">Auditable parameters &amp; replayable V7 state</h3>
                 <p data-i18n="crypto.paramsDesc">
-                  The ledger is the single source of truth: every gateway action is a typed SystemOp sealed into a block, and replay reproduces every V7 state root. Security levels are our own core-SVP estimates, pending external audit.
+                  The chain ledger is the sole source of truth: every gateway mutation is recorded as a typed SystemOp inside a block, and deterministic replay reproduces every V7 state root. Bit-security figures are internal core-SVP estimates pending external audit.
                 </p>
               </div>
               <div class="param-grid">
                 <div class="param-tile">
                   <div class="param-num gold">165-bit</div>
                   <div class="param-title">QUANTUM MLWE · FIPS 204</div>
-                  <div class="param-note" data-i18n="crypto.p1">Exact U[-4, 4] mod-9 sum, w₁-only truncation, rejected slots zeroized.</div>
+                  <div class="param-note" data-i18n="crypto.p1">f + 1 uniform U[-4, 4] mod-9 sum, w₁-only export, rejected slots zeroized.</div>
                 </div>
                 <div class="param-tile">
                   <div class="param-num">43-of-64</div>
                   <div class="param-title">NTT FAST BFT · N = 2,560</div>
-                  <div class="param-note" data-i18n="crypto.p2">52-bit prime Q_C = 2⁵² − 4095; finality and SMT-root signing never share masks or challenges.</div>
+                  <div class="param-note" data-i18n="crypto.p2">52-bit NTT prime Q_C = 2⁵² − 4095; strict finality / SMT-root domain separation.</div>
                 </div>
                 <div class="param-tile">
                   <div class="param-num">9-of-13</div>
                   <div class="param-title">PQ-vetKD · 257-BIT ID SPACE</div>
-                  <div class="param-note" data-i18n="crypto.p3">Every replica verifies a Fiat-Shamir MLWE proof before it releases a share.</div>
+                  <div class="param-note" data-i18n="crypto.p3">Per-replica Fiat-Shamir short-MLWE proof verified prior to partial share release.</div>
                 </div>
                 <div class="param-tile">
                   <div class="param-num">126-bit</div>
                   <div class="param-title">CSPRNG SERIAL ENTROPY</div>
-                  <div class="param-note" data-i18n="crypto.p4">From a CSPRNG, never from public data: nearly twice the CA/B Forum’s 64-bit floor.</div>
+                  <div class="param-note" data-i18n="crypto.p4">Derived from proposer CSPRNG block_entropy—nearly 2× CA/B Forum’s 64-bit floor.</div>
                 </div>
               </div>
             </div>
@@ -415,9 +415,9 @@
     <section class="band reveal-band" id="economics">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="econ.title">Usage burns. Service earns.</h2>
+          <h2 data-i18n="econ.title">Burn QTN to mint Gas. Earn by securing roots.</h2>
           <p data-i18n="econ.lead">
-            Every operation is paid in Gas, and Gas is minted one way: by burning QTN. No fiat oracle, no free staking quota, no redemption. 75% of every burn is gone for good; the other 25% flows back to the five service pools over 30 days. Drag the sliders to see where supply lands.
+            Every issuance and key derivation settles in capacity-anchored Gas, minted exclusively by burning QTN—with zero fiat oracles, zero free staking quotas, and zero reverse redemption. 75% of every burn is permanently removed from supply; 25% recycles over a 30-day EMA into the five Proof-of-Service pools.
           </p>
         </div>
 
@@ -448,7 +448,7 @@
                   <span class="slider-val" id="val-vetkd">10,000 / day</span>
                 </div>
                 <input type="range" id="sl-vetkd" min="0" max="100000" step="2000" value="10000">
-                <span class="slider-hint" data-i18n="econ.costVetkd">50 Gas each · no single point of decryption</span>
+                <span class="slider-hint" data-i18n="econ.costVetkd">50 Gas each · threshold MLWE-KEM derivation</span>
               </div>
 
               <div class="slider-block">
@@ -457,7 +457,7 @@
                   <span class="slider-val" id="val-rate">40 QTN</span>
                 </div>
                 <input type="range" id="sl-rate" min="5" max="200" step="5" value="40">
-                <span class="slider-hint" data-i18n="econ.costRate">Set on-chain: validator-voted floor + hourly stock-flow controller</span>
+                <span class="slider-hint" data-i18n="econ.costRate">On-chain rate: validator median floor + hourly stock-flow controller</span>
               </div>
 
               <div class="preset-row" role="group" aria-label="Simulation presets">
@@ -480,9 +480,9 @@
                   <div class="kpi-sub" id="out-delta-note">Net deflation · burn outpaces 3.942M tail + 25% recycling</div>
                 </div>
                 <div class="kpi-box">
-                  <div class="kpi-label" data-i18n="econ.kpiNetBurn">BURNED FOR GOOD (75%)</div>
+                  <div class="kpi-label" data-i18n="econ.kpiNetBurn">PERMANENT NET BURN (75%)</div>
                   <div class="kpi-value" id="out-net75">14,235,000</div>
-                  <div class="kpi-sub" data-i18n="econ.kpiNetSub">Wash-burning for rewards always loses QTN</div>
+                  <div class="kpi-sub" data-i18n="econ.kpiNetSub">Self-dealing wash burns always lose 75% of QTN</div>
                 </div>
                 <div class="kpi-box">
                   <div class="kpi-label" data-i18n="econ.kpiBudget">SECURITY BUDGET / YEAR</div>
@@ -535,8 +535,8 @@
           </div>
 
           <div class="zero-gas-banner">
-            <span data-i18n="econ.zeroGas"><strong>REVOCATION COSTS 0 GAS</strong> · Prepaid at issuance and exempt from rate limits. A leaked key should never wait on a balance.</span>
-            <span class="mono" data-i18n="econ.insNote">*Insurance above 5% of supply is burned automatically (and never recycled).</span>
+            <span data-i18n="econ.zeroGas"><strong>REVOCATION ALWAYS COSTS 0 GAS</strong> · Prepaid at issuance and exempt from block rate limits—compromised keys never wait on an account balance.</span>
+            <span class="mono" data-i18n="econ.insNote">*Insurance pool balance above 5% of total supply is auto-burned (excluded from EMA recycling).</span>
           </div>
         </div>
       </div>
@@ -546,9 +546,9 @@
     <section class="band band-alt reveal-band" id="quickstart">
       <div class="container console-deck">
         <div class="section-head">
-          <h2 data-i18n="qs.title">Four steps to your own post-quantum CA</h2>
+          <h2 data-i18n="qs.title">Run a local post-quantum CA in four steps.</h2>
           <p data-i18n="qs.lead">
-            Two Rust binaries. qtn-core runs the chain, the CA and 39 HTTP routes, ACME v2 included; qtn-cli holds your keys and signs your transactions. State survives restarts.
+            Two zero-bloat Rust binaries: qtn-core runs the PoS-BFT ledger, threshold CA, and 39 HTTP routes (RFC 8555 ACME v2 included); qtn-cli generates keys, signs COSE_Sign1 transactions, and verifies light-client Merkle proofs across restarts.
           </p>
         </div>
 
@@ -635,53 +635,53 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
     <section class="band reveal-band" id="roadmap">
       <div class="container">
         <div class="section-head">
-          <h2 data-i18n="road.title">What works today. What doesn’t, yet.</h2>
+          <h2 data-i18n="road.title">Shipped in Devnet v0.5.0 vs. Mainnet security gates.</h2>
           <p data-i18n="road.lead">
-            Trust infrastructure that overclaims fails its first audit. So, plainly: qtn-core v0.5.0 is a single-host devnet prototype. Don’t use it to protect anything real.
+            Public trust infrastructure cannot afford vague claims. qtn-core v0.5.0 is a persistent single-host Devnet prototype—built for protocol testing and integration, not for production secrets or real assets.
           </p>
         </div>
 
         <div class="honesty-grid">
           <div class="honesty-col shipped">
-            <span class="honesty-tag" data-i18n="road.shippedTag">WORKS TODAY · DEVNET v0.5.0</span>
+            <span class="honesty-tag" data-i18n="road.shippedTag">SHIPPED TODAY · DEVNET v0.5.0</span>
             <div class="honesty-items">
               <div class="honesty-item">
-                <strong data-i18n="road.s1t">The full ACME v2 &amp; WebPKI loop</strong>
-                <span data-i18n="road.s1d">ML-DSA-65 and ES256 accounts, HTTP-01 with SSRF guard, DNS-01 wildcards, keyChange + pqLock, RFC 8659 CAA, dynamic ARI, and a Root-signed CRL for the issuing CA.</span>
+                <strong data-i18n="road.s1t">End-to-end ACME v2 &amp; WebPKI issuance</strong>
+                <span data-i18n="road.s1d">ML-DSA-65 and ES256 accounts, SSRF-guarded HTTP-01, DNS-01 wildcards, keyChange + pqLock, RFC 8659 CAA, dynamic RFC 9773 ARI, and Root-signed Issuing CA CRLs.</span>
               </div>
               <div class="honesty-item">
-                <strong data-i18n="road.s2t">Nothing changes off the record</strong>
-                <span data-i18n="road.s2d">Every ledger mutation is sealed into a finalized block, as a signed transaction or a typed SystemOp. replay_block reproduces every state root, and light clients get account proofs.</span>
+                <strong data-i18n="road.s2t">Block-sealed ledger &amp; replayable V7 state</strong>
+                <span data-i18n="road.s2d">Every state mutation settles in a finalized block as a signed COSE_Sign1 transaction or typed SystemOp. replay_block reproduces every V7 state root, with light-client account proofs.</span>
               </div>
               <div class="honesty-item">
-                <strong data-i18n="road.s3t">Survives a cold restart</strong>
-                <span data-i18n="road.s3d">Atomic integer-keyed CBOR snapshots (state.cbor), 0600 devnet key files, and per-replica fsynced WAL tombstones.</span>
+                <strong data-i18n="road.s3t">Atomic CBOR persistence &amp; WAL tombstones</strong>
+                <span data-i18n="road.s3d">Integer-keyed canonical RFC 8949 CBOR snapshots (state.cbor, schema v7), 0600 devnet key files, and per-replica fsynced WAL signing tombstones.</span>
               </div>
               <div class="honesty-item">
-                <strong data-i18n="road.s4t">Checked by OpenSSL, not just by us</strong>
-                <span data-i18n="road.s4d">48 release workspace tests, an independent OpenSSL 4.1+ X.509/CRL verifier, and a 16-stage live ACME E2E suite with a cold restart.</span>
+                <strong data-i18n="road.s4t">Independent OpenSSL 4.1+ &amp; 16-stage E2E suite</strong>
+                <span data-i18n="road.s4d">48 release workspace tests, an external OpenSSL 4.1+ X.509v3/CRL verifier, and a 16-stage live ACME v2 + cold-restart + CLI verification suite.</span>
               </div>
             </div>
           </div>
 
           <div class="honesty-col gates">
-            <span class="honesty-tag" data-i18n="road.gatesTag">NOT YET · GATES BEFORE MAINNET</span>
+            <span class="honesty-tag" data-i18n="road.gatesTag">REQUIRED BEFORE MAINNET</span>
             <div class="honesty-items">
               <div class="honesty-item">
-                <strong data-i18n="road.g1t">Multi-host BFT consensus</strong>
-                <span data-i18n="road.g1d">Today finality is computed in-process on a single host. Mainnet needs independent validators on Malachite or CometBFT, linked by mTLS with X25519MLKEM768.</span>
+                <strong data-i18n="road.g1t">Multi-host BFT consensus &amp; PQ mTLS</strong>
+                <span data-i18n="road.g1d">Finality currently runs in-process on one host. Mainnet requires independent validators over Malachite or CometBFT connected via X25519MLKEM768 mTLS.</span>
               </div>
               <div class="honesty-item">
-                <strong data-i18n="road.g2t">Dealer-free key generation</strong>
-                <span data-i18n="road.g2d">Today one process deals every share and coordinates signing, so the 11-of-16 split guards against compromised replicas, not a compromised gateway. Mainnet needs malicious-secure MPC DKG with identifiable abort.</span>
+                <strong data-i18n="road.g2t">Malicious-secure dealerless MPC DKG</strong>
+                <span data-i18n="road.g2d">One process currently deals shares and coordinates signing, protecting against compromised replicas rather than a compromised gateway. Mainnet requires interactive dealerless MPC DKG with identifiable abort.</span>
               </div>
               <div class="honesty-item">
-                <strong data-i18n="road.g3t">Multi-vantage domain validation</strong>
-                <span data-i18n="road.g3d">CAA and challenges are checked from one network vantage point today. CA/B Forum MPIC requires corroboration from multiple networks (ASNs).</span>
+                <strong data-i18n="road.g3t">Multi-vantage domain validation (MPIC)</strong>
+                <span data-i18n="road.g3d">CAA and HTTP-01 / DNS-01 challenges currently check from a single network vantage point. CA/B Forum MPIC compliance requires multi-ASN corroboration.</span>
               </div>
               <div class="honesty-item">
-                <strong data-i18n="road.g4t">Certified HSMs, audits &amp; proofs</strong>
-                <span data-i18n="road.g4d">FIPS 140-3 Level 3 HSM cosigning for Track A, WebTrust/ETSI audits, dense PLANTS MTC storage, an external cryptographic audit, and formal ROS / vetKD proofs.</span>
+                <strong data-i18n="road.g4t">FIPS 140-3 Level 3 HSMs, audits &amp; formal proofs</strong>
+                <span data-i18n="road.g4d">Certified FIPS 140-3 Level 3 HSM cosigning for Track A, WebTrust/ETSI audits, dense PLANTS MTC storage, external cryptographic audit, and formal ROS / vetKD proofs.</span>
               </div>
             </div>
           </div>

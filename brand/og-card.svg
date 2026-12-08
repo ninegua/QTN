@@ -1,101 +1,128 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 630" width="1200" height="630" role="img" aria-label="QuantumTrust Network OpenGraph Preview">
-  <title>QuantumTrust Network — Sovereign Post-Quantum PKI &amp; Key-Derivation Chain</title>
+  <title>QuantumTrust Network — Trust a quorum, not a key vault.</title>
   <defs>
-    <pattern id="og-grid" width="30" height="30" patternUnits="userSpaceOnUse">
-      <path d="M 30 0 L 0 0 0 30" fill="none" stroke="#F0EFEA" stroke-opacity="0.038" stroke-width="1"/>
+    <pattern id="og-grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#F0EFEA" stroke-opacity="0.036" stroke-width="1"/>
     </pattern>
   </defs>
 
-  <!-- Base Anodized Basalt -->
+  <!-- Base Anodized Basalt + Discrete 28px Grid -->
   <rect width="1200" height="630" fill="#0B0D10"/>
   <rect width="1200" height="630" fill="url(#og-grid)"/>
 
-  <!-- Outer Precision Frame -->
+  <!-- Outer Precision Frame (28px margin on all four edges) -->
   <rect x="28" y="28" width="1144" height="574" fill="none" stroke="#272D38" stroke-width="1.5"/>
-  <!-- Top gold contact hairline -->
-  <rect x="28" y="28" width="160" height="3" fill="#D9A441"/>
-
-  <!-- Left Column: Brand + Headline + Standards -->
-  <text x="80" y="108" fill="#D9A441" font-family="'Menlo', 'SF Mono', Consolas, monospace" font-size="14" font-weight="600" letter-spacing="2.8">QUANTUMTRUST AUTHORITY  ·  ROOT G1</text>
-
-  <text x="80" y="220" fill="#F0EFEA" font-family="'Helvetica Neue', Arial, sans-serif" font-size="68" font-weight="600" letter-spacing="-2.2">QuantumTrust</text>
-  <text x="80" y="294" fill="#F0EFEA" font-family="'Helvetica Neue', Arial, sans-serif" font-size="68" font-weight="300" letter-spacing="-1.8">Network</text>
-
-  <text x="80" y="362" fill="#A4AAB6" font-family="'Helvetica Neue', Arial, sans-serif" font-size="25" font-weight="400">Sovereign Post-Quantum PKI &amp; Confidential</text>
-  <text x="80" y="398" fill="#A4AAB6" font-family="'Helvetica Neue', Arial, sans-serif" font-size="25" font-weight="400">Key-Derivation Blockchain. Zero floating point.</text>
-
-  <!-- Spec Chips -->
-  <g transform="translate(80 444)" font-family="'Menlo', 'SF Mono', Consolas, monospace" font-size="14">
-    <rect x="0" y="0" width="136" height="34" rx="2" fill="#14181F" stroke="#272D38"/>
-    <text x="68" y="22" fill="#F0EFEA" text-anchor="middle">ML-DSA-65</text>
-
-    <rect x="148" y="0" width="120" height="34" rx="2" fill="#14181F" stroke="#272D38"/>
-    <text x="208" y="22" fill="#F0EFEA" text-anchor="middle">FIPS 204</text>
-
-    <rect x="280" y="0" width="120" height="34" rx="2" fill="#14181F" stroke="#272D38"/>
-    <text x="340" y="22" fill="#F0EFEA" text-anchor="middle">RFC 9881</text>
-
-    <rect x="412" y="0" width="114" height="34" rx="2" fill="#14181F" stroke="#272D38"/>
-    <text x="469" y="22" fill="#D9A441" text-anchor="middle">ACME v2</text>
+  <!-- Top-left Gold Contact Rail -->
+  <rect x="28" y="27.25" width="168" height="3" fill="#D9A441"/>
+  <!-- Machined Corner Fiducials -->
+  <g fill="none" stroke="#3A4252" stroke-width="1.5">
+    <path d="M 1160 28 L 1172 28 L 1172 40"/>
+    <path d="M 28 590 L 28 602 L 40 602"/>
+    <path d="M 1160 602 L 1172 602 L 1172 590"/>
   </g>
 
-  <!-- Right Column: Machined HSM Plate with Quorum Q -->
-  <g transform="translate(720 82)">
-    <rect x="0" y="0" width="400" height="430" rx="2" fill="#14181F" stroke="#272D38" stroke-width="1.5"/>
-    <!-- Plate Header -->
-    <line x1="0" y1="48" x2="400" y2="48" stroke="#272D38" stroke-width="1"/>
-    <text x="24" y="30" fill="#8B93A3" font-family="'Menlo', 'SF Mono', Consolas, monospace" font-size="12" letter-spacing="1.4">QUORUM LATTICE</text>
-    <rect x="278" y="13" width="98" height="22" rx="2" fill="#D9A441"/>
-    <text x="327" y="28" fill="#0B0D10" font-family="'Menlo', 'SF Mono', Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="middle">11 / 16 ROOT</text>
+  <!-- Left Column (x = 72..684, y = 72..502, exact 44px clearance) -->
+  <!-- 1. Brand Identity Lockup -->
+  <g>
+    <rect x="72" y="78" width="6" height="18" rx="1" fill="#D9A441"/>
+    <text x="90" y="95" fill="#F0EFEA" font-family="'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="23" font-weight="600" letter-spacing="-0.4">Quantum<tspan font-weight="400" fill="#A4AAB6">Trust</tspan> <tspan font-weight="400" fill="#8B93A3">Network</tspan></text>
+    <line x1="341" y1="78" x2="341" y2="96" stroke="#272D38" stroke-width="1.5"/>
+    <text x="359" y="92" fill="#D9A441" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="12.5" font-weight="600" letter-spacing="1.6">THRESHOLD PQC CA</text>
+  </g>
 
-    <!-- Coordinate labels -->
-    <g fill="#6B7384" font-family="'Menlo', 'SF Mono', Consolas, monospace" font-size="11" text-anchor="middle">
-      <text x="104" y="84">0</text>
-      <text x="168" y="84">1</text>
-      <text x="232" y="84">2</text>
-      <text x="296" y="84">3</text>
-      <text x="50" y="134">0</text>
-      <text x="50" y="198">1</text>
-      <text x="50" y="262">2</text>
-      <text x="50" y="326">3</text>
+  <!-- 2. Flagship Thesis (Option A) -->
+  <text x="72" y="198" fill="#F0EFEA" font-family="'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="68" font-weight="600" letter-spacing="-2.1">Trust a quorum,</text>
+  <text x="72" y="272" fill="#F0EFEA" font-family="'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="68" font-weight="600" letter-spacing="-2.1">not a <tspan fill="#D9A441">key vault.</tspan></text>
+
+  <!-- 3. Architectural Subhead -->
+  <text x="72" y="338" fill="#A4AAB6" font-family="'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="23" font-weight="400" letter-spacing="-0.2">11-of-16 threshold ML-DSA-65 root anchored on a</text>
+  <text x="72" y="372" fill="#A4AAB6" font-family="'SF Pro Display', 'Helvetica Neue', Arial, sans-serif" font-size="23" font-weight="400" letter-spacing="-0.2">replayable PoS-BFT ledger — over standard ACME v2.</text>
+
+  <!-- 4. Four Machined Spec Chips (y = 464..502, total width = 612px) -->
+  <g transform="translate(72 464)" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="13" font-weight="600">
+    <rect x="0" y="0" width="190" height="38" rx="2" fill="#14181F" stroke="#272D38"/>
+    <text x="95" y="24" fill="#F0EFEA" text-anchor="middle">FIPS 204 · ML-DSA-65</text>
+
+    <rect x="200" y="0" width="142" height="38" rx="2" fill="#14181F" stroke="#272D38"/>
+    <text x="271" y="24" fill="#F0EFEA" text-anchor="middle">RFC 9881 · MTC</text>
+
+    <rect x="352" y="0" width="158" height="38" rx="2" fill="#14181F" stroke="#272D38"/>
+    <text x="431" y="24" fill="#F0EFEA" text-anchor="middle">43/64 BFT · 2.0s</text>
+
+    <rect x="520" y="0" width="92" height="38" rx="2" fill="#D9A441" fill-opacity="0.10" stroke="#D9A441" stroke-opacity="0.55"/>
+    <text x="566" y="24" fill="#D9A441" text-anchor="middle">ACME v2</text>
+  </g>
+
+  <!-- Right Column: Machined HSM Specimen Plate (x = 728..1128, y = 72..502) -->
+  <g transform="translate(728 72)">
+    <rect x="0" y="0" width="400" height="430" rx="2" fill="#14181F" stroke="#272D38" stroke-width="1.5"/>
+
+    <!-- Plate Header (height = 56) -->
+    <rect x="0.75" y="2.5" width="398.5" height="53.5" fill="#0E1117"/>
+    <!-- Flush Top Gold Pin Contact Bar -->
+    <rect x="0" y="0" width="400" height="3" rx="1" fill="#D9A441"/>
+    <line x1="0" y1="56" x2="400" y2="56" stroke="#272D38" stroke-width="1"/>
+    <text x="20" y="27" fill="#F0EFEA" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="12.5" font-weight="600">CN=QuantumTrust Root G1</text>
+    <text x="20" y="44" fill="#8B93A3" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="10.5" letter-spacing="0.8">ML-DSA-65 THRESHOLD ROOT</text>
+    <rect x="272" y="17" width="108" height="24" rx="2" fill="#D9A441"/>
+    <text x="326" y="33" fill="#0B0D10" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="11.5" font-weight="700" text-anchor="middle">QUORUM 11/16</text>
+
+    <!-- Exact Integer Coordinate Labels (optically centered around x = 200) -->
+    <g fill="#8B93A3" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="11" text-anchor="middle">
+      <text x="114" y="92">0</text>
+      <text x="174" y="92">1</text>
+      <text x="234" y="92">2</text>
+      <text x="294" y="92">3</text>
+      <text x="58" y="145">0</text>
+      <text x="58" y="205">1</text>
+      <text x="58" y="265">2</text>
+      <text x="58" y="325">3</text>
     </g>
 
-    <!-- Quorum Q (272x272) -->
-    <g transform="translate(64 90) scale(4.25)">
-      <g fill="none" stroke="#F0EFEA" stroke-opacity="0.28" stroke-width="1.35">
-        <rect x="49.7" y="4.7" width="9.6" height="9.6" rx="0.6"/>
-        <rect x="19.7" y="19.7" width="9.6" height="9.6" rx="0.6"/>
-        <rect x="34.7" y="19.7" width="9.6" height="9.6" rx="0.6"/>
-        <rect x="19.7" y="34.7" width="9.6" height="9.6" rx="0.6"/>
-        <rect x="4.7" y="49.7" width="9.6" height="9.6" rx="0.6"/>
+    <!-- Recessed Basalt-Deep Lattice Cavity (256x256 at x=76, y=103) -->
+    <rect x="76" y="103" width="256" height="256" rx="2" fill="#07090B" stroke="#272D38" stroke-width="1"/>
+
+    <!-- Canonical Quorum Q at Exact 4x Integer Scale (64 * 4 = 256) -->
+    <g transform="translate(76 103) scale(4)">
+      <!-- 5 Hollow Fault-Tolerance Slots (f = 5) -->
+      <g fill="none" stroke="#F0EFEA" stroke-opacity="0.26" stroke-width="1.5">
+        <rect x="49.75" y="4.75" width="9.5" height="9.5" rx="0.5"/>
+        <rect x="19.75" y="19.75" width="9.5" height="9.5" rx="0.5"/>
+        <rect x="34.75" y="19.75" width="9.5" height="9.5" rx="0.5"/>
+        <rect x="19.75" y="34.75" width="9.5" height="9.5" rx="0.5"/>
+        <rect x="4.75" y="49.75" width="9.5" height="9.5" rx="0.5"/>
       </g>
+      <!-- 9 Active Bone Shares -->
       <g fill="#F0EFEA">
-        <rect x="4" y="4" width="11" height="11" rx="0.8"/>
-        <rect x="19" y="4" width="11" height="11" rx="0.8"/>
-        <rect x="34" y="4" width="11" height="11" rx="0.8"/>
-        <rect x="4" y="19" width="11" height="11" rx="0.8"/>
-        <rect x="49" y="19" width="11" height="11" rx="0.8"/>
-        <rect x="4" y="34" width="11" height="11" rx="0.8"/>
-        <rect x="49" y="34" width="11" height="11" rx="0.8"/>
-        <rect x="19" y="49" width="11" height="11" rx="0.8"/>
-        <rect x="34" y="49" width="11" height="11" rx="0.8"/>
+        <rect x="4" y="4" width="11" height="11" rx="0.6"/>
+        <rect x="19" y="4" width="11" height="11" rx="0.6"/>
+        <rect x="34" y="4" width="11" height="11" rx="0.6"/>
+        <rect x="4" y="19" width="11" height="11" rx="0.6"/>
+        <rect x="49" y="19" width="11" height="11" rx="0.6"/>
+        <rect x="4" y="34" width="11" height="11" rx="0.6"/>
+        <rect x="49" y="34" width="11" height="11" rx="0.6"/>
+        <rect x="19" y="49" width="11" height="11" rx="0.6"/>
+        <rect x="34" y="49" width="11" height="11" rx="0.6"/>
       </g>
+      <!-- 2 Active Gold-Pin Tail Shares + Diagonal Lock Bridge along y = x -->
       <g fill="#D9A441">
-        <rect x="34" y="34" width="11" height="11" rx="0.8"/>
-        <rect x="49" y="49" width="11" height="11" rx="0.8"/>
+        <rect x="34" y="34" width="11" height="11" rx="0.6"/>
+        <rect x="49" y="49" width="11" height="11" rx="0.6"/>
       </g>
       <line x1="43" y1="43" x2="51" y2="51" stroke="#D9A441" stroke-width="4.2" stroke-linecap="butt"/>
     </g>
 
-    <!-- Plate Footer -->
+    <!-- Plate Footer (y = 382..430) -->
+    <rect x="0.75" y="382" width="398.5" height="47.25" fill="#07090B"/>
     <line x1="0" y1="382" x2="400" y2="382" stroke="#272D38" stroke-width="1"/>
-    <text x="24" y="411" fill="#8B93A3" font-family="'Menlo', 'SF Mono', Consolas, monospace" font-size="12">ACTIVE: 11  ·  FAULT TOL: f = 5</text>
-    <text x="376" y="411" fill="#D9A441" font-family="'Menlo', 'SF Mono', Consolas, monospace" font-size="12" text-anchor="end">y = x</text>
+    <text x="20" y="410" fill="#A4AAB6" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="11.5">ACTIVE: 11  ·  FAULT TOL: f = 5</text>
+    <text x="380" y="410" fill="#D9A441" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="12" font-weight="600" text-anchor="end">y = x</text>
   </g>
 
-  <!-- Bottom Bar -->
+  <!-- Bottom Specification Bar (y = 546..602) -->
   <line x1="28" y1="546" x2="1172" y2="546" stroke="#272D38" stroke-width="1"/>
-  <text x="80" y="581" fill="#D9A441" font-family="'Menlo', 'SF Mono', Consolas, monospace" font-size="13" font-weight="600" letter-spacing="1.2">DNS CAA</text>
-  <text x="164" y="581" fill="#A4AAB6" font-family="'Menlo', 'SF Mono', Consolas, monospace" font-size="14">0 issue &quot;quantumtrust.network&quot;</text>
-  <text x="1120" y="581" fill="#F0EFEA" font-family="'Menlo', 'SF Mono', Consolas, monospace" font-size="14" text-anchor="end">https://quantumtrust.network</text>
+  <text x="72" y="579" fill="#D9A441" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="13" font-weight="600" letter-spacing="1.2">DNS CAA</text>
+  <text x="154" y="579" fill="#A4AAB6" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="13.5">0 issue &quot;quantumtrust.network&quot;</text>
+  <text x="728" y="579" fill="#8B93A3" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="13">O=QuantumTrust Authority</text>
+  <text x="1128" y="579" fill="#F0EFEA" font-family="'SF Mono', 'Menlo', Consolas, monospace" font-size="14" font-weight="600" text-anchor="end">quantumtrust.network</text>
 </svg>

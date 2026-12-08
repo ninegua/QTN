@@ -1,0 +1,34 @@
+# QuantumTrust Network (QTN) · 中文协议摘要
+
+> 信任交给门限，而非单点金库。QuantumTrust Network（`qtn` v0.5.0）是开源（Apache-2.0）的后量子门限证书颁发机构（Threshold Post-Quantum CA）与机密密钥派生公链，锚定在可重放的 PoS-BFT 账本之上。其 ML-DSA-65（NIST FIPS 204）根密钥按 11-of-16 门限拆分（签发 CA 为 9-of-13），消除任何单点私钥金库假设。每一次证书签发、ACME keyChange / pq_lock 单向棘轮锁定与 0 Gas 预付吊销均以 COSE_Sign1 签名交易或类型化 SystemOp 封入经 43-of-64 格密码终局确认的区块（2.0 秒槽位）。当前 v0.5.0 版本为支持持久化的单机 Devnet 原型。
+
+- 官方域名：`quantumtrust.network`（中文直达：`/?lang=zh`）
+- 开源仓库：`github.com/quantumtrust-network/qtn`
+- 签发机构 DN：`O=QuantumTrust Authority, CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`
+- DNS CAA 标识：`0 issue "quantumtrust.network"`（ACME finalize 前 8 小时内强制复核）
+- 英文摘要：`/llms.txt`
+
+## 双轨并行信任根架构
+
+- **Track B — 主权原生根（率先上线）**：面向无需等待浏览器根库排期的机器间零信任场景，由轻客户端离线对照 `43-of-64` 区块终局签名与不足 1 KB 的稀疏默克尔包含证明（一亿张活跃证书下预期 `960 B`）独立验签。服务于 AI Agent 协作网络（`PQ-ICCSA`）、SPIFFE/mTLS 服务网格、端到端加密私密工作台（`dMsg 端密`）、IoT 设备群、Web3 RPC 节点，以及 `PQ-vetKD`（9-of-13 门限 MLWE-KEM，每副本释放份额前强制校验 Fiat-Shamir 零知识证明，单密钥上限 `2^20` 次，实验性）。
+- **Track A — 公共 WebPKI 合规根（对标 CQRP / CCADB）**：从第一张证书起严守浏览器根库基线——纯 `id-kp-serverAuth` EKU 严格隔离、含首尾不超过 100 天有效期、动态 RFC 9773 ARI 续期指示、独立镜像共签、遵循 IETF PLANTS 的 7 天期默克尔树证书（MTC）及 RFC 9881 ML-DSA-65 标准 X.509 回退、叶证书 CRL（`/pki/crl.pem`）与根签名的签发 CA CRL（`/pki/root-crl.pem`）。主网规划在经认证的 FIPS 140-3 Level 3 HSM 上执行 `t-of-n` 硬件共签（Devnet v0.5.0 为纯软件原型）。
+
+## 全栈格密码硬化与 E-RoT Pure-BME 经济模型
+
+- **门限 ML-DSA-65**：根 `11-of-16`（容错 `f = 5`）、签发 CA `9-of-13`（容错 `f = 4`），`f + 1` 均匀 `U[-4, 4]` 模 9 求和、`6 × 6` 满秩 Pedersen 盲化（`ker(B^T) = {0}`）、仅导出截断值 `w_1`、被拒槽位即时清零（内部 core-SVP 估算约 165-bit 量子 MLWE，待外部审计）。
+- **快速格密码 BFT 终局**：`43-of-64` 双轮格签名（52-bit NTT 素数 `Q_C = 2^52 - 4095`，`K_C = L_C = 10`，`N = 2,560`，`2.0 s` 槽位），区块终局与 SMT 根签名严格域分离。
+- **`pq_lock` 不可逆棘轮**：支持 `ES256`（`COSE -7`）与 `ML-DSA-65`（`COSE -49`，RFC 9964）通行密钥及 ACME 账户；一旦 `pq_lock = true` 入块，所有状态变更路径永久拒绝经典 `ES256` 签名。
+- **E-RoT 纯销毁铸造 `Gas`**：容量锚定的一跳 `Gas`（`minted_gas` 一跳可转 / `received_gas` 零跳优先消耗）仅通过销毁 `QTN` 铸造（零 PoW、零法币预言机、零质押免费额度、零反向赎回）。定价：轻量交易 `1`、7 天 MTC `2`、90 天 MTC `5`、**证书吊销恒为 `0`（签发时预付且豁免出块限速）**、`PQ-vetKD` `50`、7 天 X.509 `80`、90 天 X.509 `120`。
+- **排放与五池分配**：创世参考量 `100M QTN`，指数衰减至 `0.25 QTN/block` 永续尾部（`3,942,000 QTN/年`）。每笔销毁的 `75%` 永久净销毁，`25%` 经 30 天 EMA 回流五池 Proof-of-Service：`35%` L1 验证者（14 天解绑）/ `40%` L2 门限签名者（28 天解绑）/ `15%` MTC 归档镜像 / `7%` 合规国库（10% 上限）/ `3%` 误签保险（总流通量 5% 上限，溢出自动销毁且不回流）。
+
+## Devnet v0.5.0 工程边界声明
+
+- **当前已实现**：`qtn-core` 与 `qtn-cli` 两个 Rust 二进制、39 个 HTTP 路由、可重放 V7 状态根（`STORAGE_SCHEMA_VERSION = 7`）、原子化 RFC 8949 CBOR 快照（`state.cbor`）、每副本 `fsync` WAL 墓碑、48 项工作区测试、OpenSSL 4.1+ 独立校验器及含冷重启的 16 阶段实机 ACME E2E 测试。
+- **主网前置门槛（尚未实现）**：多机 BFT 共识网络（Malachite / CometBFT + `X25519MLKEM768` mTLS）、带可识别中止的抗恶意无发牌方交互式 MPC DKG（当前为单进程可信发牌方）、多 ASN 视角 MPIC 域名校验、认证 FIPS 140-3 Level 3 HSM、WebTrust/ETSI 审计及外部密码学形式化证明。请勿将 v0.5.0 用于生产环境或托管真实资产。
+
+## 核心双语技术文档（`github.com/quantumtrust-network/qtn`）
+
+- `docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md` — 协议、密码学与代币经济蓝图（`v0.5.0` 中文版）
+- `docs/API_REFERENCE.md` — 39 路由 HTTP 与 CBOR/COSE API 参考（`v0.5.0`）
+- `docs/USER_GUIDE.zh-CN.md` — 用户与开发者完整指南（`v0.5.0` 中文版）
+- `docs/ACCOUNT_ID_DESIGN.zh-CN.md` — 统一 16 字节 AccountId 设计规范（`v0.5.0` 中文版）

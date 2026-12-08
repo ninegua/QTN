@@ -13,7 +13,9 @@ apps/web/
     ├── index.html
     ├── styles.css
     ├── app.js
-    └── assets/             # Self-contained favicons, logo-mark, OG card & HSM plates
+    ├── llms.txt                # English protocol & Devnet v0.5.0 summary for AI/LLMs
+    ├── llms-zh.txt             # Simplified Chinese protocol summary for AI/LLMs
+    └── assets/                 # Self-contained favicons, logo-mark, OG card & HSM plates
 ```
 
 Keeping static assets under `public/` prevents `wrangler.jsonc` and `README.md` from being published as public URLs.

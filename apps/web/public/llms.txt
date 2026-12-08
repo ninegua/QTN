@@ -1,0 +1,34 @@
+# QuantumTrust Network (QTN)
+
+> Trust a quorum, not a key vault. QuantumTrust Network (`qtn` v0.5.0) is an open-source (Apache-2.0) post-quantum threshold certificate authority and confidential key-derivation public blockchain anchored on a replayable PoS-BFT ledger. Its ML-DSA-65 (NIST FIPS 204) root key is split 11-of-16 (and Issuing CA 9-of-13) so no single key vault ever holds signing authority. Every certificate issuance, ACME keyChange / pq_lock ratchet, and 0-Gas revocation is recorded as a signed COSE_Sign1 transaction or typed SystemOp inside a 43-of-64 lattice-finalized block (2.0 s slot). Version v0.5.0 is a persistent single-host Devnet prototype.
+
+- Canonical Domain: `quantumtrust.network`
+- Open-Source Repository: `github.com/quantumtrust-network/qtn`
+- Authority Distinguished Names: `O=QuantumTrust Authority, CN=QuantumTrust Root G1` / `CN=QuantumTrust Issuing CA G1`
+- DNS CAA Identity: `0 issue "quantumtrust.network"` (verified within 8 h of ACME finalize)
+- Simplified Chinese Summary: `/llms-zh.txt`
+
+## Architecture & Dual-Root Model
+
+- **Track B — Sovereign Root (Launches First)**: Machine-to-machine post-quantum trust verified directly against 43-of-64 block finality and sub-1 KB Sparse Merkle inclusion proofs (960 B expected at 100M active certificates). Serves AI-agent networks (`PQ-ICCSA`), SPIFFE/mTLS service meshes, encrypted private workspaces (`dMsg`), IoT fleets, Web3 RPC nodes, and `PQ-vetKD` (9-of-13 threshold MLWE-KEM with per-replica Fiat-Shamir ZK proof checks, `2^20` query cap, experimental).
+- **Track A — Public WebPKI Root (CQRP / CCADB Target)**: Engineered to public browser root-store discipline from block zero—strict `id-kp-serverAuth`-only EKU, inclusive validity `<= 100 days`, dynamic RFC 9773 ARI, independent mirror cosignatures, IETF PLANTS Merkle Tree Certificates (7-day short-lived + ARI) with RFC 9881 ML-DSA-65 X.509 fallback, leaf CRL at `/pki/crl.pem`, and Root-signed Issuing CA CRL at `/pki/root-crl.pem`. Mainnet targets `t-of-n` cosigning on certified FIPS 140-3 Level 3 HSMs under the non-profit QuantumTrust Authority (Devnet v0.5.0 runs in software).
+
+## Cryptography & E-RoT Pure-BME Economics
+
+- **Threshold ML-DSA-65**: `11-of-16` Root (`f = 5`), `9-of-13` Issuing CA (`f = 4`), `f + 1` uniform `U[-4, 4]` mod-9 dealer summation, `6 x 6` full-rank Pedersen blinding (`ker(B^T) = {0}`), `w_1`-only export, zeroized rejected slots (~165-bit quantum MLWE internal core-SVP estimate pending external audit).
+- **Fast BFT Finality**: `43-of-64` two-round lattice signature over 52-bit NTT prime `Q_C = 2^52 - 4095` (`K_C = L_C = 10`, `N = 2,560`, `2.0 s` wall-clock slot), strictly domain-separated between block finality and SMT-root certification.
+- **`pq_lock` Ratchet**: Accounts support NIST P-256 (`ES256`, `COSE -7`) and `ML-DSA-65` (`COSE -49`, RFC 9964); once `pq_lock = true` is sealed in a block, classical `ES256` signatures are permanently rejected across all state-mutating paths.
+- **E-RoT Pure-BME `Gas`**: Capacity-anchored one-hop `Gas` (`minted_gas` 1-hop / `received_gas` 0-hop spent first) minted exclusively by burning `QTN` (zero PoW, zero fiat oracles, zero free staking quotas, zero reverse redemption). Costs: light tx `1`, 7d MTC `2`, 90d MTC `5`, **revocation `0` (prepaid at issuance, exempt from block rate limits)**, `PQ-vetKD` `50`, 7d X.509 `80`, 90d X.509 `120`.
+- **Supply & Five-Pool Split**: `100M QTN` reference genesis, smooth exponential decay `1.50 -> 0.25 QTN/block` (`3,942,000 QTN/yr` perpetual tail). `75%` of every burn is permanently removed; `25%` recycles via 30-day EMA into Five-Pool Proof-of-Service rewards: `35%` L1 Validators (14d unbond) / `40%` L2 Signers (28d unbond) / `15%` MTC Archive / `7%` Treasury (10% cap) / `3%` Insurance (5% supply cap, overflow auto-burned).
+
+## Devnet v0.5.0 Honesty Boundaries
+
+- **Shipped Today**: Two Rust binaries (`qtn-core` + `qtn-cli`), 39 HTTP routes (RFC 8555 ACME v2, PKI/CRLs, Chain RPC, `/metrics`), replayable V7 state root (`STORAGE_SCHEMA_VERSION = 7`), atomic RFC 8949 CBOR snapshots (`state.cbor`), per-replica `fsync` WAL tombstones, 48 workspace tests, OpenSSL 4.1+ verifier, and 16-stage live ACME E2E suite with cold restart.
+- **Mainnet Gates (Not Yet Implemented)**: Multi-host BFT networking (Malachite / CometBFT over `X25519MLKEM768` mTLS), malicious-secure dealerless MPC DKG with identifiable abort (currently single-process trusted dealer), multi-ASN MPIC domain validation, certified FIPS 140-3 Level 3 HSMs, WebTrust/ETSI audits, and external cryptographic/formal proofs. Do NOT use v0.5.0 in production or to custody real assets.
+
+## Primary Repository Specifications (`github.com/quantumtrust-network/qtn`)
+
+- `docs/QUANTUMTRUST_BLUEPRINT.md` — Protocol, Crypto & Tokenomics Blueprint (`v0.5.0`)
+- `docs/API_REFERENCE.md` — 39-Route HTTP & CBOR/COSE API Reference (`v0.5.0`)
+- `docs/USER_GUIDE.md` — Complete User & Developer Guide (`v0.5.0`)
+- `docs/ACCOUNT_ID_DESIGN.md` — Unified 16-Byte AccountId Specification (`v0.5.0`)
