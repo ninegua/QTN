@@ -95,6 +95,7 @@ use serde_bytes::{ByteArray, ByteBuf};
 use sha2::Sha256;
 use sha3::Sha3_256;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 pub const DEFAULT_CHAIN_ID: &str = "qtn-sovereign-devnet-5";
 
@@ -1951,6 +1952,15 @@ pub fn bind_identity(
     );
 }
 
+/// Full blocks (with their finality signatures) kept in memory.
+pub const MAX_FULL_BLOCKS_IN_MEMORY: usize = 128;
+/// Block summaries kept in memory and in `state.cbor` (oldest pruned first, in batches).
+pub const MAX_BLOCK_SUMMARIES: usize = 65_536;
+/// Completed syscall receipts kept (oldest `call_id` pruned first).
+pub const MAX_COMPLETED_RECEIPTS: usize = 65_536;
+/// Vec-backed histories are pruned in batches so pruning stays amortized O(1) per block.
+pub const RETENTION_PRUNE_BATCH: usize = 4_096;
+
 /// Maximum number of Passkey credentials bound to one account.
 pub const MAX_PASSKEY_CREDENTIALS: usize = 16;
 /// Maximum `dACME` attestations accepted in one transaction payload.
@@ -2357,7 +2367,9 @@ pub struct QuantumTrustChain {
     pub fast_consensus: FastConsensusPlane,
     /// L1 PoS multi-vantage dACME validator ML-DSA-65 identity public keys.
     pub dacme_attestor_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
-    pub p2p_cluster: NetworkedP2pCluster,
+    /// Shared (`Arc`) so gateway handlers can run network-bound RPCs (challenge validation,
+    /// vetKD) WITHOUT holding the global gateway lock. All methods take `&self`.
+    pub p2p_cluster: Arc<NetworkedP2pCluster>,
     pub ica_transcript: PqKeyTranscript,
     pub ica_dn: DistinguishedName,
     pub ica_ski: [u8; 20],
@@ -2384,7 +2396,7 @@ impl QuantumTrustChain {
     pub fn new(
         smt_ct: SparseMerklePkiTree,
         fast_consensus: FastConsensusPlane,
-        p2p_cluster: NetworkedP2pCluster,
+        p2p_cluster: Arc<NetworkedP2pCluster>,
         ica_transcript: PqKeyTranscript,
         ica_dn: DistinguishedName,
         ica_ski: [u8; 20],
@@ -2990,6 +3002,22 @@ impl QuantumTrustChain {
         Ok(generated)
     }
 
+    /// Appends a finalized block, keeping at most [`MAX_FULL_BLOCKS_IN_MEMORY`] full blocks (they
+    /// carry tens of KB of finality signatures) and [`MAX_BLOCK_SUMMARIES`] summaries. Older
+    /// blocks stay committed through the `prev_block_hash` chain.
+    fn retain_finalized_block(&mut self, blk: &FinalizedPublicBlock, note: impl Into<String>) {
+        self.block_summaries.push(blk.to_summary(note));
+        if self.block_summaries.len() > MAX_BLOCK_SUMMARIES + RETENTION_PRUNE_BATCH {
+            let excess = self.block_summaries.len() - MAX_BLOCK_SUMMARIES;
+            self.block_summaries.drain(..excess);
+        }
+        self.finalized_chain.push(blk.clone());
+        if self.finalized_chain.len() > MAX_FULL_BLOCKS_IN_MEMORY {
+            let excess = self.finalized_chain.len() - MAX_FULL_BLOCKS_IN_MEMORY;
+            self.finalized_chain.drain(..excess);
+        }
+    }
+
     /// ACME `keyChange` (RFC 8555 §7.3.5) credential rotation with the SAME guardrails as the
     /// `RotateOrAddPasskey` transaction: existing credentials are never overwritten (a fresh
     /// `acme-rot-<n>` id is chosen; an already-bound identical key is reused), the ratchet and the
@@ -3427,8 +3455,7 @@ impl QuantumTrustChain {
             delivered_receipts: Vec::new(),
         };
         self.last_block_header_hash = blk.header_hash();
-        self.block_summaries.push(blk.to_summary(note));
-        self.finalized_chain.push(blk.clone());
+        self.retain_finalized_block(&blk, note);
         let receipt = GatewayFeeReceipt {
             payer_account: billed_acct,
             sponsored,
@@ -3584,23 +3611,44 @@ impl QuantumTrustChain {
         validator_account: AccountId,
         slash_uqtn: u64,
     ) -> Result<(u64, u64), String> {
-        let acct = self
+        // Compute every new value with checked arithmetic first, then apply atomically.
+        let new_bond = self
             .accounts
-            .get_mut(&validator_account)
-            .ok_or("unknown validator account")?;
-        if acct.locked_bond_uqtn < slash_uqtn {
-            return Err("slash amount exceeds validator bonded stake".into());
-        }
-        acct.locked_bond_uqtn -= slash_uqtn;
+            .get(&validator_account)
+            .ok_or("unknown validator account")?
+            .locked_bond_uqtn
+            .checked_sub(slash_uqtn)
+            .ok_or("slash amount exceeds validator bonded stake")?;
         let burned = slash_uqtn / 2;
         let to_insurance = slash_uqtn - burned;
-        self.accounts
-            .get_mut(&self.insurance_pool_account)
-            .unwrap()
-            .liquid_uqtn += to_insurance;
-        self.total_liquid_and_locked_supply_uqtn -= burned;
-        self.cumulative_burned_uqtn += burned;
-        self.cumulative_slashed_uqtn += slash_uqtn;
+        let new_insurance = self
+            .accounts
+            .get(&self.insurance_pool_account)
+            .ok_or("insurance pool account missing")?
+            .liquid_uqtn
+            .checked_add(to_insurance)
+            .ok_or("insurance pool overflow")?;
+        let new_supply = self
+            .total_liquid_and_locked_supply_uqtn
+            .checked_sub(burned)
+            .ok_or("total supply underflow")?;
+        let new_cum_burned = self
+            .cumulative_burned_uqtn
+            .checked_add(burned)
+            .ok_or("cumulative burn overflow")?;
+        let new_cum_slashed = self
+            .cumulative_slashed_uqtn
+            .checked_add(slash_uqtn)
+            .ok_or("cumulative slash overflow")?;
+        if let Some(a) = self.accounts.get_mut(&validator_account) {
+            a.locked_bond_uqtn = new_bond;
+        }
+        if let Some(a) = self.accounts.get_mut(&self.insurance_pool_account) {
+            a.liquid_uqtn = new_insurance;
+        }
+        self.total_liquid_and_locked_supply_uqtn = new_supply;
+        self.cumulative_burned_uqtn = new_cum_burned;
+        self.cumulative_slashed_uqtn = new_cum_slashed;
         Ok((burned, to_insurance))
     }
 
@@ -4766,6 +4814,9 @@ impl QuantumTrustChain {
         for rec in &delivered_receipts {
             self.completed_receipts.insert(rec.call_id(), rec.clone());
         }
+        while self.completed_receipts.len() > MAX_COMPLETED_RECEIPTS {
+            self.completed_receipts.pop_first();
+        }
 
         // =========================================================================
         // STAGE 4: Full Block State Root + `43-of-64` (128-bit+ PQ) BFT Finality!
@@ -4853,8 +4904,7 @@ impl QuantumTrustChain {
             delivered_receipts,
         };
         self.last_block_header_hash = blk.header_hash();
-        self.block_summaries.push(blk.to_summary(format!("passkey-txs:{}", blk.tx_count)));
-        self.finalized_chain.push(blk.clone());
+        self.retain_finalized_block(&blk, format!("passkey-txs:{}", blk.tx_count));
         Ok(blk)
     }
 }

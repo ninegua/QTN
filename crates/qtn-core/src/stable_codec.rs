@@ -1463,6 +1463,9 @@ pub struct AcmeAuthzRepr {
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attestations: Vec<SignedNodeAcmeAttestationRepr>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub caa_checked_unix: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -1632,6 +1635,7 @@ impl StableCodec for GatewayPersistentSnapshot {
                     http_chall_status: a.http_chall_status.clone(),
                     dns_chall_status: a.dns_chall_status.clone(),
                     attestations,
+                    caa_checked_unix: a.caa_checked_unix,
                 },
             );
         }
@@ -1756,6 +1760,7 @@ impl StableCodec for GatewayPersistentSnapshot {
                         node_sig_hex: hex::encode(&att.node_sig),
                     })
                     .collect(),
+                caa_checked_unix: a.caa_checked_unix,
             })
             .collect();
 

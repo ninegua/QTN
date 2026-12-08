@@ -526,7 +526,8 @@ USAGE:
 SERVE OPTIONS (secure defaults: public-DNS HTTP-01 + SSRF guard, no faucet, no grants, no EAB keys):
   --bind <IP:PORT>              HTTP listen address (default: 127.0.0.1:18880)
   --public-url <URL>            External base URL behind TLS reverse proxy (e.g. https://acme.example)
-  --dns-resolver <IP:PORT>      Enable RFC 8555 dns-01 TXT challenges via UDP resolver (e.g. 1.1.1.1:53)
+  --dns-resolver <IP:PORT>      dns-01 TXT challenges + RFC 8659 CAA checks via this resolver
+                                (CAA default in public mode: first nameserver in /etc/resolv.conf)
   --data-dir <PATH>             Enable atomic CBOR persistence (state.cbor, devnet_keys.cbor, wal/*.wal)
   --sponsor-eab <KID:SECRET>    Register an RFC 8555 EAB HMAC-SHA256 sponsor (repeatable)
 

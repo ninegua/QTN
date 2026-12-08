@@ -39,7 +39,7 @@ use crate::chain_kernel::{
     EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
     GAS_COST_MTC_SHORTLIVED, GAS_COST_PQ_VETKD, GAS_COST_REVOCATION, GAS_COST_THRESHOLD_X509,
     GAS_COST_THRESHOLD_X509_SHORTLIVED, GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_UQTN,
-    INSURANCE_POOL_CAP_BPS, MAX_BLOCK_GAS, MAX_GAS_MINT_RATE_UQTN, MICRO_QTN,
+    INSURANCE_POOL_CAP_BPS, MAX_BLOCK_GAS, MAX_BLOCK_SUMMARIES, RETENTION_PRUNE_BATCH, MAX_GAS_MINT_RATE_UQTN, MICRO_QTN,
     MIN_GAS_MINT_RATE_UQTN, POOL_SHARE_ARCHIVE_BPS, POOL_SHARE_INSURANCE_BPS,
     POOL_SHARE_SIGNER_BPS, POOL_SHARE_TREASURY_BPS, POOL_SHARE_VALIDATOR_BPS,
     TAIL_BLOCK_REWARD_UQTN, TREASURY_POOL_MAX_BPS,
@@ -52,7 +52,7 @@ use crate::mtc_cqrp::{
     CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS,
 };
 use crate::p2p_node::{
-    is_safe_acme_dns_identifier, spawn_replica_tcp_daemon, NetworkedP2pCluster,
+    check_caa_issuance, is_safe_acme_dns_identifier, system_dns_resolver, CAA_ISSUER_DOMAIN, spawn_replica_tcp_daemon, NetworkedP2pCluster,
     SignedNodeAcmeAttestation, GATEWAY_VETKD_SESSION_NAMESPACE,
 };
 use crate::pki_chain::{PkiBlockHeader, QuantumTrustPkiBlockchain, ThresholdCaCommittee};
@@ -512,6 +512,12 @@ fn compute_rfc9773_cert_id(aki_20: &[u8; 20], serial_be: &[u8]) -> String {
     )
 }
 
+/// Fast-plane SMT-root certificates kept in memory (each is a large lattice signature).
+const MAX_CONSENSUS_SIGS_IN_MEMORY: usize = 256;
+
+/// Maximum age of a CAA check at issuance time (CA/B Forum BR §3.2.2.8: 8 hours).
+const CAA_MAX_AGE_SECS: u64 = 8 * 3_600;
+
 /// DNS proof for a Track B URI SAN: the URI host must be one of the order's DNS identifiers
 /// (which are validated by the same order before finalization).
 fn order_validates_host(order_domains: &[String], host: &str) -> Result<(), String> {
@@ -619,6 +625,10 @@ pub struct AcmeAuthz {
     #[cbor(key = 12)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attestations: Vec<SignedNodeAcmeAttestation>,
+    /// UNIX time of the last successful RFC 8659 CAA check (0 = not checked / CAA disabled).
+    #[cbor(key = 13)]
+    #[serde(default)]
+    pub caa_checked_unix: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
@@ -901,6 +911,9 @@ impl AcmeGatewayState {
             .fast_consensus
             .certify_block_root_with_view(r1, height, 0, smt_root);
         self.block_consensus_sigs.insert(height, sig.clone());
+        while self.block_consensus_sigs.len() > MAX_CONSENSUS_SIGS_IN_MEMORY {
+            self.block_consensus_sigs.pop_first();
+        }
         sig
     }
 
@@ -982,6 +995,18 @@ impl AcmeGatewayState {
         }
     }
 
+    /// Resolver for RFC 8659 CAA checks: `--dns-resolver` when configured; otherwise in public
+    /// mode the first `/etc/resolv.conf` nameserver (none configured => empty address => every
+    /// lookup fails => issuance is denied, i.e. fail closed). `None` (CAA skipped) ONLY in local
+    /// loopback development mode without a resolver.
+    fn caa_resolver(&self) -> Option<String> {
+        match (&self.config.dns_resolver, self.config.allow_loopback_http01) {
+            (Some(r), _) => Some(r.clone()),
+            (None, false) => Some(system_dns_resolver().unwrap_or_default()),
+            (None, true) => None,
+        }
+    }
+
     fn resolve_sponsor(&self, acct: &AcmeAccountMeta) -> Option<(AccountId, String)> {
         acct.sponsor_id.as_ref().and_then(|sid| {
             self.sponsor_accounts
@@ -1006,6 +1031,10 @@ impl AcmeGatewayState {
             active_certs: active_cnt,
             revoked_certs: rev_cnt,
         });
+        if self.blocks.len() > MAX_BLOCK_SUMMARIES + RETENTION_PRUNE_BATCH {
+            let excess = self.blocks.len() - MAX_BLOCK_SUMMARIES;
+            self.blocks.drain(..excess);
+        }
     }
 
     fn build_mtc_bundle_for_serial(&self, serial_be: &[u8]) -> Result<MtcTlsHandshakeBundle, String> {
@@ -1032,7 +1061,7 @@ impl AcmeGatewayState {
 
     /// Extracts an owned `QuantumTrustChain` (used by local Rust simulation/unit tests).
     pub fn detach_chain_for_test(&mut self) -> QuantumTrustChain {
-        let cluster = self.chain.p2p_cluster.take_out();
+        let cluster = Arc::clone(&self.chain.p2p_cluster);
         let fast = FastConsensusPlane::bootstrap(43, 64, &mut self.rng);
         let smt = std::mem::take(&mut self.chain.smt_ct);
         let bundles = std::mem::take(&mut self.chain.public_bundle_queue);
@@ -1173,7 +1202,7 @@ pub fn start_gateway_with_config(
         "Gateway MUST hold zero ML-DSA and zero PQ-vetKD secret shares"
     );
 
-    let p2p_cluster = NetworkedP2pCluster::new(node_addrs, node_auth_pks, coord_sk_bytes);
+    let p2p_cluster = Arc::new(NetworkedP2pCluster::new(node_addrs, node_auth_pks, coord_sk_bytes));
 
     let mut chain = QuantumTrustChain::new(
         genesis_pki.smt_ct,
@@ -3061,17 +3090,16 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         };
 
         let signer_set: Vec<NodeId> = (1..=9).collect();
-        let agg_res = {
-            let st = shared_state.lock().unwrap();
-            st.chain.p2p_cluster.request_vetkd_aggregated_share(
-                session_id,
-                &enforced_scope,
-                &enforced_identity,
-                &signer_set,
-                &vreq.ciphertext,
-                &vreq.transport_public_key,
-            )
-        };
+        // Replica RPCs run WITHOUT the gateway lock (the session id is already reserved).
+        let cluster = Arc::clone(&shared_state.lock().unwrap().chain.p2p_cluster);
+        let agg_res = cluster.request_vetkd_aggregated_share(
+            session_id,
+            &enforced_scope,
+            &enforced_identity,
+            &signer_set,
+            &vreq.ciphertext,
+            &vreq.transport_public_key,
+        );
         let mut st = shared_state.lock().unwrap();
         match agg_res {
             Ok(agg) => {
@@ -3742,6 +3770,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     http_chall_id,
                     dns_chall_id,
                     token,
+                    caa_checked_unix: 0,
                     http_chall_status: "pending".into(),
                     dns_chall_status: "pending".into(),
                     attestations: Vec::new(),
@@ -3882,9 +3911,24 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "wrong account");
                 return;
             }
+            // Validation runs outside the lock: only a PENDING authorization whose challenge is not
+            // already being processed may start a (single) validation run.
+            let chall_status = if ctype == "dns-01" {
+                &authz.dns_chall_status
+            } else {
+                &authz.http_chall_status
+            };
+            if authz.status != "pending" || chall_status == "processing" {
+                let detail = format!(
+                    "authorization is '{}' and challenge is '{}' (only pending challenges can be validated)",
+                    authz.status, chall_status
+                );
+                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", &detail);
+                return;
+            }
             let ka = format!("{}.{}", authz.token, acct.thumbprint);
             let threshold = st.chain.ica_transcript.threshold;
-            if ctype == "dns-01" {
+            let task = if ctype == "dns-01" {
                 let Some(resolver_addr) = st.config.dns_resolver.clone() else {
                     send_acme_problem(
                         &mut stream,
@@ -3898,7 +3942,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 let expected_txt = URL_SAFE_NO_PAD.encode(Sha256::digest(ka.as_bytes()));
                 ChallengeTask::Dns01 {
                     order_id: authz.order_id,
-                    authz_id: aid,
+                    authz_id: aid.clone(),
                     domain: authz.domain,
                     token: authz.token,
                     resolver_addr,
@@ -3940,7 +3984,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 };
                 ChallengeTask::Http01 {
                     order_id: authz.order_id,
-                    authz_id: aid,
+                    authz_id: aid.clone(),
                     domain: authz.domain,
                     token: authz.token,
                     expected_ka: ka,
@@ -3948,6 +3992,22 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     allow_loopback,
                     threshold,
                 }
+            };
+            if let Some(az) = st.authzs.get_mut(&aid) {
+                if ctype == "dns-01" {
+                    az.dns_chall_status = "processing".into();
+                } else {
+                    az.http_chall_status = "processing".into();
+                }
+            }
+            (task, st.caa_resolver())
+        };
+        let (task, caa_resolver) = task;
+        // RFC 8659 CAA (network-bound, outside the lock): checked before any validator works.
+        let caa_check = |domain: &str| -> Result<(), String> {
+            match &caa_resolver {
+                Some(r) => check_caa_issuance(r, domain, CAA_ISSUER_DOMAIN),
+                None => Ok(()),
             }
         };
 
@@ -3962,19 +4022,19 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 allow_loopback,
                 threshold,
             } => {
-                let atts = shared_state
-                    .lock()
-                    .unwrap()
-                    .chain
-                    .p2p_cluster
-                    .broadcast_verify_http01_mode(
+                // Network-bound (13 validators fetch an attacker-controlled URL): run it WITHOUT
+                // holding the gateway lock so one slow target can not stall every request.
+                let cluster = Arc::clone(&shared_state.lock().unwrap().chain.p2p_cluster);
+                let atts = caa_check(&domain).map(|_| {
+                    cluster.broadcast_verify_http01_mode(
                         &order_id,
                         &domain,
                         &target_addr,
                         &token,
                         &expected_ka,
                         allow_loopback,
-                    );
+                    )
+                });
                 (order_id, authz_id, domain, token, "http-01", threshold, atts)
             }
             ChallengeTask::Dns01 {
@@ -3986,18 +4046,20 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 expected_txt,
                 threshold,
             } => {
-                let atts = shared_state
-                    .lock()
-                    .unwrap()
-                    .chain
-                    .p2p_cluster
-                    .broadcast_verify_dns01(&order_id, &domain, &resolver_addr, &expected_txt);
+                let cluster = Arc::clone(&shared_state.lock().unwrap().chain.p2p_cluster);
+                let atts = caa_check(&domain).map(|_| {
+                    cluster.broadcast_verify_dns01(&order_id, &domain, &resolver_addr, &expected_txt)
+                });
                 (order_id, authz_id, domain, token, "dns-01", threshold, atts)
             }
         };
 
         let mut st = shared_state.lock().unwrap();
-        if attestations.len() < threshold {
+        let (attestations, caa_error) = match attestations {
+            Ok(a) => (a, None),
+            Err(e) => (Vec::new(), Some(e)),
+        };
+        if caa_error.is_some() || attestations.len() < threshold {
             if let Some(az) = st.authzs.get_mut(&authz_id) {
                 az.status = "invalid".into();
                 if ctype_str == "dns-01" {
@@ -4010,6 +4072,10 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 ord.status = "invalid".into();
             }
             st.persist_snapshot();
+            if let Some(e) = caa_error {
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:caa", &e);
+                return;
+            }
             send_acme_problem(
                 &mut stream,
                 &mut st,
@@ -4035,6 +4101,9 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 az.http_chall_status = "valid".into();
             }
             az.attestations = attestations;
+            if caa_resolver.is_some() {
+                az.caa_checked_unix = unix_now_secs();
+            }
         }
         let all_valid = st
             .orders
@@ -4229,11 +4298,22 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         };
 
         // Require overlapping validator quorum across ALL order DNS SANs
+        let caa_enforced = st.caa_resolver().is_some();
+        let now_unix = unix_now_secs();
         let mut common_nodes: Option<BTreeSet<NodeId>> = None;
         for aid in &order.authz_ids {
             let az = &st.authzs[aid];
             if az.status != "valid" {
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:orderNotReady", "incomplete authz");
+                return;
+            }
+            // CA/B BR 3.2.2.8: CAA must have been checked within 8 hours before issuance.
+            if caa_enforced && now_unix.saturating_sub(az.caa_checked_unix) > CAA_MAX_AGE_SECS {
+                let detail = format!(
+                    "CAA check for '{}' is older than 8 hours; create a new order",
+                    az.domain
+                );
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:caa", &detail);
                 return;
             }
             let set: BTreeSet<NodeId> = az.attestations.iter().map(|a| a.node_id).collect();

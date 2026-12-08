@@ -50,6 +50,7 @@ SPONSOR_SECRET = b"qtn-devnet-sponsor-hmac-secret-v4"
 
 HTTP_CHALLENGE_STORE = {}
 DNS_TXT_STORE = {}
+DNS_CAA_STORE = {}  # qname -> [(flags, tag, value)] (RFC 8659)
 
 
 class ChallengeHttpHandler(http.server.BaseHTTPRequestHandler):
@@ -73,7 +74,7 @@ class ChallengeHttpHandler(http.server.BaseHTTPRequestHandler):
 
 
 class MockDnsServer(threading.Thread):
-    """Minimal RFC 1035 UDP DNS TXT server for live multi-node DNS-01 verification."""
+    """Minimal RFC 1035 UDP DNS server (TXT for DNS-01, CAA for RFC 8659) for the live E2E."""
 
     def __init__(self, port: int):
         super().__init__(daemon=True)
@@ -104,17 +105,23 @@ class MockDnsServer(threading.Thread):
                 pos += 1 + ln
             qname = ".".join(labels).lower()
             question = data[12 : pos + 5]
-            txts = DNS_TXT_STORE.get(qname, [])
+            qtype = struct.unpack(">H", data[pos + 1 : pos + 3])[0] if pos + 3 <= len(data) else 0
+            rrs = []
+            if qtype == 16:
+                for txt in DNS_TXT_STORE.get(qname, []):
+                    tb = txt.encode("utf-8")
+                    rrs.append((16, bytes([len(tb)]) + tb))
+            elif qtype == 257:
+                for flags, tag, value in DNS_CAA_STORE.get(qname, []):
+                    rrs.append((257, bytes([flags, len(tag)]) + tag.encode("ascii") + value.encode("ascii")))
             resp = bytearray()
             resp += txid
-            resp += struct.pack(">HHHHH", 0x8180, 1, len(txts), 0, 0)
+            resp += struct.pack(">HHHHH", 0x8180, 1, len(rrs), 0, 0)
             resp += question
-            for txt in txts:
-                tb = txt.encode("utf-8")
+            for rtype, rdata in rrs:
                 resp += b"\xc0\x0c"  # pointer to offset 12
-                resp += struct.pack(">HHIH", 16, 1, 60, 1 + len(tb))
-                resp.append(len(tb))
-                resp += tb
+                resp += struct.pack(">HHIH", rtype, 1, 60, len(rdata))
+                resp += rdata
             try:
                 self.sock.sendto(bytes(resp), peer)
             except OSError:
@@ -398,6 +405,26 @@ def main():
             assert code == 200, body
             nonce = get_header_ci(hdrs, "Replay-Nonce")
             print(f"[6b. 13-Node HTTP-01 OK]         domain={dom:<14} | verified by {json.loads(body)['qtnDacmeVerifiedNodes']}/13 nodes")
+
+        # 6c. RFC 8659 CAA: a domain whose CAA RRset only authorizes another CA is refused.
+        DNS_CAA_STORE["blocked.dmsg.net"] = [(0, "issue", "other-ca.example")]
+        code, hdrs, body = http_req(
+            "POST", directory["newOrder"],
+            sign_jws_pq(acct_sk, directory["newOrder"], nonce, {"identifiers": [{"type": "dns", "value": "blocked.dmsg.net"}]}, kid=acct_kid),
+            "application/jose+json",
+        )
+        assert code == 201, body
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        caa_ord = json.loads(body)
+        code, hdrs, body = http_req("POST", caa_ord["authorizations"][0], sign_jws_pq(acct_sk, caa_ord["authorizations"][0], nonce, None, kid=acct_kid), "application/jose+json")
+        assert code == 200
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        cch = next(c for c in json.loads(body)["challenges"] if c["type"] == "http-01")
+        HTTP_CHALLENGE_STORE[cch["token"]] = f"{cch['token']}.{acct_tp}"
+        code, hdrs, body = http_req("POST", cch["url"], sign_jws_pq(acct_sk, cch["url"], nonce, {"http01Port": HTTP01_PORT}, kid=acct_kid), "application/jose+json")
+        assert code == 403 and json.loads(body)["type"] == "urn:ietf:params:acme:error:caa", body
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        print('[6c. RFC 8659 CAA Guard]         blocked.dmsg.net (issue "other-ca.example") -> 403 caa')
 
         # 7. Negative CSR SAN & Email injection guards
         rogue_sk = mldsa.MLDSA65PrivateKey.generate()

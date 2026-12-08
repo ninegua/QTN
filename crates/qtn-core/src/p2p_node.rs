@@ -654,54 +654,91 @@ fn fetch_http01_token(
     Ok(body.trim().to_string())
 }
 
-fn skip_dns_name(packet: &[u8], mut pos: usize) -> Result<usize, String> {
-    let mut steps = 0usize;
-    while pos < packet.len() {
-        steps += 1;
-        if steps > 128 {
-            return Err("DNS name label limit exceeded".into());
-        }
-        let len = packet[pos];
-        if len == 0 {
-            return Ok(pos + 1);
-        }
-        if (len & 0xC0) == 0xC0 {
-            if pos + 1 >= packet.len() {
-                return Err("truncated DNS compression pointer".into());
-            }
-            return Ok(pos + 2);
-        }
-        if (len & 0xC0) != 0 {
-            return Err("invalid DNS label header bits".into());
-        }
-        let next = pos + 1 + (len as usize);
-        if next > packet.len() {
-            return Err("truncated DNS label".into());
-        }
-        pos = next;
-    }
-    Err("unterminated DNS name".into())
+// =============================================================================
+// Zero-dependency RFC 1035 DNS client (TXT for dns-01, CAA for RFC 8659)
+// =============================================================================
+
+pub const DNS_TYPE_CNAME: u16 = 5;
+pub const DNS_TYPE_TXT: u16 = 16;
+pub const DNS_TYPE_CAA: u16 = 257;
+/// Issuer domain this CA matches in CAA `issue` / `issuewild` properties (also advertised in
+/// the ACME directory `meta.caaIdentities`).
+pub const CAA_ISSUER_DOMAIN: &str = "quantumtrust.network";
+const DNS_TIMEOUT: Duration = Duration::from_secs(3);
+const DNS_MAX_CNAME_CHAIN: usize = 8;
+
+/// One resource record from a DNS answer section (owner names lower-cased, no trailing dot).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsRecord {
+    pub owner: String,
+    pub rtype: u16,
+    pub rdata: Vec<u8>,
+    /// Decompressed target for `CNAME` records.
+    pub cname_target: Option<String>,
 }
 
-/// Zero-dependency RFC 1035 UDP DNS `TXT` record lookup (`QTYPE=16, QCLASS=1`).
-/// Concatenates multi-chunk character-strings inside each TXT RR per RFC 7208 / RFC 8555 §8.4.
-pub fn query_dns_txt_records(resolver_addr: &str, qname: &str) -> Result<Vec<String>, String> {
+/// Parsed DNS response (`rcode` 0 = NOERROR, 3 = NXDOMAIN).
+#[derive(Clone, Debug)]
+pub struct DnsResponse {
+    pub rcode: u8,
+    pub answers: Vec<DnsRecord>,
+}
+
+/// Reads a (possibly compressed) domain name; returns it lower-cased without the trailing dot,
+/// plus the position right after the name in the original byte stream.
+fn read_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), String> {
+    let mut labels: Vec<String> = Vec::new();
+    let mut pos = start;
+    let mut end_pos: Option<usize> = None;
+    let mut jumps = 0usize;
+    let mut total = 0usize;
+    loop {
+        let len = *packet.get(pos).ok_or("unterminated DNS name")? as usize;
+        if len == 0 {
+            let after = end_pos.unwrap_or(pos + 1);
+            return Ok((labels.join("."), after));
+        }
+        if len & 0xC0 == 0xC0 {
+            let lo = *packet.get(pos + 1).ok_or("truncated DNS compression pointer")? as usize;
+            if end_pos.is_none() {
+                end_pos = Some(pos + 2);
+            }
+            jumps += 1;
+            if jumps > 32 {
+                return Err("DNS compression pointer loop".into());
+            }
+            let target = ((len & 0x3F) << 8) | lo;
+            if target >= pos {
+                return Err("forward DNS compression pointer".into());
+            }
+            pos = target;
+            continue;
+        }
+        if len & 0xC0 != 0 {
+            return Err("invalid DNS label header bits".into());
+        }
+        let label = packet
+            .get(pos + 1..pos + 1 + len)
+            .ok_or("truncated DNS label")?;
+        total += len + 1;
+        if total > 255 {
+            return Err("DNS name too long".into());
+        }
+        labels.push(String::from_utf8_lossy(label).to_ascii_lowercase());
+        pos += 1 + len;
+    }
+}
+
+fn build_dns_query(txid: u16, qname: &str, qtype: u16) -> Result<Vec<u8>, String> {
     let clean = qname.trim_end_matches('.');
     if clean.is_empty() || clean.len() > 253 {
         return Err("invalid DNS qname length".into());
     }
-    let txid: u16 = {
-        let mut b = [0u8; 2];
-        rand::RngExt::fill(&mut os_seeded_rng(), &mut b);
-        u16::from_be_bytes(b)
-    };
-    let mut query = Vec::with_capacity(64);
+    let mut query = Vec::with_capacity(32 + clean.len());
     query.extend_from_slice(&txid.to_be_bytes());
     query.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1 standard query
     query.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
-    query.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT=0
-    query.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT=0
-    query.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT=0
+    query.extend_from_slice(&[0, 0, 0, 0, 0, 0]); // AN/NS/AR = 0
     for label in clean.split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(format!("invalid DNS label '{}'", label));
@@ -710,30 +747,19 @@ pub fn query_dns_txt_records(resolver_addr: &str, qname: &str) -> Result<Vec<Str
         query.extend_from_slice(label.as_bytes());
     }
     query.push(0x00);
-    query.extend_from_slice(&16u16.to_be_bytes()); // QTYPE = TXT
+    query.extend_from_slice(&qtype.to_be_bytes());
     query.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Ok(query)
+}
 
-    let resolver: SocketAddr = resolver_addr
-        .parse()
-        .map_err(|e: std::net::AddrParseError| format!("bad DNS resolver address: {}", e))?;
-    let bind_local = if resolver.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    let sock = UdpSocket::bind(bind_local).map_err(|e| format!("UDP bind failed: {}", e))?;
-    sock.set_read_timeout(Some(Duration::from_secs(3)))
-        .map_err(|e| e.to_string())?;
-    sock.set_write_timeout(Some(Duration::from_secs(3)))
-        .map_err(|e| e.to_string())?;
-    sock.send_to(&query, resolver)
-        .map_err(|e| format!("DNS send failed: {}", e))?;
-
-    let mut buf = [0u8; 4096];
-    let (n, _) = sock
-        .recv_from(&mut buf)
-        .map_err(|e| format!("DNS recv timeout/error: {}", e))?;
-    let resp = &buf[..n];
+/// Parses a response and checks that it answers EXACTLY our question (`txid`, QR bit, opcode,
+/// one echoed question with the same name/type/class). Returns `(truncated, response)`.
+fn parse_dns_response(
+    resp: &[u8],
+    txid: u16,
+    qname: &str,
+    qtype: u16,
+) -> Result<(bool, DnsResponse), String> {
     if resp.len() < 12 {
         return Err("truncated DNS header".into());
     }
@@ -741,58 +767,295 @@ pub fn query_dns_txt_records(resolver_addr: &str, qname: &str) -> Result<Vec<Str
         return Err("DNS transaction ID mismatch".into());
     }
     let flags = u16::from_be_bytes([resp[2], resp[3]]);
-    if (flags & 0x8000) == 0 {
-        return Err("DNS packet is not a response".into());
+    if flags & 0x8000 == 0 || (flags >> 11) & 0x0F != 0 {
+        return Err("DNS packet is not a standard-query response".into());
     }
-    let rcode = flags & 0x000F;
-    if rcode != 0 {
-        return Err(format!("DNS resolver returned RCODE {}", rcode));
-    }
-    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let truncated = flags & 0x0200 != 0;
+    let rcode = (flags & 0x000F) as u8;
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]);
     let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
-
-    let mut pos = 12usize;
-    for _ in 0..qdcount {
-        pos = skip_dns_name(resp, pos)?;
-        if pos + 4 > resp.len() {
-            return Err("truncated DNS question".into());
-        }
-        pos += 4;
+    if qdcount != 1 {
+        return Err("DNS response must echo exactly one question".into());
     }
+    let (echo_name, mut pos) = read_dns_name(resp, 12)?;
+    let q = resp.get(pos..pos + 4).ok_or("truncated DNS question")?;
+    if echo_name != qname.trim_end_matches('.').to_ascii_lowercase()
+        || u16::from_be_bytes([q[0], q[1]]) != qtype
+        || u16::from_be_bytes([q[2], q[3]]) != 1
+    {
+        return Err("DNS response question does not match the query".into());
+    }
+    pos += 4;
+    let mut answers = Vec::new();
+    if !truncated {
+        for _ in 0..ancount {
+            let (owner, p) = read_dns_name(resp, pos)?;
+            let hdr = resp.get(p..p + 10).ok_or("truncated DNS answer header")?;
+            let rtype = u16::from_be_bytes([hdr[0], hdr[1]]);
+            let rclass = u16::from_be_bytes([hdr[2], hdr[3]]);
+            let rdlen = u16::from_be_bytes([hdr[8], hdr[9]]) as usize;
+            let rstart = p + 10;
+            let rdata = resp
+                .get(rstart..rstart + rdlen)
+                .ok_or("truncated DNS answer RDATA")?;
+            if rclass == 1 {
+                let cname_target = if rtype == DNS_TYPE_CNAME {
+                    Some(read_dns_name(resp, rstart)?.0)
+                } else {
+                    None
+                };
+                answers.push(DnsRecord {
+                    owner,
+                    rtype,
+                    rdata: rdata.to_vec(),
+                    cname_target,
+                });
+            }
+            pos = rstart + rdlen;
+        }
+    }
+    Ok((truncated, DnsResponse { rcode, answers }))
+}
 
+fn dns_query_tcp(resolver: SocketAddr, query: &[u8]) -> Result<Vec<u8>, String> {
+    let mut stream = TcpStream::connect_timeout(&resolver, DNS_TIMEOUT)
+        .map_err(|e| format!("DNS TCP connect failed: {}", e))?;
+    stream.set_read_timeout(Some(DNS_TIMEOUT)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(DNS_TIMEOUT)).map_err(|e| e.to_string())?;
+    let mut framed = Vec::with_capacity(query.len() + 2);
+    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    framed.extend_from_slice(query);
+    stream.write_all(&framed).map_err(|e| format!("DNS TCP send failed: {}", e))?;
+    let mut len_buf = [0u8; 2];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| format!("DNS TCP recv failed: {}", e))?;
+    let mut resp = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+    stream
+        .read_exact(&mut resp)
+        .map_err(|e| format!("DNS TCP recv failed: {}", e))?;
+    Ok(resp)
+}
+
+/// Hardened RFC 1035 stub query: random txid + ephemeral port on a CONNECTED UDP socket (only the
+/// resolver's address is accepted), echoed-question check, ignores forged/stray datagrams until
+/// the deadline, and retries over TCP when the response is truncated (TC bit).
+/// NXDOMAIN is returned as `rcode = 3` with no answers; other non-zero RCODEs are errors.
+pub fn dns_query(resolver_addr: &str, qname: &str, qtype: u16) -> Result<DnsResponse, String> {
+    let resolver: SocketAddr = resolver_addr
+        .parse()
+        .map_err(|e: std::net::AddrParseError| format!("bad DNS resolver address: {}", e))?;
+    let txid: u16 = {
+        let mut b = [0u8; 2];
+        rand::RngExt::fill(&mut os_seeded_rng(), &mut b);
+        u16::from_be_bytes(b)
+    };
+    let query = build_dns_query(txid, qname, qtype)?;
+    let bind_local = if resolver.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" };
+    let sock = UdpSocket::bind(bind_local).map_err(|e| format!("UDP bind failed: {}", e))?;
+    sock.connect(resolver)
+        .map_err(|e| format!("UDP connect failed: {}", e))?;
+    sock.set_write_timeout(Some(DNS_TIMEOUT)).map_err(|e| e.to_string())?;
+    sock.send(&query).map_err(|e| format!("DNS send failed: {}", e))?;
+    let deadline = std::time::Instant::now() + DNS_TIMEOUT;
+    let mut buf = [0u8; 4096];
+    let (truncated, parsed) = loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!("DNS timeout querying {} type {}", qname, qtype));
+        }
+        sock.set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+        let (n, from) = match sock.recv_from(&mut buf) {
+            Ok(v) => v,
+            Err(e) => return Err(format!("DNS recv timeout/error: {}", e)),
+        };
+        if from != resolver {
+            continue; // defense in depth (connected sockets already filter by peer)
+        }
+        match parse_dns_response(&buf[..n], txid, qname, qtype) {
+            Ok(v) => break v,
+            Err(_) => continue, // forged / stray datagram: keep waiting for the real answer
+        }
+    };
+    let parsed = if truncated {
+        let resp = dns_query_tcp(resolver, &query)?;
+        let (_, full) = parse_dns_response(&resp, txid, qname, qtype)?;
+        full
+    } else {
+        parsed
+    };
+    match parsed.rcode {
+        0 | 3 => Ok(DnsResponse {
+            rcode: parsed.rcode,
+            answers: if parsed.rcode == 3 { Vec::new() } else { parsed.answers },
+        }),
+        rc => Err(format!("DNS resolver returned RCODE {} for {}", rc, qname)),
+    }
+}
+
+/// Owner names that answer for `qname`: `qname` plus its CNAME chain inside the response.
+fn dns_answer_owners(qname: &str, answers: &[DnsRecord]) -> Vec<String> {
+    let mut owners = vec![qname.trim_end_matches('.').to_ascii_lowercase()];
+    for _ in 0..DNS_MAX_CNAME_CHAIN {
+        let last = owners.last().cloned().unwrap_or_default();
+        match answers
+            .iter()
+            .find(|r| r.rtype == DNS_TYPE_CNAME && r.owner == last)
+            .and_then(|r| r.cname_target.clone())
+        {
+            Some(t) if !owners.contains(&t) => owners.push(t),
+            _ => break,
+        }
+    }
+    owners
+}
+
+/// Records of `rtype` that answer `qname` (directly or via its CNAME chain).
+fn relevant_records(qname: &str, rtype: u16, answers: &[DnsRecord]) -> Vec<DnsRecord> {
+    let owners = dns_answer_owners(qname, answers);
+    answers
+        .iter()
+        .filter(|r| r.rtype == rtype && owners.contains(&r.owner))
+        .cloned()
+        .collect()
+}
+
+/// RFC 1035 `TXT` lookup for `dns-01` (RFC 8555 §8.4): multi-chunk character-strings inside each
+/// TXT RR are concatenated; only records owned by `qname` (or its CNAME chain) count.
+pub fn query_dns_txt_records(resolver_addr: &str, qname: &str) -> Result<Vec<String>, String> {
+    let resp = dns_query(resolver_addr, qname, DNS_TYPE_TXT)?;
     let mut out = Vec::new();
-    for _ in 0..ancount {
-        pos = skip_dns_name(resp, pos)?;
-        if pos + 10 > resp.len() {
-            return Err("truncated DNS answer header".into());
+    for rec in relevant_records(qname, DNS_TYPE_TXT, &resp.answers) {
+        let rdata = &rec.rdata;
+        let mut rpos = 0usize;
+        let mut joined = Vec::new();
+        while rpos < rdata.len() {
+            let slen = rdata[rpos] as usize;
+            rpos += 1;
+            let chunk = rdata
+                .get(rpos..rpos + slen)
+                .ok_or("truncated DNS TXT character-string")?;
+            joined.extend_from_slice(chunk);
+            rpos += slen;
         }
-        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
-        let rclass = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]);
-        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
-        pos += 10;
-        if pos + rdlen > resp.len() {
-            return Err("truncated DNS answer RDATA".into());
+        if let Ok(txt) = String::from_utf8(joined) {
+            out.push(txt);
         }
-        if rtype == 16 && rclass == 1 {
-            let rdata = &resp[pos..pos + rdlen];
-            let mut rpos = 0usize;
-            let mut joined = Vec::new();
-            while rpos < rdata.len() {
-                let slen = rdata[rpos] as usize;
-                rpos += 1;
-                if rpos + slen > rdata.len() {
-                    return Err("truncated DNS TXT character-string".into());
-                }
-                joined.extend_from_slice(&rdata[rpos..rpos + slen]);
-                rpos += slen;
-            }
-            if let Ok(txt) = String::from_utf8(joined) {
-                out.push(txt);
-            }
-        }
-        pos += rdlen;
     }
     Ok(out)
+}
+
+/// One parsed CAA property (RFC 8659 §4.1).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CaaProperty {
+    pub critical: bool,
+    pub tag: String,
+    pub value: String,
+}
+
+fn parse_caa_rdata(rdata: &[u8]) -> Result<CaaProperty, String> {
+    let flags = *rdata.first().ok_or("empty CAA RDATA")?;
+    let tag_len = *rdata.get(1).ok_or("truncated CAA RDATA")? as usize;
+    if tag_len == 0 || tag_len > 15 {
+        return Err("invalid CAA tag length".into());
+    }
+    let tag = rdata.get(2..2 + tag_len).ok_or("truncated CAA tag")?;
+    if !tag.iter().all(u8::is_ascii_alphanumeric) {
+        return Err("invalid CAA tag".into());
+    }
+    Ok(CaaProperty {
+        critical: flags & 0x80 != 0,
+        tag: String::from_utf8_lossy(tag).to_ascii_lowercase(),
+        value: String::from_utf8_lossy(&rdata[2 + tag_len..]).into_owned(),
+    })
+}
+
+/// Applies RFC 8659 §4.2/§4.3 to the relevant CAA RRset of a domain.
+pub fn evaluate_caa_rrset(
+    props: &[CaaProperty],
+    wildcard: bool,
+    issuer_domain: &str,
+) -> Result<(), String> {
+    if let Some(p) = props
+        .iter()
+        .find(|p| p.critical && !matches!(p.tag.as_str(), "issue" | "issuewild" | "iodef"))
+    {
+        return Err(format!(
+            "CAA_FORBIDDEN: unknown critical CAA property '{}'",
+            p.tag
+        ));
+    }
+    let issuewild: Vec<&CaaProperty> = props.iter().filter(|p| p.tag == "issuewild").collect();
+    let issue: Vec<&CaaProperty> = props.iter().filter(|p| p.tag == "issue").collect();
+    let relevant = if wildcard && !issuewild.is_empty() {
+        issuewild
+    } else {
+        issue
+    };
+    if relevant.is_empty() {
+        return Ok(()); // only iodef / unrecognized non-critical properties: unrestricted
+    }
+    let permitted = relevant.iter().any(|p| {
+        let issuer = p.value.split(';').next().unwrap_or_default().trim();
+        issuer.eq_ignore_ascii_case(issuer_domain)
+    });
+    if permitted {
+        Ok(())
+    } else {
+        Err(format!(
+            "CAA_FORBIDDEN: CAA records do not authorize '{}' to issue{}",
+            issuer_domain,
+            if wildcard { " wildcard certificates" } else { "" }
+        ))
+    }
+}
+
+/// RFC 8659 CAA check for `domain` (`*.example.com` checks `issuewild` at `example.com`): climbs
+/// from the name towards (but excluding) the root, evaluating the first non-empty CAA RRset.
+/// Lookup failures (timeouts, SERVFAIL, malformed answers) DENY issuance (fail closed).
+pub fn check_caa_issuance(
+    resolver_addr: &str,
+    domain: &str,
+    issuer_domain: &str,
+) -> Result<(), String> {
+    let (base, wildcard) = match domain.strip_prefix("*.") {
+        Some(b) => (b, true),
+        None => (domain, false),
+    };
+    let base = base.trim_end_matches('.').to_ascii_lowercase();
+    if !is_safe_dns_name(&base) {
+        return Err(format!("CAA check rejected: invalid domain '{}'", domain));
+    }
+    let mut name = base.as_str();
+    loop {
+        let resp = dns_query(resolver_addr, name, DNS_TYPE_CAA)
+            .map_err(|e| format!("CAA_LOOKUP_FAILED for '{}': {}", name, e))?;
+        let props: Vec<CaaProperty> = relevant_records(name, DNS_TYPE_CAA, &resp.answers)
+            .iter()
+            .map(|r| parse_caa_rdata(&r.rdata))
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("CAA_LOOKUP_FAILED for '{}': {}", name, e))?;
+        if !props.is_empty() {
+            return evaluate_caa_rrset(&props, wildcard, issuer_domain);
+        }
+        match name.split_once('.') {
+            Some((_, parent)) if !parent.is_empty() => name = parent,
+            _ => return Ok(()), // no CAA anywhere up the tree: issuance unrestricted
+        }
+    }
+}
+
+/// First `nameserver` from `/etc/resolv.conf` as `ip:53` (used for CAA when no `--dns-resolver`).
+pub fn system_dns_resolver() -> Option<String> {
+    let conf = std::fs::read_to_string("/etc/resolv.conf").ok()?;
+    conf.lines().find_map(|line| {
+        let mut it = line.split_whitespace();
+        if it.next()? != "nameserver" {
+            return None;
+        }
+        let ip: IpAddr = it.next()?.split('%').next()?.parse().ok()?;
+        Some(SocketAddr::new(ip, 53).to_string())
+    })
 }
 
 fn load_wal_tombstones(path: &PathBuf) -> (BTreeSet<u64>, BTreeSet<u64>) {
@@ -825,6 +1088,50 @@ fn append_wal_tombstone(path: &PathBuf, entry: &str) -> Result<(), String> {
         .map_err(|e| format!("WAL fsync failed: {}", e))
 }
 
+/// Coordinator RPC nonces more than this far below the highest accepted nonce are rejected as
+/// stale, so each replica remembers a BOUNDED set of recent nonces (the coordinator allocates
+/// them monotonically; parallel broadcasts may arrive slightly out of order).
+pub const RPC_NONCE_REPLAY_WINDOW: u64 = 1 << 16;
+
+/// Bounded anti-replay window for authenticated coordinator RPCs.
+#[derive(Default)]
+pub struct RpcNonceWindow {
+    max_accepted: u64,
+    recent: BTreeSet<u64>,
+}
+
+impl RpcNonceWindow {
+    pub fn check(&self, nonce: u64) -> Result<(), &'static str> {
+        if nonce.saturating_add(RPC_NONCE_REPLAY_WINDOW) <= self.max_accepted {
+            return Err("RPC_AUTH_REJECTED: stale rpc_nonce outside the replay window");
+        }
+        if self.recent.contains(&nonce) {
+            return Err("RPC_AUTH_REJECTED: replayed rpc_nonce");
+        }
+        Ok(())
+    }
+
+    /// Records an AUTHENTICATED nonce and forgets nonces that fell out of the window.
+    pub fn record(&mut self, nonce: u64) {
+        self.recent.insert(nonce);
+        if nonce > self.max_accepted {
+            self.max_accepted = nonce;
+            let floor = nonce.saturating_sub(RPC_NONCE_REPLAY_WINDOW);
+            while self.recent.first().is_some_and(|&n| n < floor) {
+                self.recent.pop_first();
+            }
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.recent.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.recent.is_empty()
+    }
+}
+
 struct ReplicaVault {
     transcript: PqKeyTranscript,
     replica_state: ReplicaState,
@@ -835,7 +1142,7 @@ struct ReplicaVault {
     nonce_vault: BTreeMap<u64, ReplicaNonceBundleShare>,
     consumed_bundle_ids: BTreeSet<u64>,
     consumed_vetkd_sessions: BTreeSet<u64>,
-    seen_rpc_nonces: BTreeSet<u64>,
+    rpc_nonces: RpcNonceWindow,
     tombstone_wal_path: Option<PathBuf>,
     rng: ChaCha20Rng,
 }
@@ -913,7 +1220,7 @@ pub fn spawn_replica_tcp_daemon_on(
         nonce_vault: BTreeMap::new(),
         consumed_bundle_ids,
         consumed_vetkd_sessions,
-        seen_rpc_nonces: BTreeSet::new(),
+        rpc_nonces: RpcNonceWindow::default(),
         tombstone_wal_path,
         rng: os_seeded_rng(),
     }));
@@ -944,16 +1251,13 @@ pub fn spawn_replica_tcp_daemon_on(
                         Ok(g) => g,
                         Err(_) => return,
                     };
-                    if v.seen_rpc_nonces.contains(&env.rpc_nonce) {
-                        let _ = send_frame(
-                            &mut stream,
-                            &P2pRpcResponse::Error("RPC_AUTH_REJECTED: replayed rpc_nonce".into()),
-                        );
+                    if let Err(e) = v.rpc_nonces.check(env.rpc_nonce) {
+                        let _ = send_frame(&mut stream, &P2pRpcResponse::Error(e.into()));
                         return;
                     }
                     match env.verify(&v.coordinator_pk_bytes) {
                         Ok(r) => {
-                            v.seen_rpc_nonces.insert(env.rpc_nonce);
+                            v.rpc_nonces.record(env.rpc_nonce);
                             r
                         }
                         Err(e) => {
@@ -1302,16 +1606,6 @@ impl NetworkedP2pCluster {
             node_auth_pks,
             coordinator_sk_bytes,
             next_rpc_nonce: AtomicU64::new(1),
-        }
-    }
-
-    pub fn take_out(&mut self) -> Self {
-        let next = self.next_rpc_nonce.load(Ordering::Acquire);
-        Self {
-            node_addrs: std::mem::take(&mut self.node_addrs),
-            node_auth_pks: std::mem::take(&mut self.node_auth_pks),
-            coordinator_sk_bytes: self.coordinator_sk_bytes,
-            next_rpc_nonce: AtomicU64::new(next),
         }
     }
 

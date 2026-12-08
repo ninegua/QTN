@@ -2146,6 +2146,265 @@ mod tests {
         assert_eq!(records, vec![expected_txt.to_string()]);
     }
 
+    /// Mock recursive resolver (UDP + TCP on the same port) for the hardened DNS client.
+    fn spawn_mock_dns(
+        zone: BTreeMap<(String, u16), Vec<(String, u16, Vec<u8>)>>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> std::net::SocketAddr {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, UdpSocket};
+        use std::sync::atomic::Ordering;
+        fn wire_name(name: &str) -> Vec<u8> {
+            let mut out = Vec::new();
+            for l in name.split('.') {
+                out.push(l.len() as u8);
+                out.extend_from_slice(l.as_bytes());
+            }
+            out.push(0);
+            out
+        }
+        fn parse_q(q: &[u8]) -> (String, u16, usize) {
+            let mut pos = 12;
+            let mut labels = Vec::new();
+            while q[pos] != 0 {
+                let l = q[pos] as usize;
+                labels.push(String::from_utf8_lossy(&q[pos + 1..pos + 1 + l]).to_string());
+                pos += 1 + l;
+            }
+            let qtype = u16::from_be_bytes([q[pos + 1], q[pos + 2]]);
+            (labels.join("."), qtype, pos + 5)
+        }
+        let answer = move |q: &[u8], zone: &BTreeMap<(String, u16), Vec<(String, u16, Vec<u8>)>>, tcp: bool| -> Vec<Vec<u8>> {
+            let (qname, qtype, qend) = parse_q(q);
+            let mk = |txid: &[u8], flags: u16, question: &[u8], rrs: &[(String, u16, Vec<u8>)]| {
+                let mut r = Vec::new();
+                r.extend_from_slice(txid);
+                r.extend_from_slice(&flags.to_be_bytes());
+                r.extend_from_slice(&1u16.to_be_bytes());
+                r.extend_from_slice(&(rrs.len() as u16).to_be_bytes());
+                r.extend_from_slice(&[0, 0, 0, 0]);
+                r.extend_from_slice(question);
+                for (owner, t, rdata) in rrs {
+                    r.extend_from_slice(&wire_name(owner));
+                    r.extend_from_slice(&t.to_be_bytes());
+                    r.extend_from_slice(&1u16.to_be_bytes());
+                    r.extend_from_slice(&60u32.to_be_bytes());
+                    r.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    r.extend_from_slice(rdata);
+                }
+                r
+            };
+            let question = &q[12..qend];
+            let rrs = zone.get(&(qname.clone(), qtype)).cloned().unwrap_or_default();
+            if qname == "fail.test" {
+                return vec![mk(&q[0..2], 0x8182, question, &[])]; // SERVFAIL
+            }
+            if qname == "big.test" && !tcp {
+                return vec![mk(&q[0..2], 0x8380, question, &[])]; // TC=1, no answers
+            }
+            let mut out = Vec::new();
+            if qname == "spoof.test" {
+                let forged = vec![(qname.clone(), 16u16, b"\x04evil".to_vec())];
+                let bad_id = [q[0] ^ 0xFF, q[1]];
+                out.push(mk(&bad_id, 0x8180, question, &forged)); // wrong txid
+                out.push(mk(&q[0..2], 0x8180, &[wire_name("other.test"), vec![0, 16, 0, 1]].concat(), &forged)); // wrong question
+            }
+            out.push(mk(&q[0..2], 0x8180, question, &rrs));
+            out
+        };
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = udp.local_addr().unwrap();
+        let tcp = TcpListener::bind(addr).unwrap();
+        udp.set_read_timeout(Some(std::time::Duration::from_millis(100))).unwrap();
+        tcp.set_nonblocking(true).unwrap();
+        let (zone_u, stop_u) = (zone.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 1024];
+            while !stop_u.load(Ordering::SeqCst) {
+                if let Ok((n, peer)) = udp.recv_from(&mut buf) {
+                    for r in answer(&buf[..n], &zone_u, false) {
+                        let _ = udp.send_to(&r, peer);
+                    }
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                match tcp.accept() {
+                    Ok((mut c, _)) => {
+                        c.set_nonblocking(false).unwrap();
+                        let mut lb = [0u8; 2];
+                        if c.read_exact(&mut lb).is_err() {
+                            continue;
+                        }
+                        let mut q = vec![0u8; u16::from_be_bytes(lb) as usize];
+                        if c.read_exact(&mut q).is_err() {
+                            continue;
+                        }
+                        let r = answer(&q, &zone, true).pop().unwrap();
+                        let _ = c.write_all(&[(r.len() as u16).to_be_bytes().to_vec(), r].concat());
+                    }
+                    Err(_) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                }
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn test_dns_hardening_cname_tc_fallback_and_rfc8659_caa() {
+        use crate::p2p_node::{
+            check_caa_issuance, evaluate_caa_rrset, query_dns_txt_records, CaaProperty,
+            CAA_ISSUER_DOMAIN, DNS_TYPE_CAA, DNS_TYPE_CNAME, DNS_TYPE_TXT,
+        };
+        let txt = |s: &str| [vec![s.len() as u8], s.as_bytes().to_vec()].concat();
+        let caa = |flags: u8, tag: &str, value: &str| {
+            [vec![flags, tag.len() as u8], tag.as_bytes().to_vec(), value.as_bytes().to_vec()].concat()
+        };
+        let cname = |target: &str| {
+            let mut out = Vec::new();
+            for l in target.split('.') {
+                out.push(l.len() as u8);
+                out.extend_from_slice(l.as_bytes());
+            }
+            out.push(0);
+            out
+        };
+        let mut zone: BTreeMap<(String, u16), Vec<(String, u16, Vec<u8>)>> = BTreeMap::new();
+        zone.insert(
+            ("_acme-challenge.cname.test".into(), DNS_TYPE_TXT),
+            vec![
+                ("_acme-challenge.cname.test".into(), DNS_TYPE_CNAME, cname("target.test")),
+                ("target.test".into(), DNS_TYPE_TXT, txt("good")),
+                ("unrelated.test".into(), DNS_TYPE_TXT, txt("injected")),
+            ],
+        );
+        zone.insert(("spoof.test".into(), DNS_TYPE_TXT), vec![("spoof.test".into(), DNS_TYPE_TXT, txt("genuine"))]);
+        zone.insert(("big.test".into(), DNS_TYPE_TXT), vec![("big.test".into(), DNS_TYPE_TXT, txt("via-tcp"))]);
+        zone.insert(("caa.test".into(), DNS_TYPE_CAA), vec![("caa.test".into(), DNS_TYPE_CAA, caa(0, "issue", "quantumtrust.network; account=1"))]);
+        zone.insert(("deny.test".into(), DNS_TYPE_CAA), vec![("deny.test".into(), DNS_TYPE_CAA, caa(0, "issue", "other-ca.example"))]);
+        zone.insert(
+            ("wild.test".into(), DNS_TYPE_CAA),
+            vec![
+                ("wild.test".into(), DNS_TYPE_CAA, caa(0, "issue", "quantumtrust.network")),
+                ("wild.test".into(), DNS_TYPE_CAA, caa(0, "issuewild", ";")),
+            ],
+        );
+        zone.insert(("crit.test".into(), DNS_TYPE_CAA), vec![("crit.test".into(), DNS_TYPE_CAA, caa(128, "tbs", "x"))]);
+        zone.insert(("iodef.test".into(), DNS_TYPE_CAA), vec![("iodef.test".into(), DNS_TYPE_CAA, caa(0, "iodef", "mailto:sec@iodef.test"))]);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let r = spawn_mock_dns(zone, stop.clone()).to_string();
+
+        // CNAME chain is followed; records owned by unrelated names are ignored.
+        assert_eq!(query_dns_txt_records(&r, "_acme-challenge.cname.test").unwrap(), vec!["good"]);
+        // Forged datagrams (wrong txid, wrong echoed question) are skipped, not trusted.
+        assert_eq!(query_dns_txt_records(&r, "spoof.test").unwrap(), vec!["genuine"]);
+        // Truncated UDP answers are retried over TCP.
+        assert_eq!(query_dns_txt_records(&r, "big.test").unwrap(), vec!["via-tcp"]);
+        // RFC 8659: tree climbing, issue / issuewild, critical flags, fail-closed lookups.
+        check_caa_issuance(&r, "www.caa.test", CAA_ISSUER_DOMAIN).unwrap();
+        check_caa_issuance(&r, "none.test", CAA_ISSUER_DOMAIN).unwrap();
+        check_caa_issuance(&r, "iodef.test", CAA_ISSUER_DOMAIN).unwrap();
+        check_caa_issuance(&r, "wild.test", CAA_ISSUER_DOMAIN).unwrap();
+        for (dom, what) in [
+            ("deny.test", "CAA_FORBIDDEN"),
+            ("a.b.deny.test", "CAA_FORBIDDEN"),
+            ("*.wild.test", "CAA_FORBIDDEN"),
+            ("crit.test", "CAA_FORBIDDEN"),
+            ("fail.test", "CAA_LOOKUP_FAILED"),
+        ] {
+            let err = check_caa_issuance(&r, dom, CAA_ISSUER_DOMAIN).unwrap_err();
+            assert!(err.contains(what), "{dom}: {err}");
+        }
+        assert!(check_caa_issuance("", "x.test", CAA_ISSUER_DOMAIN)
+            .unwrap_err()
+            .contains("CAA_LOOKUP_FAILED"));
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let prop = |tag: &str, value: &str| CaaProperty {
+            critical: false,
+            tag: tag.into(),
+            value: value.into(),
+        };
+        assert!(evaluate_caa_rrset(&[prop("issue", "QuantumTrust.Network")], false, CAA_ISSUER_DOMAIN).is_ok());
+        assert!(evaluate_caa_rrset(&[prop("issue", ";")], false, CAA_ISSUER_DOMAIN).is_err());
+        assert!(evaluate_caa_rrset(&[prop("issuewild", "other.example")], false, CAA_ISSUER_DOMAIN).is_ok());
+        assert!(evaluate_caa_rrset(&[prop("issue", "quantumtrust.network")], true, CAA_ISSUER_DOMAIN).is_ok());
+    }
+
+    #[test]
+    fn test_bounded_state_replay_window_retention_caps_and_checked_slashing() {
+        use crate::chain_kernel::{MAX_COMPLETED_RECEIPTS, MAX_FULL_BLOCKS_IN_MEMORY};
+        use crate::p2p_node::{RpcNonceWindow, RPC_NONCE_REPLAY_WINDOW};
+        // 1. Replica RPC nonces: replay + stale rejection with a bounded memory footprint.
+        let mut w = RpcNonceWindow::default();
+        for n in 1..=(RPC_NONCE_REPLAY_WINDOW + 5_000) {
+            w.check(n).unwrap();
+            w.record(n);
+        }
+        assert!(w.len() as u64 <= RPC_NONCE_REPLAY_WINDOW + 1);
+        assert!(w.check(RPC_NONCE_REPLAY_WINDOW + 5_000).unwrap_err().contains("replayed"));
+        assert!(w.check(10).unwrap_err().contains("stale"));
+        // Slightly out-of-order (parallel broadcast) nonces inside the window are still fine.
+        let mut w2 = RpcNonceWindow::default();
+        for n in [5u64, 3, 4, 1, 2] {
+            w2.check(n).unwrap();
+            w2.record(n);
+        }
+        assert!(w2.check(3).is_err());
+
+        // 2. In-memory full-block history is capped; the hash chain still links every block.
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let val = AccountId::GATEWAY_PROPOSER;
+        let mut prev = None;
+        for _ in 0..(MAX_FULL_BLOCKS_IN_MEMORY + 8) {
+            let blk = chain.produce_and_finalize_block(val, vec![]).unwrap();
+            if let Some(p) = prev {
+                assert_eq!(blk.prev_block_hash, p);
+            }
+            prev = Some(blk.header_hash());
+        }
+        assert_eq!(chain.finalized_chain.len(), MAX_FULL_BLOCKS_IN_MEMORY);
+        assert!(chain.block_summaries.len() > MAX_FULL_BLOCKS_IN_MEMORY);
+        assert_eq!(chain.finalized_chain.last().unwrap().header_hash(), prev.unwrap());
+        const { assert!(MAX_COMPLETED_RECEIPTS >= 1_024) };
+
+        // 3. Slashing is checked and atomic: an over-slash changes nothing.
+        let mut rng = ChaCha20Rng::seed_from_u64(73_004);
+        let (pk, _) = keygen_ml_dsa_65(&mut rng);
+        let pk_bytes = pk.into_bytes();
+        let v = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
+        chain
+            .register_derived_account(
+                v,
+                PasskeyCredential {
+                    cred_id: "s1".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: pk_bytes.to_vec().into(),
+                },
+                0,
+                true,
+                10 * MICRO_QTN,
+                0,
+            )
+            .unwrap();
+        let supply0 = chain.total_liquid_and_locked_supply_uqtn;
+        let ins0 = chain.accounts[&chain.insurance_pool_account].liquid_uqtn;
+        assert!(chain.slash_validator(v, 10 * MICRO_QTN + 1).is_err());
+        assert_eq!(chain.total_liquid_and_locked_supply_uqtn, supply0);
+        assert_eq!(chain.accounts[&v].locked_bond_uqtn, 10 * MICRO_QTN);
+        let (burned, to_ins) = chain.slash_validator(v, 3 * MICRO_QTN + 1).unwrap();
+        assert_eq!(burned + to_ins, 3 * MICRO_QTN + 1);
+        assert_eq!(chain.total_liquid_and_locked_supply_uqtn, supply0 - burned);
+        assert_eq!(chain.accounts[&chain.insurance_pool_account].liquid_uqtn, ins0 + to_ins);
+        let sum_all: u64 = chain
+            .accounts
+            .values()
+            .map(|a| a.liquid_uqtn + a.locked_bond_uqtn + a.delegated_uqtn + a.unbonding_uqtn)
+            .sum();
+        assert_eq!(sum_all, chain.total_liquid_and_locked_supply_uqtn);
+    }
+
     #[test]
     fn test_presig_pool_auto_replenishment() {
         let (mut chain, _) = boot_test_sovereign_chain();
@@ -3521,6 +3780,7 @@ mod tests {
                     verified_key_auth: "tok.thumb".into(),
                     node_sig_hex: hex::encode(vec![0x5Au8; SIG_BYTES]),
                 }],
+                caa_checked_unix: 1_765_000_000,
             }],
             chall_to_authz: vec![
                 ("ch-1".into(), ("authz-1".into(), "http-01".into())),
