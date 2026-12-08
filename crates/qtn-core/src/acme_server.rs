@@ -32,8 +32,9 @@
 //!    `POST /chain/faucet` (devnet-only), `/pki/iccsa/revoke`, `/pki/iccsa/rotate`, `/metrics`.
 
 use crate::account_id::{canonicalize_public_key_bytes, parse_u128_nonce_str};
+use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
 use crate::chain_kernel::{
-    bind_identity, block_base_emission_uqtn, derive_account_id, supersede_identity_record, validate_vetkd_identity_suffix,
+    bind_identity, block_base_emission_uqtn, compute_accounts_root, derive_account_id, supersede_identity_record, validate_vetkd_identity_suffix,
     validate_vetkd_request, AccountId, ChainLedgerSnapshot, CosePasskeyAlg,
     FaucetAccountOpening, GatewayFeeReceipt, PasskeyCredential, QuantumTrustChain, SignedPasskeyTx, BURN_RECYCLE_BPS,
     EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
@@ -1231,10 +1232,19 @@ pub fn start_gateway_with_config(
     // Ensure `next_bundle_id` starts strictly past any persisted/WAL-consumed bundle IDs!
     let mut sponsor_accounts: BTreeMap<String, AccountId> = config.sponsor_account_overrides.clone();
     let mut public_bundle_queue = VecDeque::new();
+    // Wall-clock slot heights on the gateway (a restored snapshot keeps its original genesis).
+    chain.clock = ChainClock::WallClock {
+        genesis_unix_ms: unix_now_ms(),
+    };
     if let Some(ref snap) = prior_snap {
         chain.root_cert_der = snap.root_cert_der.to_vec();
         chain.ica_cert_der = snap.ica_cert_der.to_vec();
         chain.restore_ledger_snapshot(snap.chain_snapshot.clone())?;
+        if chain.clock == ChainClock::Manual {
+            chain.clock = ChainClock::WallClock {
+                genesis_unix_ms: unix_now_ms(),
+            };
+        }
         for (kid, aid) in &snap.sponsor_accounts {
             sponsor_accounts.entry(kid.clone()).or_insert(*aid);
         }
@@ -1855,8 +1865,75 @@ fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &QuantumTr
     })
 }
 
+/// Builds the `/chain/account/{id}/proof` document (see `qtn-cli verify account-proof`).
+/// JSON account-proof bundle for `GET /chain/account/{id}/proof` (verified by
+/// [`crate::light_client::verify_account_proof_json`]).
+pub(crate) fn account_proof_json(
+    chain: &QuantumTrustChain,
+    id: &AccountId,
+) -> Result<Value, (u16, String)> {
+    let acct = chain
+        .accounts
+        .get(id)
+        .ok_or((404, "account not found".to_string()))?;
+    let blk = chain
+        .finalized_chain
+        .last()
+        .ok_or((409, "no finalized block yet".to_string()))?;
+    if compute_accounts_root(&chain.accounts) != blk.accounts_root {
+        return Err((
+            409,
+            "account state changed after the latest block; retry after the next block".to_string(),
+        ));
+    }
+    let (state_hash, proof) = chain
+        .account_proof(id)
+        .ok_or((404, "account not found".to_string()))?;
+    let account_cbor = cbor2::to_canonical_vec(acct).map_err(|e| (500, e.to_string()))?;
+    let proof_cbor = cbor2::to_canonical_vec(&proof).map_err(|e| (500, e.to_string()))?;
+    let sig_cbor =
+        cbor2::to_canonical_vec(&blk.fast_plane_finality_sig).map_err(|e| (500, e.to_string()))?;
+    let pk_cbor =
+        cbor2::to_canonical_vec(&chain.fast_consensus.pk).map_err(|e| (500, e.to_string()))?;
+    Ok(json!({
+        "accountId": id,
+        "accountCborHex": hex::encode(account_cbor),
+        "accountStateHashHex": hex::encode(state_hash),
+        "merkleProofCborHex": hex::encode(proof_cbor),
+        "block": {
+            "chainId": blk.chain_id,
+            "height": blk.height,
+            "timestampUnixMs": blk.timestamp_unix_ms,
+            "prevBlockHashHex": hex::encode(blk.prev_block_hash),
+            "smtCtRootHex": hex::encode(blk.smt_ct_root),
+            "accountsRootHex": hex::encode(blk.accounts_root),
+            "auxRootHex": hex::encode(blk.aux_root),
+            "txMerkleRootHex": hex::encode(blk.tx_merkle_root),
+            "pendingSyscallsRootHex": hex::encode(blk.pending_syscalls_root),
+            "receiptsRootHex": hex::encode(blk.receipts_root),
+            "totalSupplyUqtn": blk.total_supply_uqtn,
+            "cumulativeBurnedUqtn": blk.cumulative_burned_uqtn,
+            "totalGasSupply": blk.total_gas_supply,
+            "gasMintRateUqtn": blk.gas_mint_rate_uqtn,
+            "reserveRateUqtn": blk.reserve_rate_uqtn,
+            "gasRefunded": blk.gas_refunded,
+            "emissionSlots": blk.emission_slots,
+            "blockStateRootHex": hex::encode(blk.block_state_root),
+        },
+        "finalitySignatureCborHex": hex::encode(sig_cbor),
+        "consensusPublicKeyCborHex": hex::encode(pk_cbor),
+        "consensusPkDigestHex": hex::encode(chain.fast_consensus.pk.digest()),
+    }))
+}
+
 fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> Option<Value> {
     let a = chain.accounts.get(acct_id)?;
+    let rewards = chain
+        .staking_rewards
+        .pending
+        .get(acct_id)
+        .copied()
+        .unwrap_or_default();
     let creds: Vec<Value> = a
         .credentials
         .values()
@@ -1898,6 +1975,10 @@ fn format_chain_account_json(chain: &QuantumTrustChain, acct_id: &AccountId) -> 
         "totalGas": a.total_gas(),
         "guardianAccount": a.guardian_account,
         "reserveRateVoteUqtn": chain.reserve_rate_votes.get(acct_id),
+        "pendingStakingRewards": {
+            "validatorUqtn": rewards.validator_uqtn,
+            "signerUqtn": rewards.signer_uqtn,
+        },
         "credentials": creds,
         "delegations": dels,
     }))
@@ -2434,9 +2515,14 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             "treasuryMaxBps": TREASURY_POOL_MAX_BPS,
             "insuranceCapBps": INSURANCE_POOL_CAP_BPS,
         });
+        let (pending_v, pending_s) = c.staking_rewards.pending_totals();
         let pools_json = json!({
-            "validatorProposerAccount": GATEWAY_PROPOSER_ACCOUNT,
-            "validatorProposerUqtn": c.accounts.get(&GATEWAY_PROPOSER_ACCOUNT).map(|a| a.liquid_uqtn).unwrap_or(0),
+            "validatorPoolAccount": c.validator_pool_account,
+            "validatorPoolUqtn": c.accounts.get(&c.validator_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
+            "validatorRewardsPendingUqtn": pending_v,
+            "validatorRewardsCarryUqtn": c.staking_rewards.validator_carry_uqtn,
+            "signerRewardsPendingUqtn": pending_s,
+            "signerRewardsCarryUqtn": c.staking_rewards.signer_carry_uqtn,
             "signerPoolAccount": c.signer_pool_account,
             "signerPoolUqtn": c.accounts.get(&c.signer_pool_account).map(|a| a.liquid_uqtn).unwrap_or(0),
             "archivePoolAccount": c.archive_pool_account,
@@ -2451,6 +2537,14 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             "version": "0.5.0-devnet-prototype",
             "chainId": c.chain_id,
             "height": c.height,
+            "clock": {
+                "mode": if c.clock == ChainClock::Manual { "manual" } else { "wall-clock" },
+                "genesisUnixMs": c.clock.genesis_unix_ms(),
+                "slotMs": SLOT_MS,
+                "currentSlot": c.clock.slot_at(unix_now_ms()),
+                "lastBlockTimestampMs": c.last_block_timestamp_ms,
+            },
+            "consensusPkDigestHex": hex::encode(c.fast_consensus.pk.digest()),
             "smtCtRootHex": hex::encode(c.smt_ct.root()),
             "lastBlockHeaderHashHex": hex::encode(c.last_block_header_hash),
             "mtcWindowId": st.mtc_window_id,
@@ -2510,6 +2604,35 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         }))
         .unwrap();
         write_http_response(&mut stream, 200, "OK", "application/json", &[], &body);
+        return;
+    }
+
+    // Light-client proof: account -> V7 accounts Merkle root -> block state root -> finality sig.
+    if req.method == "GET"
+        && req.path.starts_with("/chain/account/")
+        && req.path.ends_with("/proof")
+    {
+        let raw_id = req
+            .path
+            .strip_prefix("/chain/account/")
+            .and_then(|r| r.strip_suffix("/proof"))
+            .unwrap_or("");
+        let st = shared_state.lock().unwrap();
+        let (code, body) = match parse_account_id_str(raw_id) {
+            Err(e) => (400, json!({ "error": e })),
+            Ok(id) => match account_proof_json(&st.chain, &id) {
+                Ok(v) => (200, v),
+                Err((c, e)) => (c, json!({ "error": e })),
+            },
+        };
+        let reason = match code {
+            200 => "OK",
+            400 => "Bad Request",
+            404 => "Not Found",
+            _ => "Conflict",
+        };
+        let bytes = serde_json::to_vec_pretty(&body).unwrap();
+        write_http_response(&mut stream, code, reason, "application/json", &[], &bytes);
         return;
     }
 

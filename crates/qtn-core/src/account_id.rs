@@ -113,7 +113,8 @@ impl AccountId {
 
     /// Zero / null / burn blackhole address (`AAAAAAAAAAAAAAAAAAAAAA`).
     pub const ZERO: Self = Self::from_system_u32(0);
-    /// 45% L2 threshold HSM signer reward pool (`AAAAAAAAAAAAAAAAAAAAAQ`).
+    /// 40% L2 threshold signer reward pool (`AAAAAAAAAAAAAAAAAAAAAQ`), distributed pro rata to
+    /// L2 signers' bonds via `crate::rewards`.
     pub const SIGNER_POOL: Self = Self::from_system_u32(1);
     /// 15% MTC-CT archive & witness cosigner pool (`AAAAAAAAAAAAAAAAAAAAAg`).
     pub const ARCHIVE_POOL: Self = Self::from_system_u32(2);
@@ -123,6 +124,9 @@ impl AccountId {
     pub const TREASURY_POOL: Self = Self::from_system_u32(4);
     /// Default single-host devnet block proposer account (`AAAAAAAAAAAAAAAAAAAABQ`).
     pub const GATEWAY_PROPOSER: Self = Self::from_system_u32(5);
+    /// 35% L1 validator / delegator reward pool (`AAAAAAAAAAAAAAAAAAAABg`), distributed pro rata to
+    /// bonded + delegated stake via `crate::rewards`.
+    pub const VALIDATOR_POOL: Self = Self::from_system_u32(6);
 
     /// Built-in system module pseudo-account identifiers (`0x0100..=0x0FFF`).
     pub const SYS_QTN: Self = Self::from_system_u32(0x0100);

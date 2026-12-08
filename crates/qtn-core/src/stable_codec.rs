@@ -26,6 +26,7 @@ use crate::chain_kernel::{
 };
 use crate::fast_plane::Q_C;
 use crate::identity::IdentityRegistration;
+use crate::rewards::StakingRewardLedger;
 use crate::mtc_cqrp::{IndependentMirrorCosignature, MtcTlsHandshakeBundle, SignedMtcTreeHead};
 use crate::p2p_node::SignedNodeAcmeAttestation;
 use crate::pki_chain::PkiBlockHeader;
@@ -723,6 +724,18 @@ pub struct FinalizedBlockSummaryRepr {
     #[cbor(key = 27)]
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    #[cbor(key = 28)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub timestamp_unix_ms: u64,
+    #[cbor(key = 29)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub gas_refunded: u64,
+    #[cbor(key = 30)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub emission_slots: u64,
+    #[cbor(key = 31)]
+    #[serde(default, skip_serializing_if = "is_empty_bytes")]
+    pub aux_root: ByteBuf,
 }
 
 impl StableCodec for FinalizedBlockSummary {
@@ -766,6 +779,12 @@ impl StableCodec for FinalizedBlockSummary {
             )?,
             receipt_count: self.receipt_count as u64,
             note: self.note.clone(),
+            timestamp_unix_ms: self.timestamp_unix_ms,
+            gas_refunded: self.gas_refunded,
+            emission_slots: self.emission_slots,
+            aux_root: ByteBuf::from(
+                hex::decode(&self.aux_root_hex).map_err(|_| "invalid aux_root_hex".to_string())?,
+            ),
         })
     }
 
@@ -798,6 +817,10 @@ impl StableCodec for FinalizedBlockSummary {
             finality_c_tilde_hex: hex::encode(*repr.finality_c_tilde),
             receipt_count: u64_to_usize(repr.receipt_count, "receipt_count")?,
             note: repr.note,
+            timestamp_unix_ms: repr.timestamp_unix_ms,
+            gas_refunded: repr.gas_refunded,
+            emission_slots: repr.emission_slots,
+            aux_root_hex: hex::encode(&repr.aux_root),
         })
     }
 }
@@ -1277,6 +1300,17 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 23)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub identity_registry: BTreeMap<String, IdentityRegistration>,
+    /// Wall-clock slot genesis in UNIX ms (`0` = manual clock).
+    #[cbor(key = 24)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub clock_genesis_unix_ms: u64,
+    #[cbor(key = 25)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_block_timestamp_ms: u64,
+    /// Staking reward ledger (`{1 pending, 2 validator_carry, 3 signer_carry}`).
+    #[cbor(key = 26)]
+    #[serde(default)]
+    pub staking_rewards: StakingRewardLedger,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1323,6 +1357,9 @@ impl StableCodec for ChainLedgerSnapshot {
             reserve_rate_votes: self.reserve_rate_votes.iter().cloned().collect(),
             cumulative_gas_refunded: self.cumulative_gas_refunded,
             identity_registry: self.identity_registry.iter().cloned().collect(),
+            clock_genesis_unix_ms: self.clock_genesis_unix_ms,
+            last_block_timestamp_ms: self.last_block_timestamp_ms,
+            staking_rewards: self.staking_rewards.clone(),
         })
     }
 
@@ -1367,6 +1404,9 @@ impl StableCodec for ChainLedgerSnapshot {
             reserve_rate_votes: repr.reserve_rate_votes.into_iter().collect(),
             cumulative_gas_refunded: repr.cumulative_gas_refunded,
             identity_registry: repr.identity_registry.into_iter().collect(),
+            clock_genesis_unix_ms: repr.clock_genesis_unix_ms,
+            last_block_timestamp_ms: repr.last_block_timestamp_ms,
+            staking_rewards: repr.staking_rewards,
         })
     }
 }

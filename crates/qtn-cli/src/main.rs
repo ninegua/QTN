@@ -29,6 +29,7 @@ use qtn_core::chain_kernel::{
     PasskeyCredential, SystemPrimitivePayload, DEFAULT_CHAIN_ID, MICRO_QTN,
 };
 use qtn_core::csr::{parse_x509_cert_serial_and_pk, verify_and_extract_x509_cert_serial_and_pk};
+use qtn_core::light_client::verify_account_proof_json;
 use qtn_core::mtc_cqrp::{MtcTlsHandshakeBundle, SignedMtcTreeHead};
 use qtn_core::pq_vetkd::{
     client_decrypt_with_vetkd_share, generate_transport_keypair, pq_vetkd_encrypt,
@@ -551,7 +552,8 @@ COMMANDS:
         transfer         --to <22-b64url> --amount <QTN>
         bond             --amount <QTN>
         unbond           --amount <QTN>
-        claim
+        claim            (withdraw matured unbonding stake)
+        claim-rewards    (withdraw pending validator / L2 signer staking rewards)
         delegate         --validator <22-b64url> --amount <QTN>
         undelegate       --validator <22-b64url> --amount <QTN>
         add-key          --new-key <new.json> [--enable-pq-lock]
@@ -574,9 +576,12 @@ COMMANDS:
       encrypt --key <key.json> --suffix <id> --message <text> --out <ct.json>
       derive  --key <key.json> --ct <ct.json>
 
-  verify <cert|mtc>
-      cert --cert <leaf.pem|der> --issuer <ica.pem|der>
-      mtc  --tree-head <th.json|cbor> --bundle <b.json|cbor> [--root-pk-hex <hex>] [--min-cosigs 2]"#
+  verify <cert|mtc|account-proof>
+      cert          --cert <leaf.pem|der> --issuer <ica.pem|der>
+      mtc           --tree-head <th.json|cbor> --bundle <b.json|cbor> [--root-pk-hex <hex>] [--min-cosigs 2]
+      account-proof (--id <22-b64url> | --proof <proof.json>) [--consensus-pk-digest <64-hex>]
+                    (light client: account leaf -> Merkle path -> V7 state root -> 43-of-64
+                     BlockFinality signature; pin the consensus key digest to avoid TOFU)"#
     );
 }
 
@@ -980,6 +985,7 @@ fn run() -> Result<(), String> {
                     )?,
                 },
                 "claim" => SystemPrimitivePayload::ClaimUnbonded,
+                "claim-rewards" => SystemPrimitivePayload::ClaimStakingRewards,
                 "delegate" => SystemPrimitivePayload::DelegateStake {
                     validator_account: parse_account_id(
                         &get_opt(&args, "--validator").ok_or("delegate requires --validator")?,
@@ -1210,7 +1216,7 @@ fn run() -> Result<(), String> {
             }
         }
         "verify" => {
-            let sub = args.get(1).ok_or("verify requires cert|mtc")?;
+            let sub = args.get(1).ok_or("verify requires cert|mtc|account-proof")?;
             match sub.as_str() {
                 "cert" => {
                     let cert_p = get_opt(&args, "--cert").ok_or("verify cert requires --cert")?;
@@ -1301,6 +1307,78 @@ fn run() -> Result<(), String> {
                         }))
                         .unwrap()
                     );
+                }
+                "account-proof" => {
+                    let bundle: Value = match get_opt(&args, "--proof") {
+                        Some(path) => serde_json::from_slice(
+                            &fs::read(&path).map_err(|e| format!("read {}: {}", path, e))?,
+                        )
+                        .map_err(|e| e.to_string())?,
+                        None => {
+                            let id = get_opt(&args, "--id")
+                                .ok_or("verify account-proof requires --proof <file.json> or --id <22-b64url>")?;
+                            let id = parse_account_id(&id)?;
+                            let r = http_request(
+                                "GET",
+                                &format!("{}/chain/account/{}/proof", base_url, id),
+                                None,
+                                Some("application/json"),
+                                &[],
+                            )?;
+                            if r.status != 200 {
+                                return Err(format!(
+                                    "proof fetch failed (HTTP {}): {}",
+                                    r.status,
+                                    String::from_utf8_lossy(&r.body)
+                                ));
+                            }
+                            serde_json::from_slice(&r.body).map_err(|e| e.to_string())?
+                        }
+                    };
+                    let expected = get_opt(&args, "--id").map(|i| parse_account_id(&i)).transpose()?;
+                    let pin: Option<[u8; 32]> = get_opt(&args, "--consensus-pk-digest")
+                        .map(|h| {
+                            hex::decode(h.trim())
+                                .ok()
+                                .and_then(|b| b.try_into().ok())
+                                .ok_or("--consensus-pk-digest must be 64 hex characters")
+                        })
+                        .transpose()?;
+                    let v = verify_account_proof_json(&bundle, expected.as_ref(), pin.as_ref())?;
+                    let a = &v.account;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "status": "VALID",
+                            "accountId": a.account_id.to_string(),
+                            "chainId": v.chain_id,
+                            "provenAtHeight": v.height,
+                            "blockTimestampUnixMs": v.timestamp_unix_ms,
+                            "blockStateRootHex": hex::encode(v.block_state_root),
+                            "consensusPkDigestHex": hex::encode(v.consensus_pk_digest),
+                            "consensusKeyPinned": v.consensus_pk_pinned,
+                            "account": {
+                                "liquidUqtn": a.liquid_uqtn,
+                                "lockedBondUqtn": a.locked_bond_uqtn,
+                                "delegatedUqtn": a.delegated_uqtn,
+                                "unbondingUqtn": a.unbonding_uqtn,
+                                "mintedGas": a.minted_gas,
+                                "receivedGas": a.received_gas,
+                                "txNonce": a.tx_nonce,
+                                "keyEpoch": a.key_epoch,
+                                "pqLock": a.pq_lock,
+                                "isL2Signer": a.is_l2_signer,
+                                "credentials": a.credentials.len(),
+                            },
+                        }))
+                        .unwrap()
+                    );
+                    if !v.consensus_pk_pinned {
+                        eprintln!(
+                            "WARNING: consensus key NOT pinned (trust on first use). Re-run with --consensus-pk-digest {} after confirming it out of band.",
+                            hex::encode(v.consensus_pk_digest)
+                        );
+                    }
                 }
                 other => return Err(format!("unknown verify subcommand '{}'", other)),
             }

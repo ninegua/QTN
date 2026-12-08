@@ -750,7 +750,26 @@ def main():
         run_cli("mtc", "bundle", "--url", BASE_URL, "--serial", wc_serial_hex, "--cbor", "--out", bd_file)
         v_mtc = json.loads(run_cli("verify", "mtc", "--tree-head", th_file, "--bundle", bd_file))
         assert v_mtc["status"] == "VALID" and v_mtc["verifiedMirrorCosignatures"] == 2
-        print(f"[14. qtn-cli Full Workflow OK]   vanity({alice_info['accountId']}) · PoP register · reserved block · no split-brain · vetkd · verify mtc")
+        # Staking rewards: Alice's bond earned a pro-rata share of the 35% validator pool.
+        alice_pre = json.loads(run_cli("account", "--url", BASE_URL, f"--id={alice_info['accountId']}"))
+        pending = alice_pre["pendingStakingRewards"]["validatorUqtn"] + alice_pre["pendingStakingRewards"]["signerUqtn"]
+        assert pending > 0, alice_pre["pendingStakingRewards"]
+        claim_out = json.loads(run_cli("tx", "claim-rewards", "--url", BASE_URL, "--key", alice_k, "--cbor"))
+        assert claim_out["status"] == "finalized"
+        alice_post = json.loads(run_cli("account", "--url", BASE_URL, f"--id={alice_info['accountId']}"))
+        assert alice_post["liquidUqtn"] == alice_pre["liquidUqtn"] + pending
+        # Light-client account proof pinned to the consensus key digest from /chain/status.
+        _, _, st_b = http_req("GET", f"{BASE_URL}/chain/status")
+        pk_digest = json.loads(st_b)["consensusPkDigestHex"]
+        proof = json.loads(run_cli("verify", "account-proof", "--url", BASE_URL, f"--id={alice_info['accountId']}", "--consensus-pk-digest", pk_digest))
+        assert proof["status"] == "VALID" and proof["consensusKeyPinned"] is True
+        assert proof["account"]["liquidUqtn"] == alice_post["liquidUqtn"]
+        bad_pin = subprocess.run(
+            [QTN_CLI_BIN, "verify", "account-proof", "--url", BASE_URL, f"--id={alice_info['accountId']}", "--consensus-pk-digest", "00" * 32],
+            capture_output=True, text=True,
+        )
+        assert bad_pin.returncode != 0 and "ACCOUNT_PROOF_UNTRUSTED_KEY" in (bad_pin.stdout + bad_pin.stderr)
+        print(f"[14. qtn-cli Full Workflow OK]   vanity({alice_info['accountId']}) · PoP register · reserved block · no split-brain · vetkd · verify mtc · rewards {pending/1e6:.3f} QTN · account proof")
 
         # 15. Verify `/chain/status` burns & Prometheus `/metrics` BEFORE cold restart
         _, _, cs_before_b = http_req("GET", f"{BASE_URL}/chain/status")
@@ -759,6 +778,11 @@ def main():
         assert cs_before["gas"]["reserveRateUqtn"] == 10_000 and cs_before["gas"]["costs"]["revocation"] == 0
         assert cs_before["gas"]["costs"]["thresholdX509Shortlived"] == 80 and cs_before["gas"]["costs"]["thresholdX509"] == 120
         assert cs_before["emission"]["burnRecycleBps"] == 2_500 and cs_before["pools"]["treasuryPoolUqtn"] > 0
+        assert cs_before["clock"]["mode"] == "wall-clock" and cs_before["clock"]["slotMs"] == 2_000
+        assert cs_before["height"] <= cs_before["clock"]["currentSlot"] + 300, "heights must track wall-clock slots"
+        pools = cs_before["pools"]
+        assert pools["validatorPoolUqtn"] == pools["validatorRewardsPendingUqtn"] + pools["validatorRewardsCarryUqtn"]
+        assert pools["signerPoolUqtn"] == pools["signerRewardsPendingUqtn"] + pools["signerRewardsCarryUqtn"]
         mc, _, mb = http_req("GET", f"{BASE_URL}/metrics")
         assert mc == 200 and b"qtn_certs_issued_total 3" in mb and b"qtn_gas_reserve_rate_uqtn 10000" in mb
         _, _, root_pem_before = http_req("GET", f"{BASE_URL}/pki/root.pem")
@@ -776,6 +800,8 @@ def main():
         assert cs_after["height"] == cs_before["height"]
         assert cs_after["cumulativeBurnedUqtn"] == cs_before["cumulativeBurnedUqtn"]
         assert cs_after["mtcWindowId"] == cs_before["mtcWindowId"]
+        assert cs_after["clock"]["genesisUnixMs"] == cs_before["clock"]["genesisUnixMs"], "slot clock must survive restart"
+        assert cs_after["clock"]["lastBlockTimestampMs"] == cs_before["clock"]["lastBlockTimestampMs"]
         bob_acct = json.loads(run_cli("account", "--url", BASE_URL, "--key", bob_k))
         assert bob_acct["liquidUqtn"] == 6_000_000  # 1 faucet + 5 transferred!
         rv_after = json.loads(run_cli("reserve-votes", "--url", BASE_URL))

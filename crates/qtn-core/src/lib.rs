@@ -1,14 +1,18 @@
 pub mod account_id;
 pub mod acme_server;
 pub mod chain_kernel;
+pub mod clock;
 pub mod csr;
 pub mod dkg;
 pub mod fast_plane;
 pub mod identity;
+pub mod light_client;
+pub mod merkle;
 pub mod mtc_cqrp;
 pub mod p2p_node;
 pub mod pki_chain;
 pub mod pq_vetkd;
+pub mod rewards;
 pub mod ring;
 pub mod shamir;
 pub mod signer;
@@ -3927,5 +3931,180 @@ mod tests {
             is_l2_signer: false,
         };
         assert!(crate::chain_kernel::AccountState::from_repr(bad_acct).is_err());
+    }
+
+    fn open_test_staker(
+        chain: &mut QuantumTrustChain,
+        rng: &mut ChaCha20Rng,
+        cred_id: &str,
+        bond_uqtn: u64,
+    ) -> (AccountId, ml_dsa_65::PrivateKey) {
+        let (pk, sk) = keygen_ml_dsa_65(rng);
+        let pk_b = pk.into_bytes();
+        let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_b, 0);
+        let open = test_faucet_opening(&chain.chain_id, id, cred_id, &pk_b, &sk, true);
+        chain
+            .faucet_credit_devnet(id, Some(open), bond_uqtn, 5 * MICRO_QTN, 50)
+            .unwrap();
+        (id, sk)
+    }
+
+    fn assert_reward_pools_solvent(chain: &QuantumTrustChain) {
+        let (pv, ps) = chain.staking_rewards.pending_totals();
+        assert_eq!(
+            chain.accounts[&AccountId::VALIDATOR_POOL].liquid_uqtn,
+            pv + chain.staking_rewards.validator_carry_uqtn
+        );
+        assert_eq!(
+            chain.accounts[&AccountId::SIGNER_POOL].liquid_uqtn,
+            ps + chain.staking_rewards.signer_carry_uqtn
+        );
+    }
+
+    #[test]
+    fn test_wall_clock_slots_staking_rewards_claims_and_merkle_account_proofs() {
+        use crate::chain_kernel::{compute_accounts_root, ChainLedgerSnapshot};
+        use crate::clock::{unix_now_ms, ChainClock, MAX_RUN_AHEAD_SLOTS, SLOT_MS};
+        use crate::light_client::verify_account_proof_json;
+        use crate::merkle::{account_leaf_hash, verify_merkle_proof};
+        use crate::stable_codec::{from_compact_slice, to_canonical_compact_vec};
+        let mut rng = ChaCha20Rng::seed_from_u64(20_261_208);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let val_acct = AccountId::GATEWAY_PROPOSER;
+        assert_eq!(chain.clock, ChainClock::Manual);
+
+        // 1. Stakers earn pro rata: validator pool by bond (+ delegated), signer pool by L2 bond.
+        let (val, val_sk) = open_test_staker(&mut chain, &mut rng, "val", 300 * MICRO_QTN);
+        let (sig, sig_sk) = open_test_staker(&mut chain, &mut rng, "sig", 100 * MICRO_QTN);
+        let (idle, idle_sk) = open_test_staker(&mut chain, &mut rng, "idle", 0);
+        chain.set_l2_signer_status(sig, true).unwrap();
+        let b1 = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
+        assert!(b1.validator_pool_uqtn > 0 && b1.signer_pool_uqtn > 0);
+        assert_reward_pools_solvent(&chain);
+        let pv = chain.staking_rewards.pending[&val];
+        let ps = chain.staking_rewards.pending[&sig];
+        assert!(pv.validator_uqtn > 0 && pv.signer_uqtn == 0);
+        assert!(ps.signer_uqtn > 0, "the L2 signer earns from the 40% signer pool");
+        assert!(pv.validator_uqtn.abs_diff(3 * ps.validator_uqtn) <= 3, "300:100 bond ratio");
+        assert!(!chain.staking_rewards.pending.contains_key(&idle));
+        assert!(!chain.staking_rewards.pending.contains_key(&AccountId::VALIDATOR_POOL));
+
+        // 2. ClaimStakingRewards pays exactly the pending balance (rewards of the claim block are
+        //    distributed after the transactions) and keeps both pools solvent.
+        let liquid_before = chain.accounts[&val].liquid_uqtn;
+        let claimable = pv.total().unwrap();
+        let carry_before = chain.staking_rewards.validator_carry_uqtn;
+        let claim = sign_passkey_tx(val, "val", 1, SystemPrimitivePayload::ClaimStakingRewards, Some(&val_sk), None);
+        let b2 = chain.produce_and_finalize_block(val_acct, vec![claim]).unwrap();
+        assert_eq!(chain.accounts[&val].liquid_uqtn, liquid_before + claimable);
+        assert_reward_pools_solvent(&chain);
+        let after = chain.staking_rewards.pending[&val];
+        assert!(after.validator_uqtn > 0 && after.validator_uqtn <= b2.validator_pool_uqtn + carry_before);
+        // Nothing to claim -> rejected (and nothing is charged).
+        let empty = sign_passkey_tx(idle, "idle", 1, SystemPrimitivePayload::ClaimStakingRewards, Some(&idle_sk), None);
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![empty])
+            .unwrap_err()
+            .contains("NO_STAKING_REWARDS"));
+        let sig_claim = sign_passkey_tx(sig, "sig", 1, SystemPrimitivePayload::ClaimStakingRewards, Some(&sig_sk), None);
+        let b3 = chain.produce_and_finalize_block(val_acct, vec![sig_claim]).unwrap();
+        assert_reward_pools_solvent(&chain);
+        verify_finalized_block(&b2, Some(&b1), &chain.fast_consensus.pk).unwrap();
+        verify_finalized_block(&b3, Some(&b2), &chain.fast_consensus.pk).unwrap();
+
+        // 3. Wall-clock slot heights: an idle period skips heights and pays emission per slot.
+        let idle_slots = 1_000;
+        chain.clock = ChainClock::WallClock {
+            genesis_unix_ms: unix_now_ms() - (b3.height + idle_slots) * SLOT_MS,
+        };
+        let b4 = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
+        assert!(b4.height >= b3.height + idle_slots);
+        assert_eq!(b4.emission_slots, b4.height - b3.height);
+        assert!(b4.timestamp_unix_ms >= b3.timestamp_unix_ms);
+        assert!(b4.validator_pool_uqtn > 500 * b3.validator_pool_uqtn, "emission is paid per elapsed slot");
+        verify_finalized_block(&b4, Some(&b3), &chain.fast_consensus.pk).unwrap();
+        // A burst within the same slot advances one height per block (one slot of emission).
+        let b5 = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
+        assert_eq!(b5.emission_slots, b5.height - b4.height);
+        verify_finalized_block(&b5, Some(&b4), &chain.fast_consensus.pk).unwrap();
+        // Tampered slot accounting is rejected by light clients.
+        let mut forged = b5.clone();
+        forged.emission_slots += 1;
+        assert!(verify_finalized_block(&forged, Some(&b4), &chain.fast_consensus.pk).is_err());
+        let mut backwards = b5.clone();
+        backwards.timestamp_unix_ms = b4.timestamp_unix_ms - 1;
+        assert!(verify_finalized_block(&backwards, Some(&b4), &chain.fast_consensus.pk).is_err());
+        // Running more than MAX_RUN_AHEAD_SLOTS ahead of the wall clock is refused.
+        let saved_clock = chain.clock;
+        chain.clock = ChainClock::WallClock {
+            genesis_unix_ms: unix_now_ms() - (chain.height - MAX_RUN_AHEAD_SLOTS - 5) * SLOT_MS,
+        };
+        let height_before = chain.height;
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![])
+            .unwrap_err()
+            .contains("BLOCK_RATE_LIMITED"));
+        assert_eq!(chain.height, height_before);
+        chain.clock = saved_clock;
+
+        // 4. Merkle account proofs verify against the finalized accounts_root / state root.
+        let last = chain.finalized_chain.last().unwrap().clone();
+        assert_eq!(last.block_state_root, last.recompute_state_root());
+        assert_eq!(last.accounts_root, compute_accounts_root(&chain.accounts));
+        assert_eq!(last.aux_root, chain.aux_root());
+        for id in [val, sig, idle, AccountId::VALIDATOR_POOL, AccountId::SIGNER_POOL] {
+            let (state_hash, proof) = chain.account_proof(&id).unwrap();
+            assert_eq!(state_hash, chain.accounts[&id].canonical_hash());
+            let leaf = account_leaf_hash(&id, &state_hash);
+            assert!(verify_merkle_proof(&leaf, &proof, &last.accounts_root));
+            let mut forged_state = state_hash;
+            forged_state[0] ^= 1;
+            assert!(!verify_merkle_proof(&account_leaf_hash(&id, &forged_state), &proof, &last.accounts_root));
+            let stranger = AccountId::from_bytes([0x5A; 16]);
+            assert!(!verify_merkle_proof(&account_leaf_hash(&stranger, &state_hash), &proof, &last.accounts_root));
+        }
+        assert!(chain.account_proof(&AccountId::from_bytes([0x5A; 16])).is_none());
+        // The gateway's proof bundle verifies end to end (leaf -> Merkle path -> V7 state root ->
+        // BlockFinality signature), with and without a pinned consensus key.
+        let pk_digest = chain.fast_consensus.pk.digest();
+        let bundle = crate::acme_server::account_proof_json(&chain, &val).unwrap();
+        let ok = verify_account_proof_json(&bundle, Some(&val), Some(&pk_digest)).unwrap();
+        assert_eq!((ok.height, ok.account, ok.consensus_pk_pinned), (last.height, chain.accounts[&val].clone(), true));
+        assert!(!verify_account_proof_json(&bundle, None, None).unwrap().consensus_pk_pinned);
+        assert!(verify_account_proof_json(&bundle, Some(&sig), None).unwrap_err().contains("expected"));
+        assert!(verify_account_proof_json(&bundle, None, Some(&[0u8; 32])).unwrap_err().contains("UNTRUSTED_KEY"));
+        let mut inflated = chain.accounts[&val].clone();
+        inflated.liquid_uqtn += 1_000 * MICRO_QTN;
+        for (path, value) in [
+            ("/accountCborHex", serde_json::json!(hex::encode(cbor2::to_canonical_vec(&inflated).unwrap()))),
+            ("/accountStateHashHex", serde_json::json!(hex::encode(inflated.canonical_hash()))),
+            ("/block/totalSupplyUqtn", serde_json::json!(last.total_supply_uqtn + 1)),
+            ("/block/height", serde_json::json!(last.height + 1)),
+        ] {
+            let mut forged = bundle.clone();
+            *forged.pointer_mut(path).unwrap() = value;
+            assert!(verify_account_proof_json(&forged, None, None).is_err(), "{path} forgery accepted");
+        }
+
+        // 5. Clock, last timestamp and the reward ledger survive a snapshot round trip; a snapshot
+        //    whose pools disagree with the ledger is rejected without touching the chain.
+        let snap = chain.export_ledger_snapshot();
+        let bytes = to_canonical_compact_vec(&snap).unwrap();
+        let back: ChainLedgerSnapshot = from_compact_slice(&bytes).unwrap();
+        let mut corrupt: ChainLedgerSnapshot = from_compact_slice(&bytes).unwrap();
+        corrupt.staking_rewards.validator_carry_uqtn += 1;
+        let (mut chain2, _) = boot_test_sovereign_chain();
+        let h2 = chain2.height;
+        assert!(chain2
+            .restore_ledger_snapshot(corrupt)
+            .unwrap_err()
+            .contains("reward pools"));
+        assert_eq!(chain2.height, h2);
+        chain2.restore_ledger_snapshot(back).unwrap();
+        assert_eq!(chain2.clock, chain.clock);
+        assert_eq!(chain2.last_block_timestamp_ms, chain.last_block_timestamp_ms);
+        assert_eq!(chain2.staking_rewards, chain.staking_rewards);
+        assert_eq!(chain2.aux_root(), chain.aux_root());
+        assert_eq!(compute_accounts_root(&chain2.accounts), last.accounts_root);
     }
 }
