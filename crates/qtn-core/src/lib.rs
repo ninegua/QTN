@@ -36,7 +36,9 @@ mod tests {
         MIN_GAS_MINT_RATE_UQTN, TAIL_BLOCK_REWARD_UQTN, UNBOND_COOLDOWN_BLOCKS,
     };
     use crate::dkg::{proactive_refresh_shares, run_distributed_keygen};
-    use crate::fast_plane::{FastConsensusPlane, PqIccsaCredential, Q_C};
+    use crate::fast_plane::{
+        ConsensusPurpose, ConsensusSession, FastConsensusPlane, PqIccsaCredential, Q_C,
+    };
     use crate::mtc_cqrp::{
         issue_threshold_mtc_tree_head, MtcTlsHandshakeBundle, CHROME_2027_MAX_VALIDITY_BLOCKS,
         CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS,
@@ -429,9 +431,36 @@ mod tests {
             );
             let proof = smt.generate_proof(&smt_key);
 
-            let r1 = fast_plane.preprocess_round1(&quorum, &mut rng);
-            let blk_sig = fast_plane.certify_block_root_with_view(r1, height, 2, root);
+            let session = ConsensusSession {
+                purpose: ConsensusPurpose::SmtRootCertification,
+                height,
+                view_round: 2,
+                state_root: root,
+            };
+            let r1 = fast_plane.preprocess_round1(&quorum, session, &mut rng);
+            let blk_sig = fast_plane.certify(r1);
             assert!(blk_sig.verify(&fast_plane.pk));
+            assert!(blk_sig.verify_for(&fast_plane.pk, ConsensusPurpose::SmtRootCertification));
+            assert!(!blk_sig.verify_for(&fast_plane.pk, ConsensusPurpose::BlockFinality));
+            // Relabelling the purpose breaks the challenge binding (domain separation).
+            let mut relabelled = blk_sig.clone();
+            relabelled.purpose = ConsensusPurpose::BlockFinality as u8;
+            assert!(!relabelled.verify(&fast_plane.pk));
+            let mut unknown = blk_sig.clone();
+            unknown.purpose = 7;
+            assert!(!unknown.verify(&fast_plane.pk));
+            // Same height + view, different purpose => different masks/challenge, both valid.
+            let r1b = fast_plane.preprocess_round1(
+                &quorum,
+                ConsensusSession {
+                    purpose: ConsensusPurpose::BlockFinality,
+                    ..session
+                },
+                &mut rng,
+            );
+            let fin_sig = fast_plane.certify(r1b);
+            assert!(fin_sig.verify_for(&fast_plane.pk, ConsensusPurpose::BlockFinality));
+            assert_ne!(fin_sig.c_tilde, blk_sig.c_tilde);
 
             // Regression: mutating signer_count MUST fail verify()!
             let mut bad_count = blk_sig.clone();

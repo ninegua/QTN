@@ -435,7 +435,44 @@ impl Drop for ValidatorKeyShare {
     }
 }
 
+/// What a consensus signature certifies. Every purpose has its own challenge domain, round-1
+/// binding and pairwise-mask stream, so two statements signed at the same `(height, view)` (e.g.
+/// block finality AND the gateway's SMT-root certification) NEVER share PRF masks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum ConsensusPurpose {
+    /// `block_state_root` of a finalized block (`chain_kernel`).
+    BlockFinality = 1,
+    /// SMT-CT root certification served with `PQ-ICCSA` credentials (`acme_server`).
+    SmtRootCertification = 2,
+}
+
+impl ConsensusPurpose {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::BlockFinality),
+            2 => Some(Self::SmtRootCertification),
+            _ => None,
+        }
+    }
+}
+
+/// The exact statement a round-1 preprocessing is bound to (one-shot: consumed by certification).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsensusSession {
+    pub purpose: ConsensusPurpose,
+    pub height: u64,
+    pub view_round: u64,
+    pub state_root: Hash256,
+}
+
 /// Two-Round Rejection-Free Consensus Signature (`K_C = L_C = 10`, `Q_C = 2^52 - 4095`, `>= 128-bit` PQ).
+///
+/// Prototype caveats: shares are produced in-process by a simulated ring (trusted setup), partial
+/// signatures are not individually verifiable, and with a single nonce per signer the scheme does
+/// NOT have a FROST-style binding factor, so resistance to ROS / Wagner-style concurrent-session
+/// attacks is not established. Round 1 is bound to the full statement (purpose, height, view,
+/// root) and is single-use.
 #[derive(Clone, Debug, Cbor)]
 pub struct ConsensusBlockSignature {
     #[cbor(key = 1)]
@@ -455,6 +492,9 @@ pub struct ConsensusBlockSignature {
     pub w_commit: Vec<Poly64>, // length K_C = 10
     #[cbor(key = 8)]
     pub z_resp: Vec<Poly64>,   // length L_C = 10
+    /// [`ConsensusPurpose`] tag (domain-separates the challenge and the masks).
+    #[cbor(key = 9)]
+    pub purpose: u8,
 }
 
 impl ConsensusBlockSignature {
@@ -464,8 +504,17 @@ impl ConsensusBlockSignature {
         8 + 8 + 32 + 4 + 32 + 32 + (K_C * 256 * 52 / 8) + (L_C * 256 * 47 / 8)
     }
 
+    /// [`Self::verify`] plus the expected [`ConsensusPurpose`] (relying parties MUST use this:
+    /// a block-finality signature is not an SMT-root certification and vice versa).
+    pub fn verify_for(&self, pk: &ConsensusPublicKey, purpose: ConsensusPurpose) -> bool {
+        self.purpose == purpose as u8 && self.verify(pk)
+    }
+
     /// Public offline verification of the `T-of-N` (`43-of-64`) Flooding Lattice Signature.
     pub fn verify(&self, pk: &ConsensusPublicKey) -> bool {
+        let Some(purpose) = ConsensusPurpose::from_u8(self.purpose) else {
+            return false;
+        };
         if pk.t_pub.len() != K_C || !pk.t_pub.iter().all(Poly64::is_canonical) {
             return false;
         }
@@ -484,11 +533,14 @@ impl ConsensusBlockSignature {
         let expected_c_tilde = compute_fastplane_c_tilde(
             &pk.digest(),
             &self.w_commit,
-            self.block_height,
-            self.view_round,
+            &ConsensusSession {
+                purpose,
+                height: self.block_height,
+                view_round: self.view_round,
+                state_root: *self.state_root,
+            },
             self.signer_count,
             &self.round1_commit_digest,
-            &self.state_root,
         );
         if !crate::ring::ct_eq_bytes(&expected_c_tilde, &*self.c_tilde) {
             return false;
@@ -520,20 +572,19 @@ impl ConsensusBlockSignature {
 fn compute_fastplane_c_tilde(
     pk_digest: &Hash256,
     w_commit: &[Poly64],
-    height: u64,
-    view_round: u64,
+    session: &ConsensusSession,
     signer_count: usize,
     round1_commit_digest: &Hash256,
-    state_root: &Hash256,
 ) -> [u8; 32] {
     let mut h = Shake256::default();
-    h.update(b"QTN-BLOCK-CERT-V3|");
+    h.update(b"QTN-BLOCK-CERT-V4|");
+    h.update(&[session.purpose as u8]);
     h.update(pk_digest);
-    h.update(&height.to_be_bytes());
-    h.update(&view_round.to_be_bytes());
+    h.update(&session.height.to_be_bytes());
+    h.update(&session.view_round.to_be_bytes());
     h.update(&(signer_count as u32).to_be_bytes());
     h.update(round1_commit_digest);
-    h.update(state_root);
+    h.update(&session.state_root);
     for p in w_commit {
         for &c in &p.0 {
             h.update(&c.to_le_bytes());
@@ -548,16 +599,16 @@ fn compute_fastplane_c_tilde(
 fn prf_mask_qc(
     seed: &[u8; 32],
     set_hash: &[u8; 32],
-    height: u64,
-    view_round: u64,
+    session: &ConsensusSession,
     coord: u32,
 ) -> Poly64 {
     let mut h = Shake256::default();
-    h.update(b"QTN-FASTPLANE-MASK-V3/");
+    h.update(b"QTN-FASTPLANE-MASK-V4/");
+    h.update(&[session.purpose as u8]);
     h.update(set_hash);
     h.update(seed);
-    h.update(&height.to_be_bytes());
-    h.update(&view_round.to_be_bytes());
+    h.update(&session.height.to_be_bytes());
+    h.update(&session.view_round.to_be_bytes());
     h.update(&coord.to_le_bytes());
     let mut xof = h.finalize_xof();
     let mut coeffs = Vec::with_capacity(256);
@@ -576,8 +627,9 @@ fn prf_mask_qc(
     Poly64(coeffs)
 }
 
-/// Offline Round-1 Preprocessed Commitment held by the Consensus Ring for one `(height, view_round)`.
+/// Round-1 commitment held by the Consensus Ring for ONE [`ConsensusSession`] (single use).
 pub struct PreprocessedConsensusRound1 {
+    pub session: ConsensusSession,
     pub signer_set: Vec<ValidatorId>,
     pub w_commit: Vec<Poly64>,
     pub round1_commit_digest: Hash256,
@@ -735,6 +787,7 @@ impl FastConsensusPlane {
     pub fn preprocess_round1<R: Rng>(
         &self,
         signer_set: &[ValidatorId],
+        session: ConsensusSession,
         rng: &mut R,
     ) -> PreprocessedConsensusRound1 {
         assert_eq!(signer_set.len(), self.pk.threshold);
@@ -787,9 +840,15 @@ impl FastConsensusPlane {
             sorted_commits.insert(id, w_i);
         }
 
-        // FROST-style commitment set hash prevents ROS / Wagner concurrent multi-session attacks.
+        // Commitment-set digest bound to the full statement (purpose, height, view, root). NOTE:
+        // without a per-signer binding factor this does not by itself rule out ROS / Wagner-style
+        // concurrent-session attacks (see `ConsensusBlockSignature` caveats).
         let mut ch = <Sha3_256 as sha3::Digest>::new();
-        sha3::Digest::update(&mut ch, b"QTN-FASTPLANE-R1-BIND-V3|");
+        sha3::Digest::update(&mut ch, b"QTN-FASTPLANE-R1-BIND-V4|");
+        sha3::Digest::update(&mut ch, [session.purpose as u8]);
+        sha3::Digest::update(&mut ch, session.height.to_be_bytes());
+        sha3::Digest::update(&mut ch, session.view_round.to_be_bytes());
+        sha3::Digest::update(&mut ch, session.state_root);
         for (id, w_i) in &sorted_commits {
             sha3::Digest::update(&mut ch, id.to_be_bytes());
             for poly in w_i {
@@ -801,6 +860,7 @@ impl FastConsensusPlane {
         let round1_commit_digest: Hash256 = sha3::Digest::finalize(ch).into();
 
         PreprocessedConsensusRound1 {
+            session,
             signer_set: signer_set.to_vec(),
             w_commit,
             round1_commit_digest,
@@ -808,35 +868,19 @@ impl FastConsensusPlane {
         }
     }
 
-    /// Round 2 (Online Single-Round Block State Root Certification) for view 0.
-    pub fn certify_block_root(
-        &self,
-        round1: PreprocessedConsensusRound1,
-        block_height: u64,
-        state_root: Hash256,
-    ) -> ConsensusBlockSignature {
-        self.certify_block_root_with_view(round1, block_height, 0, state_root)
-    }
-
-    /// Round 2 bound to `(block_height, view_round, signer_set, round1_commit_digest)` so BFT
-    /// view-changes NEVER reuse pairwise PRF masks.
-    pub fn certify_block_root_with_view(
-        &self,
-        round1: PreprocessedConsensusRound1,
-        block_height: u64,
-        view_round: u64,
-        state_root: Hash256,
-    ) -> ConsensusBlockSignature {
+    /// Round 2: certifies exactly the statement `round1` was preprocessed for (consumes it).
+    /// Pairwise masks are derived per `(purpose, signer_set, height, view)`, so distinct
+    /// statements never reuse masks.
+    pub fn certify(&self, round1: PreprocessedConsensusRound1) -> ConsensusBlockSignature {
+        let session = round1.session;
         let pk_digest = self.pk.digest();
         let signer_count = round1.signer_set.len();
         let c_tilde = compute_fastplane_c_tilde(
             &pk_digest,
             &round1.w_commit,
-            block_height,
-            view_round,
+            &session,
             signer_count,
             &round1.round1_commit_digest,
-            &state_root,
         );
         let c_hat = sample_sparse_poly_qc(&c_tilde, b"QTN-FASTPLANE-CHALL-V3/", TAU_C).ntt();
         let lambdas = lagrange_qc(&round1.signer_set);
@@ -857,7 +901,7 @@ impl FastConsensusPlane {
                     }
                     let seed = &val.peer_seeds[&peer];
                     for coord in 0..L_C {
-                        let p = prf_mask_qc(seed, &set_hash, block_height, view_round, coord as u32);
+                        let p = prf_mask_qc(seed, &set_hash, &session, coord as u32);
                         if id < peer {
                             mask[coord] = mask[coord].add(&p);
                         } else {
@@ -884,14 +928,15 @@ impl FastConsensusPlane {
         }
 
         ConsensusBlockSignature {
-            block_height,
-            view_round,
-            state_root: ByteArray::new(state_root),
+            block_height: session.height,
+            view_round: session.view_round,
+            state_root: ByteArray::new(session.state_root),
             signer_count,
             round1_commit_digest: ByteArray::new(round1.round1_commit_digest),
             c_tilde: ByteArray::new(c_tilde),
             w_commit: round1.w_commit.clone(),
             z_resp,
+            purpose: session.purpose as u8,
         }
     }
 }
@@ -934,7 +979,11 @@ impl PqIccsaCredential {
         consensus_pk: &ConsensusPublicKey,
         empty_hashes: &[Hash256; 257],
     ) -> bool {
-        if !self.is_active || !self.block_consensus_sig.verify(consensus_pk) {
+        if !self.is_active
+            || !self
+                .block_consensus_sig
+                .verify_for(consensus_pk, ConsensusPurpose::SmtRootCertification)
+        {
             return false;
         }
         if self.block_consensus_sig.block_height > self.expires_at_height {

@@ -1088,6 +1088,13 @@ fn append_wal_tombstone(path: &PathBuf, entry: &str) -> Result<(), String> {
         .map_err(|e| format!("WAL fsync failed: {}", e))
 }
 
+/// Hard cap on vetKD derivations a replica serves under one key share (counted from the
+/// fsynced WAL tombstones, so it survives restarts). This is an OPERATIONAL limit that forces key
+/// rotation; it is NOT a security proof: the ciphertext ZK proof is relaxed (it only bounds the
+/// encryption randomness far above honest values) and the smudging margin has not been formally
+/// analysed, so treat vetKD as experimental.
+pub const MAX_VETKD_DERIVATIONS_PER_KEY: usize = 1 << 20;
+
 /// Coordinator RPC nonces more than this far below the highest accepted nonce are rejected as
 /// stale, so each replica remembers a BOUNDED set of recent nonces (the coordinator allocates
 /// them monotonically; parallel broadcasts may arrive slightly out of order).
@@ -1511,6 +1518,11 @@ pub fn spawn_replica_tcp_daemon_on(
                             P2pRpcResponse::Error(format!(
                                 "SECURITY_ABORT: duplicate vetKD session_id {} rejected",
                                 session_id
+                            ))
+                        } else if v.consumed_vetkd_sessions.len() >= MAX_VETKD_DERIVATIONS_PER_KEY {
+                            P2pRpcResponse::Error(format!(
+                                "VETKD_QUERY_CAP_REACHED: {} derivations served under this vetKD key share; rotate the master key (re-run the DKG)",
+                                MAX_VETKD_DERIVATIONS_PER_KEY
                             ))
                         } else if let Some(vet_sh) = v.vetkd_share.clone() {
                             match replica_derive_encrypted_vetkd_share(

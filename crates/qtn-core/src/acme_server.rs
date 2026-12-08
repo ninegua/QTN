@@ -45,7 +45,10 @@ use crate::chain_kernel::{
     TAIL_BLOCK_REWARD_UQTN, TREASURY_POOL_MAX_BPS,
 };
 use crate::csr::{parse_and_verify_mldsa65_csr, verify_and_extract_x509_cert_serial_and_pk};
-use crate::fast_plane::{ConsensusBlockSignature, FastConsensusPlane, PqIccsaCredential};
+use crate::fast_plane::{
+    ConsensusBlockSignature, ConsensusPurpose, ConsensusSession, FastConsensusPlane,
+    PqIccsaCredential,
+};
 use crate::identity::authorize_identity_claim;
 use crate::mtc_cqrp::{
     issue_threshold_mtc_tree_head, MtcTlsHandshakeBundle, SignedMtcTreeHead,
@@ -905,11 +908,19 @@ impl AcmeGatewayState {
 
     fn certify_smt_root(&mut self, height: u64, smt_root: Hash256) -> ConsensusBlockSignature {
         let q: Vec<u32> = (1..=self.chain.fast_consensus.pk.threshold as u32).collect();
-        let r1 = self.chain.fast_consensus.preprocess_round1(&q, &mut self.rng);
-        let sig = self
-            .chain
-            .fast_consensus
-            .certify_block_root_with_view(r1, height, 0, smt_root);
+        // Distinct purpose from the block-finality signature at the same height: separate
+        // challenge domain and pairwise-mask stream.
+        let r1 = self.chain.fast_consensus.preprocess_round1(
+            &q,
+            ConsensusSession {
+                purpose: ConsensusPurpose::SmtRootCertification,
+                height,
+                view_round: 0,
+                state_root: smt_root,
+            },
+            &mut self.rng,
+        );
+        let sig = self.chain.fast_consensus.certify(r1);
         self.block_consensus_sigs.insert(height, sig.clone());
         while self.block_consensus_sigs.len() > MAX_CONSENSUS_SIGS_IN_MEMORY {
             self.block_consensus_sigs.pop_first();
@@ -4336,14 +4347,17 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         }
         let signer_set: Vec<NodeId> = overlap.into_iter().take(threshold).collect();
 
-        // Insert into SMT-CT, settle on-chain Quota/QTN/Sponsor fee, then threshold-sign!
+        // Ordering (all-or-nothing): build the TBS against a STAGED SMT-CT at the explicit
+        // target height -> read-only fee preflight -> threshold-sign -> only then commit the SMT
+        // record and settle the fee in the same block. A signing failure charges nothing and
+        // leaves no "ghost" Active record behind.
         let serial_be = generate_random_serial_16(&mut st.rng);
         let spki_sha256: Hash256 =
             Sha256::digest(encode_spki_ml_dsa_65(&verified_csr.subject_pk)).into();
         let target_height = st.chain.height + 1;
         let expires_at = target_height + validity_blocks;
         let smt_key = cert_smt_key(&st.chain.ica_ski, &serial_be);
-        let prev_smt = st.chain.smt_ct.clone();
+        let mut staged_smt = st.chain.smt_ct.clone();
 
         let rec = CtCertRecord {
             serial_bytes: ByteBuf::from(serial_be.clone()),
@@ -4354,8 +4368,8 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
         };
-        let state_root = st.chain.smt_ct.upsert_record(smt_key, rec, target_height);
-        let smt_proof = st.chain.smt_ct.generate_proof(&smt_key);
+        let state_root = staged_smt.upsert_record(smt_key, rec, target_height);
+        let smt_proof = staged_smt.generate_proof(&smt_key);
 
         let (nb_unix, na_unix, not_before_utc, not_after_utc) = leaf_validity_window(validity_days);
         let cdp_url = format!("{}/pki/crl.pem", st.base_url);
@@ -4377,13 +4391,32 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             smt_ct_proof_bytes: Some(smt_proof.to_bytes()),
         });
 
-        // Pre-check billing & settle block BEFORE consuming a pre-signature bundle!
+        // Read-only affordability check BEFORE consuming a pre-signature bundle.
         let sponsor = st.resolve_sponsor(&acct);
         let finalize_gas = if order.profile_name == "shortlived" {
             GAS_COST_THRESHOLD_X509_SHORTLIVED
         } else {
             GAS_COST_THRESHOLD_X509
         };
+        if let Err(e) = st
+            .chain
+            .preflight_gateway_fee(acct.account_id, sponsor.clone(), finalize_gas)
+        {
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+            return;
+        }
+
+        let (sig_bytes, _win_slot) = match st.p2p_threshold_sign_tbs(&signer_set, &tbs_der) {
+            Ok(s) => s,
+            Err(e) => {
+                // Nothing was charged or recorded.
+                send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
+                return;
+            }
+        };
+
+        // Commit the SMT-CT record and settle the fee in the block at `target_height`.
+        let prev_smt = std::mem::replace(&mut st.chain.smt_ct, staged_smt);
         let fee_rcpt: GatewayFeeReceipt = match st.chain.settle_gateway_operation(
             GATEWAY_PROPOSER_ACCOUNT,
             acct.account_id,
@@ -4391,18 +4424,22 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             finalize_gas,
             &format!("acme-finalize:{}:{}", order.profile_name, ord_domains.join(",")),
         ) {
-            Ok((_, r)) => r,
-            Err(e) => {
+            Ok((blk, r)) if blk.height == target_height => r,
+            Ok((blk, _)) => {
+                // Unreachable under the gateway lock; never release a certificate whose SMT
+                // proof was built for another height.
                 st.chain.smt_ct = prev_smt;
-                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                let detail = format!(
+                    "internal: certificate staged for block #{} but settled in #{}",
+                    target_height, blk.height
+                );
+                send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &detail);
                 return;
             }
-        };
-
-        let (sig_bytes, _win_slot) = match st.p2p_threshold_sign_tbs(&signer_set, &tbs_der) {
-            Ok(s) => s,
             Err(e) => {
-                send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
+                // The signed certificate is discarded (never released).
+                st.chain.smt_ct = prev_smt;
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
                 return;
             }
         };

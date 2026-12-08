@@ -53,7 +53,10 @@ pub use crate::account_id::{
     AccountIdDeriver, AccountIdError,
 };
 use crate::dkg::PqKeyTranscript;
-use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, FastConsensusPlane};
+use crate::fast_plane::{
+    ConsensusBlockSignature, ConsensusPublicKey, ConsensusPurpose, ConsensusSession,
+    FastConsensusPlane,
+};
 use crate::identity::{authorize_identity_claim, IdentityRegistration, IdentityRegistry};
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{is_safe_dns_name, NetworkedP2pCluster, GATEWAY_VETKD_SESSION_NAMESPACE};
@@ -2213,7 +2216,10 @@ pub fn verify_finalized_block(
     {
         return Err("finality signature height/root mismatch".into());
     }
-    if !block.fast_plane_finality_sig.verify(consensus_pk) {
+    if !block
+        .fast_plane_finality_sig
+        .verify_for(consensus_pk, ConsensusPurpose::BlockFinality)
+    {
         return Err("43-of-64 fast-plane BFT finality signature INVALID".into());
     }
     if block.gas_mint_burned_uqtn
@@ -3408,12 +3414,17 @@ impl QuantumTrustChain {
             active_reserve,
         );
         let consensus_quorum: Vec<u32> = (1..=self.fast_consensus.pk.threshold as u32).collect();
-        let r1 = self
-            .fast_consensus
-            .preprocess_round1(&consensus_quorum, &mut self.rng);
-        let fast_plane_finality_sig =
-            self.fast_consensus
-                .certify_block_root_with_view(r1, new_height, 0, block_state_root);
+        let r1 = self.fast_consensus.preprocess_round1(
+            &consensus_quorum,
+            ConsensusSession {
+                purpose: ConsensusPurpose::BlockFinality,
+                height: new_height,
+                view_round: 0,
+                state_root: block_state_root,
+            },
+            &mut self.rng,
+        );
+        let fast_plane_finality_sig = self.fast_consensus.certify(r1);
 
         let pos_seal = ServiceStakedPosSeal {
             proposer_account,
@@ -4856,12 +4867,17 @@ impl QuantumTrustChain {
         );
 
         let consensus_quorum: Vec<u32> = (1..=self.fast_consensus.pk.threshold as u32).collect();
-        let r1 = self
-            .fast_consensus
-            .preprocess_round1(&consensus_quorum, &mut self.rng);
-        let fast_plane_finality_sig =
-            self.fast_consensus
-                .certify_block_root_with_view(r1, new_height, 0, block_state_root);
+        let r1 = self.fast_consensus.preprocess_round1(
+            &consensus_quorum,
+            ConsensusSession {
+                purpose: ConsensusPurpose::BlockFinality,
+                height: new_height,
+                view_round: 0,
+                state_root: block_state_root,
+            },
+            &mut self.rng,
+        );
+        let fast_plane_finality_sig = self.fast_consensus.certify(r1);
 
         let pos_seal = ServiceStakedPosSeal {
             proposer_account,
