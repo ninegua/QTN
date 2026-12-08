@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="QuantumTrust Network avatar">
+  <title>QuantumTrust Network Avatar (Square &amp; Circular Crop Safe)</title>
+  <defs>
+    <pattern id="microgrid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#F0EFEA" stroke-opacity="0.035" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <!-- Anodized Basalt Plate -->
+  <rect width="512" height="512" fill="#0B0D10"/>
+  <rect width="512" height="512" fill="url(#microgrid)"/>
+  <!-- Subtle inner HSM bezel -->
+  <rect x="16" y="16" width="480" height="480" rx="8" fill="none" stroke="#272D38" stroke-width="2"/>
+  <!-- Corner fiducial ticks -->
+  <g stroke="#3A4252" stroke-width="2" fill="none">
+    <path d="M40 56 V40 H56"/>
+    <path d="M456 40 H472 V56"/>
+    <path d="M472 456 V472 H456"/>
+    <path d="M56 472 H40 V456"/>
+  </g>
+  <!-- Quorum Q centered in 288x288 safe zone (fits cleanly inside 512px circular crop) -->
+  <g transform="translate(112 112) scale(4.5)">
+    <g fill="none" stroke="#F0EFEA" stroke-opacity="0.28" stroke-width="1.35">
+      <rect x="49.7" y="4.7" width="9.6" height="9.6" rx="0.7"/>
+      <rect x="19.7" y="19.7" width="9.6" height="9.6" rx="0.7"/>
+      <rect x="34.7" y="19.7" width="9.6" height="9.6" rx="0.7"/>
+      <rect x="19.7" y="34.7" width="9.6" height="9.6" rx="0.7"/>
+      <rect x="4.7" y="49.7" width="9.6" height="9.6" rx="0.7"/>
+    </g>
+    <g fill="#F0EFEA">
+      <rect x="4" y="4" width="11" height="11" rx="0.9"/>
+      <rect x="19" y="4" width="11" height="11" rx="0.9"/>
+      <rect x="34" y="4" width="11" height="11" rx="0.9"/>
+      <rect x="4" y="19" width="11" height="11" rx="0.9"/>
+      <rect x="49" y="19" width="11" height="11" rx="0.9"/>
+      <rect x="4" y="34" width="11" height="11" rx="0.9"/>
+      <rect x="49" y="34" width="11" height="11" rx="0.9"/>
+      <rect x="19" y="49" width="11" height="11" rx="0.9"/>
+      <rect x="34" y="49" width="11" height="11" rx="0.9"/>
+    </g>
+    <g fill="#D9A441">
+      <rect x="34" y="34" width="11" height="11" rx="0.9"/>
+      <rect x="49" y="49" width="11" height="11" rx="0.9"/>
+    </g>
+    <line x1="43" y1="43" x2="51" y2="51" stroke="#D9A441" stroke-width="4.2" stroke-linecap="butt"/>
+  </g>
+</svg>

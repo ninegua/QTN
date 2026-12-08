@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64" role="img" aria-label="QuantumTrust Network Quorum Q mark">
+  <title>QuantumTrust Network — Quorum Q (11-of-16)</title>
+  <!-- 4x4 discrete integer lattice: 11 active shares form symmetric Q (y = x), 5 hollow slots represent f = 5 fault tolerance -->
+  <!-- Hollow fault-tolerance slots (f = 5) -->
+  <g fill="none" stroke="#F0EFEA" stroke-opacity="0.28" stroke-width="1.5">
+    <rect x="49.75" y="4.75" width="9.5" height="9.5" rx="0.75"/>
+    <rect x="19.75" y="19.75" width="9.5" height="9.5" rx="0.75"/>
+    <rect x="34.75" y="19.75" width="9.5" height="9.5" rx="0.75"/>
+    <rect x="19.75" y="34.75" width="9.5" height="9.5" rx="0.75"/>
+    <rect x="4.75" y="49.75" width="9.5" height="9.5" rx="0.75"/>
+  </g>
+  <!-- Active ring shares (9 nodes) -->
+  <g fill="#F0EFEA">
+    <rect x="4" y="4" width="11" height="11" rx="1"/>
+    <rect x="19" y="4" width="11" height="11" rx="1"/>
+    <rect x="34" y="4" width="11" height="11" rx="1"/>
+    <rect x="4" y="19" width="11" height="11" rx="1"/>
+    <rect x="49" y="19" width="11" height="11" rx="1"/>
+    <rect x="4" y="34" width="11" height="11" rx="1"/>
+    <rect x="49" y="34" width="11" height="11" rx="1"/>
+    <rect x="19" y="49" width="11" height="11" rx="1"/>
+    <rect x="34" y="49" width="11" height="11" rx="1"/>
+  </g>
+  <!-- Active gold-pin diagonal lock vector (2 nodes -> 9 + 2 = 11) -->
+  <g fill="#D9A441">
+    <rect x="34" y="34" width="11" height="11" rx="1"/>
+    <rect x="49" y="49" width="11" height="11" rx="1"/>
+  </g>
+  <line x1="43" y1="43" x2="51" y2="51" stroke="#D9A441" stroke-width="4.2" stroke-linecap="butt"/>
+</svg>

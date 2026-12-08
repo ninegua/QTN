@@ -1,6 +1,14 @@
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="brand/wordmark-light.svg">
+    <img alt="QuantumTrust Network" src="brand/wordmark-dark.svg" width="460">
+  </picture>
+</p>
+
 # QuantumTrust Network (`qtn` v0.5.0)
 
-**[English](README.md) | [简体中文](README.zh-CN.md)** · [User Guide](docs/USER_GUIDE.md) · [API Reference](docs/API_REFERENCE.md) · [Blueprint Spec](docs/QUANTUMTRUST_BLUEPRINT.md)
+**[English](README.md) | [简体中文](README.zh-CN.md)** · [User Guide](docs/USER_GUIDE.md) · [API Reference](docs/API_REFERENCE.md) · [Blueprint Spec](docs/QUANTUMTRUST_BLUEPRINT.md) · [Brand Assets](brand/README.md) · [Landing Page](apps/web/README.md)
 
 > **Devnet Prototype Notice (`v0.5.0`)**: `qtn-core` provides a complete, persistent **single-host Devnet prototype** implementing unified ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + `DNS-01` wildcards, `EAB` sponsor billing), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, `COSE_Sign1` Passkey transactions, CBOR/WAL persistence, and `qtn-cli`. **Do NOT use in production or custody real assets.** Multi-host BFT networking (e.g., Malachite / CometBFT), interactive malicious-secure MPC DKG/truncation (the threshold signers currently use an in-process **trusted dealer**), encrypted P2P transport (mTLS / `X25519MLKEM768`), multi-vantage `CAA` checks, and FIPS 140-3 Level 3 HSM integration are tracked on the mainnet roadmap (see [Blueprint §3.1 and §5](docs/QUANTUMTRUST_BLUEPRINT.md)).
 
@@ -71,8 +79,10 @@ qtn/
 │   └── qtn-cli/                        # Standalone CLI crate (`qtn-cli` binary)
 │       ├── Cargo.toml
 │       └── src/main.rs                 # Zero-dependency CLI (keygen/vanity/tx/iccsa/vetkd/verify)
+├── brand/                              # HSM Monolith x Quorum Q brand kit (SVG/PNG/ICO, OG card, tokens.json)
 ├── sdks/                               # Multi-language SDKs (rust, ts, python, go, swift, kotlin)
-├── apps/                               # Client apps (mobile/PWA Passkey operator app, explorer, wallet)
+├── apps/
+│   └── web/                            # Zero-dependency bilingual static landing page (quantumtrust.network)
 ├── scripts/
 │   ├── verify_openssl.py               # Independent OpenSSL 4.1+ X.509v3 chain, EKU, AIA/CDP & CRL verifier
 │   └── e2e_acme_client.py              # 16-stage live ACME v2 + persistence + qtn-cli E2E suite

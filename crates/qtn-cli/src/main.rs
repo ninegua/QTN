@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -524,10 +524,21 @@ fn submit_signed_tx(
 }
 
 fn print_help() {
+    let use_color = std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none();
+    let (gold, dim, bold, reset) = if use_color {
+        ("\x1b[38;2;217;164;65m", "\x1b[2m", "\x1b[1m", "\x1b[0m")
+    } else {
+        ("", "", "", "")
+    };
+    let version = env!("CARGO_PKG_VERSION");
     println!(
-        r#"qtn-cli v0.5.0 — QuantumTrust Network User & Developer CLI
-
-GLOBAL FLAGS:
+        "  ■ ■ ■ {dim}□{reset}   {bold}QuantumTrust Network{reset}  {dim}qtn-cli v{version}{reset}\n  \
+         ■ {dim}□ □{reset} ■   Sovereign Post-Quantum PKI & Key-Derivation CLI\n  \
+         ■ {dim}□{reset} {gold}◆{reset} ■   {dim}FIPS 204 ML-DSA-65 · 11-of-16 Root G1 · COSE -49{reset}\n  \
+         {dim}□{reset} ■ ■ {gold}◆{reset}   {dim}CAA: 0 issue \"quantumtrust.network\"{reset}\n"
+    );
+    println!(
+        r#"GLOBAL FLAGS:
   --url <URL>     Node HTTP base URL (default: http://127.0.0.1:18880)
 
 NOTE ON ACCOUNT IDS:

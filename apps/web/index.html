@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>QuantumTrust Network | Sovereign Post-Quantum PKI &amp; Key-Derivation Chain</title>
+  <meta name="description" content="Self-sustaining sovereign post-quantum PKI and confidential key-derivation blockchain. NIST FIPS 204 ML-DSA-65, ACME v2, RFC 9881, and pure burn-and-mint Gas.">
+  <meta name="theme-color" content="#0B0D10">
+
+  <!-- OpenGraph / Social Card -->
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://quantumtrust.network/">
+  <meta property="og:title" content="QuantumTrust Network">
+  <meta property="og:description" content="Sovereign post-quantum PKI and key-derivation chain. Standard ACME v2, threshold ML-DSA-65, and deterministic integer consensus.">
+  <meta property="og:image" content="assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="QuantumTrust Network">
+  <meta name="twitter:description" content="No single key. No floating point. Threshold ML-DSA-65 over standard ACME v2.">
+  <meta name="twitter:image" content="assets/og-card.png">
+
+  <!-- Favicons -->
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/favicon-32x32.png">
+  <link rel="icon" href="assets/favicon.ico" sizes="any">
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/apple-touch-icon.png">
+
+  <link rel="stylesheet" href="styles.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main-content" data-i18n="skip">Skip to content</a>
+
+  <!-- Single-line Header (64px) -->
+  <header class="site-header">
+    <div class="container nav-inner">
+      <a class="brand-link" href="#top" aria-label="QuantumTrust Network Home">
+        <img src="assets/logo-mark.svg" alt="" width="28" height="28">
+        <span class="brand-name">Quantum<span>Trust</span></span>
+      </a>
+
+      <nav aria-label="Primary">
+        <ul class="nav-links">
+          <li><a href="#architecture" data-i18n="nav.arch">Dual Roots</a></li>
+          <li><a href="#cryptography" data-i18n="nav.crypto">Cryptography</a></li>
+          <li><a href="#economics" data-i18n="nav.econ">Economics</a></li>
+          <li><a href="#roadmap" data-i18n="nav.roadmap">Roadmap</a></li>
+        </ul>
+      </nav>
+
+      <div class="nav-actions">
+        <div class="lang-toggle" role="group" aria-label="Language">
+          <button type="button" id="lang-en" aria-pressed="true" data-lang-btn="en">EN</button>
+          <button type="button" id="lang-zh" aria-pressed="false" data-lang-btn="zh">中文</button>
+        </div>
+        <a class="btn btn-primary btn-sm nav-cta-desktop" href="#quickstart" data-i18n="cta.devnet">Run Devnet</a>
+        <button type="button" class="nav-menu-btn" id="mobile-menu-btn" aria-expanded="false" aria-controls="mobile-drawer" data-i18n="nav.menu">Menu</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="mobile-drawer" id="mobile-drawer" hidden>
+    <ul>
+      <li><a href="#architecture" data-i18n="nav.arch">Dual Roots</a></li>
+      <li><a href="#cryptography" data-i18n="nav.crypto">Cryptography</a></li>
+      <li><a href="#economics" data-i18n="nav.econ">Economics</a></li>
+      <li><a href="#quickstart" data-i18n="cta.devnet">Run Devnet</a></li>
+      <li><a href="#roadmap" data-i18n="nav.roadmap">Roadmap</a></li>
+    </ul>
+  </div>
+
+  <main id="main-content">
+    <!-- Band 1: Asymmetric Hero (strictly 4 text elements on left + interactive 11-of-16 Quorum Q plate on right) -->
+    <section class="hero" id="top">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="hero-deadline" id="deadline-pill">
+            <span class="hero-deadline-bar" aria-hidden="true"></span>
+            <span id="deadline-text">CHROME 164+ P-256 CA SUNSET · T-97 DAYS (2027-03-15)</span>
+          </div>
+
+          <h1 class="hero-title" id="hero-title">
+            No single key.<br>No <span class="accent-word">floating point.</span>
+          </h1>
+
+          <p class="hero-sub" data-i18n="hero.sub">
+            A sovereign post-quantum PKI and key-derivation chain. Standard ACME v2, threshold ML-DSA-65, and pure burn-and-mint Gas.
+          </p>
+
+          <div class="hero-actions">
+            <a class="btn btn-primary" href="#quickstart" data-i18n="cta.devnet">Run Devnet</a>
+            <a class="btn btn-secondary" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/QUANTUMTRUST_BLUEPRINT.md" target="_blank" rel="noopener noreferrer" data-i18n="cta.blueprint">Read Blueprint</a>
+          </div>
+        </div>
+
+        <!-- Interactive 11-of-16 Threshold Quorum Specimen -->
+        <aside class="specimen-plate" aria-label="Interactive 11-of-16 Root Quorum specimen">
+          <div class="specimen-head">
+            <div>
+              <div class="specimen-dn">CN=QuantumTrust Root G1</div>
+              <div class="specimen-org" data-i18n="spec.org">O=QuantumTrust Authority · Devnet Prototype</div>
+            </div>
+            <span class="quorum-pill" id="quorum-pill" data-valid="true" aria-live="polite">QUORUM 11/16</span>
+          </div>
+
+          <div class="specimen-body">
+            <div class="lattice-wrap">
+              <div class="lattice-grid" id="quorum-grid" data-valid="true" data-bridge="true" role="group" aria-label="16 threshold root signer shares">
+                <span class="lattice-bridge" aria-hidden="true"></span>
+              </div>
+              <span class="mono" style="font-size:0.6875rem;color:var(--slate)" data-i18n="hero.axis">4×4 LATTICE · y = x</span>
+            </div>
+
+            <div class="specimen-info">
+              <p class="specimen-prompt" data-i18n="hero.prompt">Toggle any share offline</p>
+              <p class="specimen-desc" data-i18n="hero.plateDesc">
+                Genesis root uses 11-of-16 threshold ML-DSA-65. Keep at least 11 active to reach finality (fault tolerance f = 5).
+              </p>
+              <div class="specimen-controls">
+                <button type="button" class="btn-micro" id="quorum-reset" data-i18n="hero.reset">Reset Q (11/16)</button>
+                <button type="button" class="btn-micro" id="quorum-fault" data-i18n="hero.drop">Drop 1 share</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="specimen-foot">
+            <div class="spec-kv">
+              <span class="spec-k" data-i18n="spec.alg">ALGORITHM</span>
+              <span class="spec-v">ML-DSA-65 (COSE -49)</span>
+            </div>
+            <div class="spec-kv">
+              <span class="spec-k" data-i18n="spec.eku">EKU ISOLATION</span>
+              <span class="spec-v">strict id-kp-serverAuth</span>
+            </div>
+            <div class="spec-kv">
+              <span class="spec-k" data-i18n="spec.slot">FINALITY SLOT</span>
+              <span class="spec-v">2.0 s · 43-of-64 NTT</span>
+            </div>
+            <div class="spec-kv">
+              <span class="spec-k" data-i18n="spec.status">SIGNING STATE</span>
+              <span class="spec-v" id="quorum-state-text" data-state="ok">VALID · 11 ACTIVE</span>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- Band 2: Interactive DNS CAA Authorization Builder + Protocol Standards Strip -->
+    <section class="caa-band" id="caa" aria-label="DNS CAA authorization record generator">
+      <div class="container">
+        <div class="caa-layout">
+          <div class="field-group">
+            <label class="field-label" for="caa-domain" data-i18n="caa.label">Authorize your domain (RFC 8659)</label>
+            <input id="caa-domain" class="text-input" type="text" value="example.com" placeholder="example.com" autocomplete="off" spellcheck="false">
+          </div>
+
+          <div>
+            <div class="caa-controls-row">
+              <span class="field-label" data-i18n="caa.recordLabel">DNS CAA record (checked within 8 h of finalize)</span>
+              <label class="checkbox-label" for="caa-wild">
+                <input type="checkbox" id="caa-wild">
+                <span data-i18n="caa.wild">Wildcard (issuewild)</span>
+              </label>
+            </div>
+            <div class="code-bar">
+              <code id="caa-output">example.com. IN CAA 0 issue "quantumtrust.network"</code>
+              <span class="copy-wrap">
+                <button type="button" class="copy-button" command="--copy" commandfor="caa-output" data-i18n="btn.copy">Copy</button>
+                <span class="copy-tip" role="status"></span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="standards-row">
+          <span data-i18n="caa.standards">WIRE &amp; PKI STANDARDS</span>
+          <ul class="standards-list">
+            <li>NIST FIPS 204</li>
+            <li>RFC 9881</li>
+            <li>RFC 9964</li>
+            <li>RFC 9052 / 9053</li>
+            <li>RFC 8949 CBOR</li>
+            <li>RFC 8555 ACME v2</li>
+            <li>RFC 9773 ARI</li>
+            <li>RFC 8659 CAA</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 3: Dual-Track Parallel Roots (Visual Plate + Accessible Tabs) -->
+    <section class="band reveal-band" id="architecture">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="arch.title">Two trust roots on one consensus chain</h2>
+          <p data-i18n="arch.lead">
+            Browser root programs take years of audits. QuantumTrust ships a sovereign machine-identity root immediately while advancing public WebPKI compliance in parallel.
+          </p>
+        </div>
+
+        <div class="dual-grid">
+          <figure class="plate-frame" style="margin:0">
+            <img src="assets/vault-optics-plate.png" alt="Dual-track anodized titanium manifold branching from a single gold root apex into silver Track A and gold Track B channels" width="960" height="640" loading="lazy">
+            <figcaption class="plate-caption" data-i18n="arch.caption">
+              Left channel: Track A public WebPKI compliance root. Right channel: Track B sovereign native root. Shared PoS-BFT finality substrate.
+            </figcaption>
+          </figure>
+
+          <div class="tabs-root" data-tabs>
+            <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Trust root tracks">
+              <button type="button" class="tab-btn" role="tab" id="tab-track-b" aria-selected="true" focusgroupstart data-i18n="arch.tabB">Track B · Sovereign Root</button>
+              <button type="button" class="tab-btn" role="tab" id="tab-track-a" aria-selected="false" data-i18n="arch.tabA">Track A · Public WebPKI</button>
+            </div>
+
+            <div class="tabpanels-stack">
+              <div role="tabpanel" aria-labelledby="tab-track-b" tabindex="0">
+                <div class="panel-body">
+                  <p class="track-summary" data-i18n="arch.bSummary">
+                    Launches first to generate sustainable fee demand without waiting for CCADB approval. Built for autonomous AI agents, multi-cloud mTLS, encrypted messaging, IoT fleets, and confidential key derivation.
+                  </p>
+                  <div class="track-facts">
+                    <div class="fact-box">
+                      <div class="fact-label" data-i18n="arch.relying">RELYING PARTIES</div>
+                      <div class="fact-val" data-i18n="arch.bRelying">AI Agent networks (PQ-ICCSA), service meshes, dMsg, Web3 RPC nodes.</div>
+                    </div>
+                    <div class="fact-box">
+                      <div class="fact-label" data-i18n="arch.custody">KEY CUSTODY</div>
+                      <div class="fact-val" data-i18n="arch.bCustody">Threshold 9-of-13 / 11-of-16 ML-DSA-65 backed by staked QTN slashing.</div>
+                    </div>
+                    <div class="fact-box">
+                      <div class="fact-label" data-i18n="arch.verify">VERIFICATION</div>
+                      <div class="fact-val" data-i18n="arch.bVerify">Offline light-client check of 43-of-64 NTT finality plus compact SMT proof.</div>
+                    </div>
+                    <div class="fact-box">
+                      <div class="fact-label" data-i18n="arch.extra">CONFIDENTIAL PRIMITIVE</div>
+                      <div class="fact-val" data-i18n="arch.bExtra">PQ-vetKD: 9-of-13 ZK-verified MLWE-KEM with no single decryption point.</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div role="tabpanel" aria-labelledby="tab-track-a" hidden="until-found">
+                <div class="panel-body">
+                  <p class="track-summary" data-i18n="arch.aSummary">
+                    Engineered for Chrome 2027 CQRP, Mozilla, and Apple root inclusion. Enforces strict EKU isolation, sub-100-day inclusive validity, and independent third-party log mirror cosignatures.
+                  </p>
+                  <div class="track-facts">
+                    <div class="fact-box">
+                      <div class="fact-label" data-i18n="arch.relying">RELYING PARTIES</div>
+                      <div class="fact-val" data-i18n="arch.aRelying">Public browsers (Chrome 164+ CQRS), TLS endpoints, standard ACME clients.</div>
+                    </div>
+                    <div class="fact-box">
+                      <div class="fact-label" data-i18n="arch.custody">KEY CUSTODY</div>
+                      <div class="fact-val" data-i18n="arch.aCustody">QuantumTrust Authority foundation with off-the-shelf FIPS 140-3 Level 3 HSM t-of-n cosigning.</div>
+                    </div>
+                    <div class="fact-box">
+                      <div class="fact-label" data-i18n="arch.format">CERTIFICATE FORMAT</div>
+                      <div class="fact-val" data-i18n="arch.aFormat">IETF PLANTS dense Merkle Tree Certificates (7d short-lived + ARI) and RFC 9881 X.509 fallback.</div>
+                    </div>
+                    <div class="fact-box">
+                      <div class="fact-label" data-i18n="arch.revocation">REVOCATION INFRA</div>
+                      <div class="fact-val" data-i18n="arch.aRevocation">ICA CRL (/pki/crl.pem) plus Root-signed ICA CRL (/pki/root-crl.pem), monotonic cRLNumber.</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 4: 4-Cell Asymmetric Bento Grid (Cryptographic Hardening) -->
+    <section class="band band-alt reveal-band" id="cryptography">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="crypto.title">Discrete lattice cryptography, verified end to end</h2>
+          <p data-i18n="crypto.lead">
+            Every signature, blinding factor, proof, and consensus calculation runs in checked integer arithmetic over zero-dependency Rust.
+          </p>
+        </div>
+
+        <div class="bento-grid">
+          <!-- Cell 1 (7 cols): CNC Machined HSM Lattice Plate -->
+          <article class="bento-cell bento-wide">
+            <div class="bento-media">
+              <img src="assets/hsm-lattice-plate.png" alt="Anodized basalt hardware security module faceplate housing 11 populated contact pads and 5 empty cavities forming the Quorum Q" width="1200" height="750" loading="lazy">
+            </div>
+            <div class="bento-media-foot">
+              <h3 data-i18n="crypto.plateTitle">11-of-16 Threshold ML-DSA-65</h3>
+              <span class="mono" style="font-size:0.75rem;color:var(--gold)" data-i18n="crypto.plateMeta">6×6 full-rank Pedersen blinding · ker(Bᵀ) = {0}</span>
+            </div>
+          </article>
+
+          <!-- Cell 2 (5 cols): Interactive pq_lock One-Way Ratchet -->
+          <article class="bento-cell bento-narrow">
+            <div class="bento-pad">
+              <div>
+                <h3 data-i18n="crypto.lockTitle">Irreversible pq_lock ratchet</h3>
+                <p data-i18n="crypto.lockDesc">
+                  Start with classical ES256 passkeys or ACME accounts, rotate via keyChange to ML-DSA-65, and engage pq_lock. Once enabled, classical COSE -7 is permanently rejected across every state-mutating route.
+                </p>
+              </div>
+
+              <div class="ratchet-box">
+                <div class="ratchet-head">
+                  <span style="color:var(--slate)" data-i18n="crypto.lockPolicy">ACCOUNT AUTH POLICY</span>
+                  <span class="ratchet-status" id="ratchet-status" data-locked="false">DUAL-ALG</span>
+                </div>
+                <div class="ratchet-switch">
+                  <button type="button" class="ratchet-btn" id="ratchet-es" data-active="true">ES256 (-7)</button>
+                  <span class="mono" style="color:var(--slate)" aria-hidden="true">→</span>
+                  <button type="button" class="ratchet-btn" id="ratchet-ml" data-active="false">ML-DSA-65 + lock</button>
+                </div>
+                <div class="ratchet-msg-row" id="ratchet-msg-row" data-tone="idle" role="status">
+                  <span id="ratchet-msg" data-i18n="crypto.lockIdle">Select ML-DSA-65 to engage lock.</span>
+                  <button type="button" class="link-btn" id="ratchet-reset" hidden data-i18n="crypto.lockReset">Reset demo</button>
+                </div>
+              </div>
+            </div>
+          </article>
+
+          <!-- Cell 3 (5 cols): Honest SMT Proof Size Scaling (Real Data from BLUEPRINT.md) -->
+          <article class="bento-cell bento-narrow bento-dark">
+            <div class="bento-pad">
+              <div>
+                <h3 data-i18n="crypto.smtTitle">Logarithmic SMT proof footprint</h3>
+                <p data-i18n="crypto.smtDesc">
+                  256-level SHA3-256 Sparse Merkle CT tree (110 B fixed header plus 32 B per non-empty sibling). Verified prototype sizes from the protocol blueprint:
+                </p>
+              </div>
+
+              <svg class="smt-chart" viewBox="0 0 420 205" role="img" aria-label="CompressedSmtProof byte sizes from 142 bytes at 2 certificates to 960 bytes at 100 million certificates">
+                <g stroke="#272D38" stroke-width="1">
+                  <line x1="56" y1="22" x2="404" y2="22" stroke-dasharray="3 3"/>
+                  <line x1="56" y1="62" x2="404" y2="62" stroke-dasharray="3 3"/>
+                  <line x1="56" y1="102" x2="404" y2="102" stroke-dasharray="3 3"/>
+                  <line x1="56" y1="142" x2="404" y2="142"/>
+                </g>
+                <g fill="#8B93A3" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="end">
+                  <text x="48" y="26">1000 B</text>
+                  <text x="48" y="66">667 B</text>
+                  <text x="48" y="106">333 B</text>
+                  <text x="48" y="146">0 B</text>
+                </g>
+                <!-- Bars scaled linearly against max 1000B -> 120px height (y=142 base) -->
+                <g>
+                  <rect x="76" y="123" width="44" height="19" rx="1" fill="#8B93A3"/>
+                  <text x="98" y="116" fill="#F0EFEA" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="middle">158 B</text>
+                  <text x="98" y="162" fill="#A4AAB6" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="middle">2-3</text>
+
+                  <rect x="142" y="90" width="44" height="52" rx="1" fill="#8B93A3"/>
+                  <text x="164" y="83" fill="#F0EFEA" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="middle">429 B</text>
+                  <text x="164" y="162" fill="#A4AAB6" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="middle">1K</text>
+
+                  <rect x="208" y="52" width="44" height="90" rx="1" fill="#D9A441"/>
+                  <text x="230" y="45" fill="#D9A441" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700" text-anchor="middle">748 B</text>
+                  <text x="230" y="162" fill="#D9A441" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="middle">1M</text>
+
+                  <rect x="274" y="40" width="44" height="102" rx="1" fill="#F0EFEA"/>
+                  <text x="296" y="33" fill="#F0EFEA" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="middle">854 B</text>
+                  <text x="296" y="162" fill="#A4AAB6" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="middle">10M</text>
+
+                  <rect x="340" y="27" width="44" height="115" rx="1" fill="#F0EFEA"/>
+                  <text x="362" y="20" fill="#F0EFEA" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="middle">960 B</text>
+                  <text x="362" y="162" fill="#A4AAB6" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="middle">100M</text>
+                </g>
+                <text x="230" y="189" fill="#8B93A3" font-family="ui-monospace, Menlo, monospace" font-size="11" text-anchor="middle" data-i18n="crypto.smtAxis">ACTIVE CERTIFICATES (LOG SCALE)</text>
+              </svg>
+            </div>
+          </article>
+
+          <!-- Cell 4 (7 cols): 2x2 Core Security Parameters -->
+          <article class="bento-cell bento-wide">
+            <div class="bento-pad">
+              <div>
+                <h3 data-i18n="crypto.paramsTitle">Core protocol primitives</h3>
+                <p data-i18n="crypto.paramsDesc">
+                  Single source of truth inside the ledger. Every gateway mutation seals as a typed SystemOp and replays deterministically into the V7 state root.
+                </p>
+              </div>
+              <div class="param-grid">
+                <div class="param-tile">
+                  <div class="param-num gold">165-bit</div>
+                  <div class="param-title">QUANTUM MLWE · FIPS 204</div>
+                  <div class="param-note" data-i18n="crypto.p1">Exact U[-4, 4] mod-9 sum with w₁-only truncation and rejected-slot zeroize.</div>
+                </div>
+                <div class="param-tile">
+                  <div class="param-num">43-of-64</div>
+                  <div class="param-title">NTT FAST BFT · N = 2,560</div>
+                  <div class="param-note" data-i18n="crypto.p2">52-bit prime Q_C = 2⁵² − 4095 with strict domain-separated challenges.</div>
+                </div>
+                <div class="param-tile">
+                  <div class="param-num">9-of-13</div>
+                  <div class="param-title">PQ-vetKD · 257-BIT ID SPACE</div>
+                  <div class="param-note" data-i18n="crypto.p3">Each replica verifies a Fiat-Shamir MLWE proof before releasing any share.</div>
+                </div>
+                <div class="param-tile">
+                  <div class="param-num">126-bit</div>
+                  <div class="param-title">CSPRNG SERIAL ENTROPY</div>
+                  <div class="param-note" data-i18n="crypto.p4">Derived from proposer block_entropy, exceeding CA/B BR 64-bit floor.</div>
+                </div>
+              </div>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 5: Full-Width Interactive E-RoT Pure-BME Economics Simulator -->
+    <section class="band reveal-band" id="economics">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="econ.title">E-RoT pure burn-and-mint economics</h2>
+          <p data-i18n="econ.lead">
+            No staking free quotas, no fiat oracle, and no reverse Gas redemption. Simulate steady-state QTN burn, EMA recycling, and five-pool rewards below.
+          </p>
+        </div>
+
+        <div class="erot-shell">
+          <div class="erot-grid">
+            <div class="erot-controls">
+              <div class="slider-block">
+                <div class="slider-top">
+                  <label for="sl-mtc" data-i18n="econ.slMtc">Daily MTC 7-day certs</label>
+                  <span class="slider-val" id="val-mtc">100,000 / day</span>
+                </div>
+                <input type="range" id="sl-mtc" min="0" max="500000" step="10000" value="100000">
+                <span class="slider-hint" data-i18n="econ.costMtc">2 Gas per cert · IETF PLANTS / CQRP short-lived</span>
+              </div>
+
+              <div class="slider-block">
+                <div class="slider-top">
+                  <label for="sl-x509" data-i18n="econ.slX509">Daily X.509 90-day certs</label>
+                  <span class="slider-val" id="val-x509">5,000 / day</span>
+                </div>
+                <input type="range" id="sl-x509" min="0" max="50000" step="1000" value="5000">
+                <span class="slider-hint" data-i18n="econ.costX509">120 Gas per cert · RFC 9881 threshold ML-DSA-65</span>
+              </div>
+
+              <div class="slider-block">
+                <div class="slider-top">
+                  <label for="sl-vetkd" data-i18n="econ.slVetkd">Daily PQ-vetKD derivations</label>
+                  <span class="slider-val" id="val-vetkd">10,000 / day</span>
+                </div>
+                <input type="range" id="sl-vetkd" min="0" max="100000" step="2000" value="10000">
+                <span class="slider-hint" data-i18n="econ.costVetkd">50 Gas per derivation · zero single-point KMS</span>
+              </div>
+
+              <div class="slider-block">
+                <div class="slider-top">
+                  <label for="sl-rate" data-i18n="econ.slRate">Assumed mint rate (QTN / 1,000 Gas)</label>
+                  <span class="slider-val" id="val-rate">40 QTN</span>
+                </div>
+                <input type="range" id="sl-rate" min="5" max="200" step="5" value="40">
+                <span class="slider-hint" data-i18n="econ.costRate">Dual-layer controller: r_reserve floor + 1h Stock-Flow</span>
+              </div>
+
+              <div class="preset-row" role="group" aria-label="Simulation presets">
+                <button type="button" class="btn-micro" data-preset="early" data-i18n="econ.preEarly">Early Network</button>
+                <button type="button" class="btn-micro" data-preset="balanced" data-i18n="econ.preBal">Equilibrium</button>
+                <button type="button" class="btn-micro" data-preset="scale" data-i18n="econ.preScale">50M Burn Scale</button>
+              </div>
+            </div>
+
+            <div class="erot-readout" aria-live="polite">
+              <div class="kpi-grid">
+                <div class="kpi-box">
+                  <div class="kpi-label" data-i18n="econ.kpiBurn">ANNUAL QTN BURNED (100%)</div>
+                  <div class="kpi-value" id="out-burn" data-tone="burn">18,980,000</div>
+                  <div class="kpi-sub" id="out-gas-day">1,300,000 Gas / day</div>
+                </div>
+                <div class="kpi-box">
+                  <div class="kpi-label" data-i18n="econ.kpiDelta">NET ANNUAL SUPPLY DELTA</div>
+                  <div class="kpi-value" id="out-delta" data-tone="deflate">-10,293,000</div>
+                  <div class="kpi-sub" id="out-delta-note">Tail 3.942M + 25% EMA − Burn</div>
+                </div>
+                <div class="kpi-box">
+                  <div class="kpi-label" data-i18n="econ.kpiNetBurn">PERMANENT NET BURN (75%)</div>
+                  <div class="kpi-value" id="out-net75">14,235,000</div>
+                  <div class="kpi-sub" data-i18n="econ.kpiNetSub">Self-burn attacks always lose QTN</div>
+                </div>
+                <div class="kpi-box">
+                  <div class="kpi-label" data-i18n="econ.kpiBudget">NODE SECURITY BUDGET / YR</div>
+                  <div class="kpi-value" id="out-budget">8,687,000</div>
+                  <div class="kpi-sub" id="out-recycle">Includes 4,745,000 recycled QTN</div>
+                </div>
+              </div>
+
+              <div>
+                <div class="pools-head">
+                  <span data-i18n="econ.poolsTitle">FIVE-POOL PROOF-OF-SERVICE SPLIT (PERPETUAL TAIL BASELINE)</span>
+                  <span>35 / 40 / 15 / 7 / 3</span>
+                </div>
+                <div class="pool-bar" role="img" aria-label="Five-pool allocation: 35% Validators, 40% L2 Signers, 15% Archive Mirrors, 7% Treasury, 3% Insurance">
+                  <span class="pool-seg pool-seg-val"></span>
+                  <span class="pool-seg pool-seg-sig"></span>
+                  <span class="pool-seg pool-seg-arc"></span>
+                  <span class="pool-seg pool-seg-tre"></span>
+                  <span class="pool-seg pool-seg-ins"></span>
+                </div>
+                <div class="pool-legend">
+                  <div class="pool-item">
+                    <span class="pool-pct"><span class="pool-swatch" style="background:#F0EFEA"></span>35%</span>
+                    <span class="pool-name" data-i18n="pool.val">L1 Validators</span>
+                    <span class="pool-qtn" id="pool-val-qtn">3.04M QTN</span>
+                  </div>
+                  <div class="pool-item">
+                    <span class="pool-pct"><span class="pool-swatch" style="background:#D9A441"></span>40%</span>
+                    <span class="pool-name" data-i18n="pool.sig">L2 Signers</span>
+                    <span class="pool-qtn" id="pool-sig-qtn">3.47M QTN</span>
+                  </div>
+                  <div class="pool-item">
+                    <span class="pool-pct"><span class="pool-swatch" style="background:#8B93A3"></span>15%</span>
+                    <span class="pool-name" data-i18n="pool.arc">MTC Archive</span>
+                    <span class="pool-qtn" id="pool-arc-qtn">1.30M QTN</span>
+                  </div>
+                  <div class="pool-item">
+                    <span class="pool-pct"><span class="pool-swatch" style="background:#4E5768"></span>7%</span>
+                    <span class="pool-name" data-i18n="pool.tre">Treasury</span>
+                    <span class="pool-qtn" id="pool-tre-qtn">0.61M QTN</span>
+                  </div>
+                  <div class="pool-item">
+                    <span class="pool-pct"><span class="pool-swatch" style="background:#E05A47"></span>3%</span>
+                    <span class="pool-name" data-i18n="pool.ins">Insurance*</span>
+                    <span class="pool-qtn" id="pool-ins-qtn">0.26M QTN</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="zero-gas-banner">
+            <span data-i18n="econ.zeroGas"><strong>REVOCATION = 0 GAS</strong> · Prepaid at issuance and exempt from block rate limits so compromised keys are never blocked.</span>
+            <span class="mono" data-i18n="econ.insNote">*Insurance excess above 5% supply auto-burns (excluded from EMA).</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 6: Centered Terminal Quickstart Deck -->
+    <section class="band band-alt reveal-band" id="quickstart">
+      <div class="container console-deck">
+        <div class="section-head">
+          <h2 data-i18n="qs.title">Run a persistent Devnet in 60 seconds</h2>
+          <p data-i18n="qs.lead">
+            Build two Rust workspace binaries (qtn-core and qtn-cli) with atomic CBOR persistence, 39 HTTP routes, and standard ACME v2.
+          </p>
+        </div>
+
+        <div class="tabs-root" data-tabs>
+          <div class="tablist" focusgroup="tablist nomemory" role="tablist" aria-label="Quickstart commands">
+            <button type="button" class="tab-btn" role="tab" id="tab-qs-build" aria-selected="true" focusgroupstart data-i18n="qs.tabBuild">1. Build &amp; Test</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-qs-node" aria-selected="false" data-i18n="qs.tabNode">2. Start Node</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-qs-cli" aria-selected="false" data-i18n="qs.tabCli">3. Keygen &amp; Burn Gas</button>
+            <button type="button" class="tab-btn" role="tab" id="tab-qs-proof" aria-selected="false" data-i18n="qs.tabProof">4. Verify Proof</button>
+          </div>
+
+          <div class="tabpanels-stack">
+            <div role="tabpanel" aria-labelledby="tab-qs-build" tabindex="0">
+              <div class="console-panel">
+                <div class="console-toolbar">
+                  <span>bash · rustc workspace</span>
+                  <span class="copy-wrap">
+                    <button type="button" class="copy-button" command="--copy" commandfor="code-build" data-i18n="btn.copy">Copy</button>
+                    <span class="copy-tip" role="status"></span>
+                  </span>
+                </div>
+                <pre><code id="code-build">git clone https://github.com/quantumtrust-network/qtn.git
+cd qtn
+cargo test --release --workspace --all-targets
+cargo build --release --workspace --bins</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" aria-labelledby="tab-qs-node" hidden="until-found">
+              <div class="console-panel">
+                <div class="console-toolbar">
+                  <span>bash · qtn-core daemon</span>
+                  <span class="copy-wrap">
+                    <button type="button" class="copy-button" command="--copy" commandfor="code-node" data-i18n="btn.copy">Copy</button>
+                    <span class="copy-tip" role="status"></span>
+                  </span>
+                </div>
+                <pre><code id="code-node"># Secure defaults (public DNS HTTP-01, CAA check, faucet off)
+./target/release/qtn-core --serve --data-dir ./my-qtn-devnet --dns-resolver 1.1.1.1:53
+
+# Or local-only development mode (loopback HTTP-01 + devnet faucet)
+./target/release/qtn-core --serve --dev --data-dir ./my-qtn-devnet</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" aria-labelledby="tab-qs-cli" hidden="until-found">
+              <div class="console-panel">
+                <div class="console-toolbar">
+                  <span>bash · qtn-cli (ML-DSA-65 + COSE_Sign1 CBOR)</span>
+                  <span class="copy-wrap">
+                    <button type="button" class="copy-button" command="--copy" commandfor="code-cli" data-i18n="btn.copy">Copy</button>
+                    <span class="copy-tip" role="status"></span>
+                  </span>
+                </div>
+                <pre><code id="code-cli">./target/release/qtn-cli keygen --alg mldsa65 --out alice.json
+./target/release/qtn-cli faucet --key alice.json --liquid 500 --pq-lock
+./target/release/qtn-cli tx burn-gas --key alice.json --gas 200 --cbor
+./target/release/qtn-cli account --key alice.json</code></pre>
+              </div>
+            </div>
+
+            <div role="tabpanel" aria-labelledby="tab-qs-proof" hidden="until-found">
+              <div class="console-panel">
+                <div class="console-toolbar">
+                  <span>bash · light client + 16-stage E2E</span>
+                  <span class="copy-wrap">
+                    <button type="button" class="copy-button" command="--copy" commandfor="code-proof" data-i18n="btn.copy">Copy</button>
+                    <span class="copy-tip" role="status"></span>
+                  </span>
+                </div>
+                <pre><code id="code-proof"># Verify leaf -> Merkle path -> V7 state root -> 43-of-64 finality sig
+./target/release/qtn-cli verify account-proof --id &lt;22-char-account-id&gt;
+
+# Run 16-stage live ACME v2 + cold-restart + CLI suite (OpenSSL 4.1+)
+python3 -B scripts/e2e_acme_client.py</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Band 7: Engineering Honesty Matrix (Devnet Boundary vs Mainnet Gates) -->
+    <section class="band reveal-band" id="roadmap">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="road.title">Honest prototype boundary</h2>
+          <p data-i18n="road.lead">
+            Cryptographic trust starts with refusing to overclaim. Today qtn-core is a single-host persistent Devnet prototype, not for production custody.
+          </p>
+        </div>
+
+        <div class="honesty-grid">
+          <div class="honesty-col shipped">
+            <span class="honesty-tag" data-i18n="road.shippedTag">VERIFIED IN DEVNET v0.5.0</span>
+            <div class="honesty-items">
+              <div class="honesty-item">
+                <strong data-i18n="road.s1t">Full ACME v2 &amp; WebPKI loop</strong>
+                <span data-i18n="road.s1d">ML-DSA-65 and ES256 accounts, HTTP-01 with SSRF guard, DNS-01 wildcards, keyChange + pqLock, RFC 8659 CAA, dynamic ARI, and Root-signed ICA CRL.</span>
+              </div>
+              <div class="honesty-item">
+                <strong data-i18n="road.s2t">Block-sealed SystemOps &amp; V7 replay</strong>
+                <span data-i18n="road.s2d">Every ledger mutation writes through a finalized block. replay_block reproduces state roots end to end with light-client account proofs.</span>
+              </div>
+              <div class="honesty-item">
+                <strong data-i18n="road.s3t">Atomic CBOR &amp; WAL persistence</strong>
+                <span data-i18n="road.s3d">Integer-keyed RFC 8949 snapshots (state.cbor), 0600 devnet key storage, and per-replica fsynced tombstone logs surviving cold restarts.</span>
+              </div>
+              <div class="honesty-item">
+                <strong data-i18n="road.s4t">Automated verification suites</strong>
+                <span data-i18n="road.s4d">48 release workspace tests, 39 HTTP routes, independent OpenSSL 4.1+ X.509/CRL checker, and 16-stage live E2E test runner.</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="honesty-col gates">
+            <span class="honesty-tag" data-i18n="road.gatesTag">MAINNET PRODUCTION GATES</span>
+            <div class="honesty-items">
+              <div class="honesty-item">
+                <strong data-i18n="road.g1t">Multi-host BFT consensus</strong>
+                <span data-i18n="road.g1d">Replace single-host cluster daemon with geographically distributed Malachite / CometBFT networking and encrypted mTLS / X25519MLKEM768 transport.</span>
+              </div>
+              <div class="honesty-item">
+                <strong data-i18n="road.g2t">Malicious-secure interactive MPC DKG</strong>
+                <span data-i18n="road.g2d">Replace the in-process trusted dealer with verifiable threshold key generation, binding blinding commitments, and identifiable abort.</span>
+              </div>
+              <div class="honesty-item">
+                <strong data-i18n="road.g3t">Multi-vantage CAA &amp; domain validation</strong>
+                <span data-i18n="road.g3d">Upgrade single-vantage DNS checking to multi-ASN consensus validation compliant with CA/B Forum MPIC requirements.</span>
+              </div>
+              <div class="honesty-item">
+                <strong data-i18n="road.g4t">FIPS 140-3 Level 3 HSM &amp; formal proofs</strong>
+                <span data-i18n="road.g4d">Integrate certified HSM cosigning for Track A, WebTrust/ETSI audits, dense PLANTS MTC storage, and ROS/vetKD formal security proofs.</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-grid">
+      <div class="footer-brand">
+        <a class="brand-link" href="#top">
+          <img src="assets/logo-mark.svg" alt="" width="24" height="24">
+          <span class="brand-name">Quantum<span>Trust</span> Network</span>
+        </a>
+        <p class="footer-meta">
+          O=QuantumTrust Authority · CN=QuantumTrust Root G1<br>
+          CAA: 0 issue &quot;quantumtrust.network&quot; · Apache-2.0
+        </p>
+      </div>
+
+      <ul class="footer-links">
+        <li><a href="https://github.com/quantumtrust-network/qtn" target="_blank" rel="noopener noreferrer" data-i18n="foot.github">GitHub</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/API_REFERENCE.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.api">API Reference (39)</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.guide">User Guide</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/ACCOUNT_ID_DESIGN.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.acct">AccountId Spec</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/tree/main/brand" target="_blank" rel="noopener noreferrer" data-i18n="foot.brand">Brand Kit</a></li>
+      </ul>
+    </div>
+  </footer>
+</body>
+</html>

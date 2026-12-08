@@ -1,6 +1,14 @@
+<p align="left">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="brand/wordmark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="brand/wordmark-light.svg">
+    <img alt="QuantumTrust Network" src="brand/wordmark-dark.svg" width="460">
+  </picture>
+</p>
+
 # QuantumTrust Network (`qtn` v0.5.0)
 
-**[English](README.md) | [简体中文](README.zh-CN.md)** · [用户与开发者指南](docs/USER_GUIDE.zh-CN.md) · [API 参考](docs/API_REFERENCE.md) · [协议蓝图](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md)
+**[English](README.md) | [简体中文](README.zh-CN.md)** · [用户与开发者指南](docs/USER_GUIDE.zh-CN.md) · [API 参考](docs/API_REFERENCE.md) · [协议蓝图](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md) · [品牌资产](brand/README.md) · [官网页面](apps/web/README.md)
 
 > **本地测试网原型声明（`v0.5.0`）**：`qtn-core` 当前提供完整的**单机持久化本地测试网（Devnet）**最小可用闭环，支持统一 ACME v2（`ML-DSA-65` + `ES256`、`HTTP-01` + `DNS-01` 泛域名、`EAB` 赞助代付）、Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`、`COSE_Sign1` Passkey 交易、CBOR/WAL 磁盘持久化与 `qtn-cli` 命令行工具。**严禁直接用于生产环境或托管真实资产。** 多主机 BFT 共识网络（Malachite / CometBFT）、可抵御恶意参与方的交互式 MPC DKG/截断协议（当前门限签名者依赖进程内**可信发牌方**）、P2P 传输层加密（mTLS / `X25519MLKEM768`）、多视点 `CAA` 核验及 FIPS 140-3 Level 3 HSM 集成均在主网路线图中（详见[协议蓝图 §3.1 与 §5](docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md)）。
 
@@ -71,8 +79,10 @@ qtn/
 │   └── qtn-cli/                        # 独立命令行 crate（`qtn-cli` 二进制）
 │       ├── Cargo.toml
 │       └── src/main.rs                 # 零依赖 CLI（keygen / vanity / tx / iccsa / vetkd / verify）
+├── brand/                              # 暗曜格晶 x Quorum Q 品牌资产库（SVG/PNG/ICO、OG 卡片、tokens.json）
 ├── sdks/                               # 多语言 SDK 目录（rust / ts / python / go / swift / kotlin）
-├── apps/                               # 客户端应用目录（手机/PWA 运维 App、浏览器、钱包）
+├── apps/
+│   └── web/                            # 零依赖双语静态官网 Landing Page（quantumtrust.network）
 ├── scripts/
 │   ├── verify_openssl.py               # 基于 OpenSSL 4.1+ 的独立 X.509v3 链、EKU、AIA/CDP 与 CRL 验证器
 │   └── e2e_acme_client.py              # 16 阶段 ACME v2 + 持久化 + CLI 端到端实机测试

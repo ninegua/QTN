@@ -1,0 +1,13 @@
+Unicode Quorum Q (default terminal banner):
+
+  ■ ■ ■ □   QuantumTrust Network
+  ■ □ □ ■   Sovereign Post-Quantum PKI & Key-Derivation Chain
+  ■ □ ◆ ■   FIPS 204 ML-DSA-65 · 11-of-16 Root G1 · COSE -49
+  □ ■ ■ ◆   CAA: 0 issue "quantumtrust.network"
+
+Pure ASCII fallback (7-bit terminals / logs):
+
+  # # # .   QuantumTrust Network
+  # . . #   Sovereign Post-Quantum PKI & Key-Derivation Chain
+  # . * #   FIPS 204 ML-DSA-65 | 11-of-16 Root G1 | COSE -49
+  . # # *   CAA: 0 issue "quantumtrust.network"
