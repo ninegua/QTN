@@ -41,7 +41,7 @@ An `AccountId` is a fixed-width **128-bit (16-byte)** identifier with three equi
 ### 2.2 Strict Base64URL No-Padding Rules
 
 > [!IMPORTANT]
-> **Non-canonical trailing bits MUST be rejected.**  
+> **Non-canonical trailing bits MUST be rejected.**
 > 16 bytes = 128 bits, while 22 Base64URL characters encode $22 \times 6 = 132$ bits, leaving **4 trailing padding bits**. Allowing non-zero trailing bits would create **16 distinct strings for the same `AccountId`**, enabling routing ambiguity and `vetKD` identity malleability.
 
 ```text
@@ -59,8 +59,8 @@ A canonical `AccountId` string MUST satisfy all of the following:
 5. Equivalent regex: `^[A-Za-z0-9_-]{21}[AQgw]$`.
 
 > [!WARNING]
-> **ASCII order ≠ Base64URL numeric order.**  
-> In ASCII, `'-' (45) < '0'-'9' (48..57) < 'A'-'Z' (65..90) < '_' (95) < 'a'-'z' (97..122)`, whereas Base64URL values follow `A-Z (0..25) < a-z (26..51) < 0-9 (52..61) < - (62) < _ (63)`.  
+> **ASCII order ≠ Base64URL numeric order.**
+> In ASCII, `'-' (45) < '0'-'9' (48..57) < 'A'-'Z' (65..90) < '_' (95) < 'a'-'z' (97..122)`, whereas Base64URL values follow `A-Z (0..25) < a-z (26..51) < 0-9 (52..61) < - (62) < _ (63)`.
 > Example: `_AAAAAAAAAAAAAAAAAAAAA` has a larger `u128` value (`0xFC...`) than `aAAAAAAAAAAAAAAAAAAAAA` (`0x68...`), yet `'_' < 'a'` in ASCII. Consensus trees and indexes MUST sort by `[u8; 16]` / `u128`, never by Base64URL string order.
 
 ### 2.3 Encoding Trade-Offs
@@ -343,7 +343,7 @@ sequenceDiagram
 
 ### 8.1 Derivation Vectors
 
-**ES256 (`alg = -7`) — NIST P-256 Generator $G$ (canonical 33-byte compressed SEC1)**:  
+**ES256 (`alg = -7`) — NIST P-256 Generator $G$ (canonical 33-byte compressed SEC1)**:
 `pk_hex = 036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296`
 
 | `nonce` (`u128`) | 16-Byte Hex | `u128` (Decimal) | 22-Char Base64URL | Notes |

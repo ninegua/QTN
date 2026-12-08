@@ -2,8 +2,8 @@
 
 **[English](governance-and-roles.md) | [简体中文](governance-and-roles.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
-> **Version**: v1.0 (grounded in the `qtn v0.5.0` protocol baseline)  
-> **Scope**: Multi-party governance topology upon `QuantumTrust Network` mainnet launch, on-chain cryptographic and economic rights/obligations, and off-chain legal contract mappings required for public browser root-store inclusion (CCADB / Chrome CQRP / Mozilla / Apple).  
+> **Version**: v1.0 (grounded in the `qtn v0.5.0` protocol baseline)
+> **Scope**: Multi-party governance topology upon `QuantumTrust Network` mainnet launch, on-chain cryptographic and economic rights/obligations, and off-chain legal contract mappings required for public browser root-store inclusion (CCADB / Chrome CQRP / Mozilla / Apple).
 > **Compliance Notice**: This document specifies protocol architecture, incentive alignment, and industry-standard PKI governance mappings (RFC 3647 / CA/B Forum BR / WebTrust / ETSI). It does not constitute formal legal advice for any specific jurisdiction; binding mainnet legal instruments must be reviewed by qualified legal counsel retained by the Authority.
 
 ---

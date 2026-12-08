@@ -2,8 +2,8 @@
 
 **[English](governance-and-roles.md) | [简体中文](governance-and-roles.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
-> **版本**：v1.0（基于 `qtn v0.5.0` 协议基线）  
-> **适用范围**：`QuantumTrust Network` 主网上线后的多主体治理架构、链上密码学/经济学权责边界，以及对接公共浏览器根证书库（CCADB / Chrome CQRP / Mozilla / Apple）所需的链下法律契约映射。  
+> **版本**：v1.0（基于 `qtn v0.5.0` 协议基线）
+> **适用范围**：`QuantumTrust Network` 主网上线后的多主体治理架构、链上密码学/经济学权责边界，以及对接公共浏览器根证书库（CCADB / Chrome CQRP / Mozilla / Apple）所需的链下法律契约映射。
 > **合规声明**：本文档为协议架构与治理机制设计规范，旨在对齐密码学状态机与行业标准（RFC 3647 / CA/B Forum BR / WebTrust / ETSI），不构成针对特定司法辖区的执业法律意见；主网正式法律文本须由基金会执业律师审定。
 
 ---

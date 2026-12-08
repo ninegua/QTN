@@ -41,7 +41,7 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 ### 2.2 严格 Base64URL No-Padding 规则
 
 > [!IMPORTANT]
-> **必须拒绝非规范末尾填充位（Non-Canonical Trailing Bits）。**  
+> **必须拒绝非规范末尾填充位（Non-Canonical Trailing Bits）。**
 > 16 字节 = 128 bit，而 22 个 Base64URL 字符编码 $22 \times 6 = 132$ bit，多出 **4 个末尾填充位**。若允许非零填充位，同一个 `AccountId` 将对应 **16 种不同字符串**，引发路由歧义与 `vetKD` 身份延展性漏洞。
 
 ```text
@@ -59,8 +59,8 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 5. 等价正则表达式：`^[A-Za-z0-9_-]{21}[AQgw]$`。
 
 > [!WARNING]
-> **ASCII 字典序 ≠ Base64URL 数值序。**  
-> ASCII 码顺序为 `'-' (45) < '0'-'9' (48..57) < 'A'-'Z' (65..90) < '_' (95) < 'a'-'z' (97..122)`，而 Base64URL 码值顺序为 `A-Z (0..25) < a-z (26..51) < 0-9 (52..61) < - (62) < _ (63)`。  
+> **ASCII 字典序 ≠ Base64URL 数值序。**
+> ASCII 码顺序为 `'-' (45) < '0'-'9' (48..57) < 'A'-'Z' (65..90) < '_' (95) < 'a'-'z' (97..122)`，而 Base64URL 码值顺序为 `A-Z (0..25) < a-z (26..51) < 0-9 (52..61) < - (62) < _ (63)`。
 > 示例：`_AAAAAAAAAAAAAAAAAAAAA` 的 `u128` 数值（`0xFC...`）大于 `aAAAAAAAAAAAAAAAAAAAAA`（`0x68...`），但 ASCII 比较 `'_' < 'a'`。共识树与索引必须按 `[u8; 16]` / `u128` 排序，严禁按 Base64URL 字符串排序。
 
 ### 2.3 编码方案对比
@@ -343,7 +343,7 @@ sequenceDiagram
 
 ### 8.1 派生正向向量
 
-**ES256（`alg = -7`）— NIST P-256 生成元 $G$（规范 33 字节压缩 SEC1）**：  
+**ES256（`alg = -7`）— NIST P-256 生成元 $G$（规范 33 字节压缩 SEC1）**：
 `pk_hex = 036b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296`
 
 | `nonce` (`u128`) | 16 字节 Hex | `u128`（十进制） | 22 字符 Base64URL | 说明 |

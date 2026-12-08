@@ -2,7 +2,7 @@
 
 **[English](whitepaper.md) | [简体中文](whitepaper.zh-CN.md)** · [协议与密码学蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
-**后量子门限公钥基础设施（Threshold PKI）与机密密钥派生主权公链**  
+**后量子门限公钥基础设施（Threshold PKI）与机密密钥派生主权公链**
 *Trust a quorum, not a key vault. — 信任交给门限，而非单点密钥库。*
 
 - **文档版本**：v1.0（对齐 `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 7` 协议基线）

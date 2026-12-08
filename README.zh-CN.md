@@ -6,11 +6,11 @@
   </picture>
 </p>
 
-# QuantumTrust Network (`qtn`)
+# QuantumTrust Network (`QTN`)
 
 **[English](README.md) | [简体中文](README.zh-CN.md)** · [官方网站 (`quantumtrust.network`)](https://quantumtrust.network) · [白皮书](docs/whitepaper.zh-CN.md) · [用户与开发者指南](docs/user-guide.zh-CN.md) · [协议蓝图](docs/blueprint.zh-CN.md) · [治理与权责](docs/governance-and-roles.zh-CN.md) · [API 参考](docs/api-reference.md)
 
-**信任交给门限，而非单点密钥库。**（*Trust a quorum, not a key vault.*）  
+**信任交给门限，而非单点密钥库。**（*Trust a quorum, not a key vault.*）
 开源（Apache-2.0）的**后量子门限证书颁发机构（Threshold CA）与机密密钥派生主权公链**——没有任何单一服务器、单一公司或单点硬件密钥库完整持有根私钥。
 
 ---
@@ -21,7 +21,7 @@
 1. **量子破解倒计时**：现有的 RSA 与椭圆曲线（`P-256`）证书在量子计算面前不再安全——Chrome 已宣布自 **`2027-03-15`** 起停止信任新的 `P-256` CA 密钥体系。
 2. **单点密钥库风险与握手膨胀**：传统 CA 将根签名权限集中在单一机构的硬件密钥库（HSM Key Vault）中，一旦被入侵或违规签发便会导致全局信任崩塌；而如果只是简单地把传统 X.509 证书链换成后量子签名，每次 HTTPS 握手体积会暴涨至 `15–25 KB`。
 
-**QuantumTrust Network（`qtn`）** 从底层同时解决这两个问题：
+**QuantumTrust Network（`QTN`）** 从底层同时解决这两个问题：
 
 - **门限协同签发（`11-of-16` 法定多数，告别单点密钥库）** — 将符合 NIST 标准的 **`ML-DSA-65`（FIPS 204）** 后量子根密钥拆分为 16 个独立分片，必须满 11 个节点达成一致才能签发；每次签发、密钥轮换与吊销都封入可逐块重放审计的 PoS-BFT 区块链。
 - **不足 `1 KB` 的极速证明与永久免费吊销** — 采用默克尔树证书（MTC），即使全网活跃证书达到 **1 亿张**，握手包含证明依然 **`< 1 KB`（约 `960 B`）**。紧急吊销成本在发证时已预付（**恒为 `0 Gas`**），私钥一旦泄露随时可立即免费吊销，绝不因余额不足受阻。
@@ -92,5 +92,5 @@ qtn/
 
 ## 开源协议
 
-本项目基于 [Apache-2.0](LICENSE) 开源许可发布。  
+本项目基于 [Apache-2.0](LICENSE) 开源许可发布。
 签发机构标识：`O=QuantumTrust Authority, CN=QuantumTrust Root G1` · DNS CAA：`0 issue "quantumtrust.network"`

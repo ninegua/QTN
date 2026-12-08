@@ -6,11 +6,11 @@
   </picture>
 </p>
 
-# QuantumTrust Network (`qtn`)
+# QuantumTrust Network (`QTN`)
 
 **[English](README.md) | [简体中文](README.zh-CN.md)** · [Website (`quantumtrust.network`)](https://quantumtrust.network) · [Whitepaper](docs/whitepaper.md) · [User Guide](docs/user-guide.md) · [Blueprint](docs/blueprint.md) · [Governance](docs/governance-and-roles.md) · [API Reference](docs/api-reference.md)
 
-**Trust a quorum, not a key vault.**  
+**Trust a quorum, not a key vault.**
 An open-source (Apache-2.0) **post-quantum Certificate Authority (CA)** and **confidential key-derivation public blockchain** where no single server, company, or hardware vault ever holds the root private key.
 
 ---
@@ -21,7 +21,7 @@ Today's digital trust has two structural weak points:
 1. **Quantum vulnerability**: Traditional RSA and elliptic-curve (`P-256`) certificates face quantum decryption threats—and Chrome stops trusting new `P-256` CA key hierarchies starting **`2027-03-15`**.
 2. **Single-vault risk & handshake bloat**: Traditional CAs store root authority inside a single organization's HSM key vault (one breach or mis-issuance breaks trust everywhere), while naively switching classic X.509 chains to post-quantum signatures bloats every TLS handshake to `15–25 KB`.
 
-**QuantumTrust Network (`qtn`)** solves both problems at the root:
+**QuantumTrust Network (`QTN`)** solves both problems at the root:
 
 - **Threshold Signing (`11-of-16` Quorum, Zero Single Key Vault)** — Splits NIST-standard post-quantum **`ML-DSA-65` (FIPS 204)** CA keys across independent signers. Certificates issue only when a threshold quorum concurs, and every issuance, rotation, and revocation is permanently auditable on a replayable PoS-BFT ledger.
 - **Under `1 KB` Handshake Proofs & Free Emergency Revocation** — Compresses post-quantum certificate proofs from `15–25 KB` to **`< 1 KB` (`~960 B` even at 100 million active certificates)** via Merkle Tree Certificates (MTC). Emergency certificate revocations are prepaid at issuance (**always `0 Gas`**) so leaked keys can be revoked immediately, even with an empty balance.
@@ -92,5 +92,5 @@ qtn/
 
 ## License
 
-Licensed under [Apache-2.0](LICENSE).  
+Licensed under [Apache-2.0](LICENSE).
 Authority DN: `O=QuantumTrust Authority, CN=QuantumTrust Root G1` · DNS CAA: `0 issue "quantumtrust.network"`

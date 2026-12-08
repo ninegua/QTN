@@ -2,7 +2,7 @@
 
 **[English](whitepaper.md) | [简体中文](whitepaper.zh-CN.md)** · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
-**A Sovereign Post-Quantum Threshold PKI & Confidential Key-Derivation Public Blockchain**  
+**A Sovereign Post-Quantum Threshold PKI & Confidential Key-Derivation Public Blockchain**
 *Trust a quorum, not a key vault.*
 
 - **Document Version**: v1.0 (Aligned with `qtn v0.5.0` / `STORAGE_SCHEMA_VERSION = 7`)
@@ -63,7 +63,7 @@ QTN resolves both crises simultaneously by replacing opaque key vaults with **ve
 
 ## 2. Design Philosophy & Five First Principles
 
-Every subsystem in `qtn` is governed by five non-negotiable engineering principles:
+Every subsystem in `QTN` is governed by five non-negotiable engineering principles:
 
 1. **Quorum Over Key Vault**: Across the `11-of-16` Root CA, `9-of-13` Issuing CA, `43-of-64` fast-finality BFT validator set, and `9-of-13` `PQ-vetKD` committee, the target mainnet architecture ensures full private keys never assemble inside any single-point key vault.
 2. **Zero-Float Bit-Exact Determinism**: From polynomial Number Theoretic Transforms (NTT) and Sparse Merkle Tree proof compression to token emission decay, 30-day EMA burn recycling, and dual-layer fee-rate control, the consensus kernel executes **zero floating-point operations**, relying exclusively on checked integer arithmetic and RFC 8949 canonical integer-keyed CBOR serialization.
