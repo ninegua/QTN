@@ -729,7 +729,7 @@ fn read_dns_name(packet: &[u8], start: usize) -> Result<(String, usize), String>
     }
 }
 
-fn build_dns_query(txid: u16, qname: &str, qtype: u16) -> Result<Vec<u8>, String> {
+pub(crate) fn build_dns_query(txid: u16, qname: &str, qtype: u16) -> Result<Vec<u8>, String> {
     let clean = qname.trim_end_matches('.');
     if clean.is_empty() || clean.len() > 253 {
         return Err("invalid DNS qname length".into());
@@ -754,7 +754,7 @@ fn build_dns_query(txid: u16, qname: &str, qtype: u16) -> Result<Vec<u8>, String
 
 /// Parses a response and checks that it answers EXACTLY our question (`txid`, QR bit, opcode,
 /// one echoed question with the same name/type/class). Returns `(truncated, response)`.
-fn parse_dns_response(
+pub(crate) fn parse_dns_response(
     resp: &[u8],
     txid: u16,
     qname: &str,
@@ -953,7 +953,7 @@ pub struct CaaProperty {
     pub value: String,
 }
 
-fn parse_caa_rdata(rdata: &[u8]) -> Result<CaaProperty, String> {
+pub(crate) fn parse_caa_rdata(rdata: &[u8]) -> Result<CaaProperty, String> {
     let flags = *rdata.first().ok_or("empty CAA RDATA")?;
     let tag_len = *rdata.get(1).ok_or("truncated CAA RDATA")? as usize;
     if tag_len == 0 || tag_len > 15 {

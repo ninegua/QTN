@@ -39,6 +39,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
 pub const DEFAULT_PUBLIC_CRL_URL: &str = "https://pki.quantumtrust.network/crl.pem";
+/// CRL issued by the ROOT CA (lists revoked CA certificates); the ICA certificate's CDP points
+/// here, so the intermediate itself can be revoked (an ICA can not revoke itself in its own CRL).
+pub const DEFAULT_PUBLIC_ROOT_CRL_URL: &str = "https://pki.quantumtrust.network/root-crl.pem";
 pub const DEFAULT_PUBLIC_ICA_URL: &str = "https://pki.quantumtrust.network/ica.pem";
 
 const DACME_ATT_CTX: &[u8] = b"qtn-dacme-chain-attest-v3";
@@ -493,7 +496,7 @@ impl QuantumTrustPkiBlockchain {
             dns_sans: vec![],
             email_sans: vec![],
             uri_sans: vec![],
-            crl_dp_url: Some(DEFAULT_PUBLIC_CRL_URL.to_string()),
+            crl_dp_url: Some(DEFAULT_PUBLIC_ROOT_CRL_URL.to_string()),
             ca_issuers_url: None,
             smt_ct_proof_bytes: Some(ica_proof.to_bytes()),
         });

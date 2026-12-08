@@ -72,8 +72,9 @@ use crate::storage::{
     STORAGE_SCHEMA_VERSION,
 };
 use crate::time_util::{
-    compute_ari_window_rfc3339, format_rfc3339_from_unix, leaf_validity_window, unix_now_secs,
-    x509_now_utc, x509_offset_days_utc, DEFAULT_LEAF_VALIDITY_DAYS, SHORTLIVED_LEAF_VALIDITY_DAYS,
+    compute_ari_window_rfc3339, format_rfc3339_from_unix, format_x509_time_from_unix,
+    leaf_validity_window, parse_x509_time, unix_now_secs, x509_now_utc,
+    DEFAULT_LEAF_VALIDITY_DAYS, SHORTLIVED_LEAF_VALIDITY_DAYS,
 };
 use crate::x509::{
     assemble_x509_certificate_der, assemble_x509_crl_der, build_tbs_certificate_der,
@@ -524,6 +525,12 @@ const MAX_CONSENSUS_SIGS_IN_MEMORY: usize = 256;
 /// Maximum age of a CAA check at issuance time (CA/B Forum BR §3.2.2.8: 8 hours).
 const CAA_MAX_AGE_SECS: u64 = 8 * 3_600;
 
+/// `nextUpdate - thisUpdate` of both CRLs (days).
+pub const CRL_VALIDITY_DAYS: u64 = 7;
+/// CRLs are re-signed on revocation, and when fetched while older than this (half of the
+/// `nextUpdate` horizon).
+pub const CRL_REFRESH_SECS: u64 = CRL_VALIDITY_DAYS * 86_400 / 2;
+
 /// DNS proof for a Track B URI SAN: the URI host must be one of the order's DNS identifiers
 /// (which are validated by the same order before finalization).
 fn order_validates_host(order_domains: &[String], host: &str) -> Result<(), String> {
@@ -796,6 +803,14 @@ pub struct AcmeGatewayState {
     pub latest_mtc_tree_head: SignedMtcTreeHead,
     pub mtc_window_id: u64,
     pub latest_crl_der: Vec<u8>,
+    /// Root-signed CRL of revoked CA certificates (CDP of the ICA certificate).
+    pub latest_root_crl_der: Vec<u8>,
+    /// `thisUpdate` (UNIX s) of the current ICA / Root CRLs; re-signed when older than
+    /// [`CRL_REFRESH_SECS`] so relying parties never see an expired `nextUpdate`.
+    pub(crate) crl_this_update_unix: u64,
+    pub(crate) root_crl_this_update_unix: u64,
+    /// Last CRL number issued (monotonic across both CRL scopes).
+    pub(crate) last_crl_number: u64,
     pub block_consensus_sigs: BTreeMap<u64, ConsensusBlockSignature>,
     pub next_vetkd_session: u64,
     /// Maps EAB sponsor `kid` -> standard registered on-chain `AccountId`.
@@ -876,7 +891,76 @@ impl AcmeGatewayState {
         }
     }
 
-    fn rebuild_and_sign_crl(&mut self, this_update_utc: &str, crl_number: u64) -> Result<(), String> {
+    /// Monotonic CRL number (`max(last + 1, unix_now)`, RFC 5280 §5.2.3), so numbers keep
+    /// increasing across restarts without persisting a counter.
+    fn next_crl_number(&mut self) -> u64 {
+        self.last_crl_number = self.last_crl_number.saturating_add(1).max(unix_now_secs());
+        self.last_crl_number
+    }
+
+    /// Re-signs the ICA and Root CRLs when they are older than [`CRL_REFRESH_SECS`] (half of
+    /// the `nextUpdate` horizon), so a quiet CA never publishes an expired CRL.
+    fn refresh_crls_if_stale(&mut self) {
+        self.refresh_crls_if_stale_at(unix_now_secs());
+    }
+
+    pub(crate) fn refresh_crls_if_stale_at(&mut self, now: u64) {
+        if now >= self.crl_this_update_unix.saturating_add(CRL_REFRESH_SECS) {
+            if let Err(e) = self.rebuild_and_sign_crl(&x509_now_utc()) {
+                eprintln!("[qtn-core] WARNING: ICA CRL refresh failed: {}", e);
+            }
+        }
+        if now >= self.root_crl_this_update_unix.saturating_add(CRL_REFRESH_SECS) {
+            if let Err(e) = self.rebuild_and_sign_root_crl() {
+                eprintln!("[qtn-core] WARNING: Root CRL refresh failed: {}", e);
+            }
+        }
+    }
+
+    /// Signs the Root CA's CRL: every revoked SMT-CT record issued by the Root (i.e. CA
+    /// certificates, keyed `cert_smt_key(root_ski, serial)`).
+    fn rebuild_and_sign_root_crl(&mut self) -> Result<(), String> {
+        let this_unix = unix_now_secs();
+        let this_update_utc = format_x509_time_from_unix(this_unix);
+        let root_ski = self.root_ca.ski;
+        let revoked_entries: Vec<RevokedEntry> = self
+            .chain
+            .smt_ct
+            .records
+            .iter()
+            .filter(|(key, rec)| **key == cert_smt_key(&root_ski, &rec.serial_bytes))
+            .filter_map(|(key, rec)| match rec.status {
+                CertLifecycleStatus::Revoked { reason_code } => Some(RevokedEntry {
+                    serial_be: rec.serial_bytes.to_vec(),
+                    revocation_utc: self
+                        .chain
+                        .smt_ct
+                        .revocation_dates
+                        .get(key)
+                        .cloned()
+                        .unwrap_or_else(|| this_update_utc.clone()),
+                    reason_code,
+                }),
+                _ => None,
+            })
+            .collect();
+        let crl_number = self.next_crl_number();
+        let tbs_crl = build_tbs_crl_der(
+            &self.root_ca.dn,
+            &root_ski,
+            &this_update_utc,
+            &format_x509_time_from_unix(this_unix + CRL_VALIDITY_DAYS * 86_400),
+            crl_number,
+            &revoked_entries,
+        );
+        let root_quorum: Vec<NodeId> = (1..=self.root_ca.transcript.threshold as u32).collect();
+        let (sig, _) = self.root_ca.threshold_sign_x509_tbs(&root_quorum, &tbs_crl)?;
+        self.latest_root_crl_der = assemble_x509_crl_der(&tbs_crl, &sig);
+        self.root_crl_this_update_unix = this_unix;
+        Ok(())
+    }
+
+    fn rebuild_and_sign_crl(&mut self, this_update_utc: &str) -> Result<(), String> {
         let mut revoked_entries = Vec::new();
         for (key, rec) in &self.chain.smt_ct.records {
             if let CertLifecycleStatus::Revoked { reason_code } = rec.status {
@@ -894,7 +978,9 @@ impl AcmeGatewayState {
                 });
             }
         }
-        let next_update_utc = x509_offset_days_utc(7);
+        let this_unix = parse_x509_time(this_update_utc).unwrap_or_else(unix_now_secs);
+        let next_update_utc = format_x509_time_from_unix(this_unix + CRL_VALIDITY_DAYS * 86_400);
+        let crl_number = self.next_crl_number();
         let tbs_crl = build_tbs_crl_der(
             &self.chain.ica_dn,
             &self.chain.ica_ski,
@@ -906,6 +992,7 @@ impl AcmeGatewayState {
         let signer_set: Vec<NodeId> = (1..=self.chain.ica_transcript.threshold as u32).collect();
         let (crl_sig, _) = self.p2p_threshold_sign_tbs(&signer_set, &tbs_crl)?;
         self.latest_crl_der = assemble_x509_crl_der(&tbs_crl, &crl_sig);
+        self.crl_this_update_unix = this_unix;
         Ok(())
     }
 
@@ -1342,6 +1429,10 @@ pub fn start_gateway_with_config(
         latest_mtc_tree_head: placeholder_head,
         mtc_window_id: 1,
         latest_crl_der: Vec::new(),
+        latest_root_crl_der: Vec::new(),
+        crl_this_update_unix: 0,
+        root_crl_this_update_unix: 0,
+        last_crl_number: 0,
         block_consensus_sigs: BTreeMap::new(),
         next_vetkd_session: 1,
         sponsor_accounts,
@@ -1406,9 +1497,11 @@ pub fn start_gateway_with_config(
             state.certify_smt_root(h, r);
         }
         let now_utc = x509_now_utc();
-        state.rebuild_and_sign_crl(&now_utc, 1)?;
+        state.rebuild_and_sign_crl(&now_utc)?;
         state.persist_snapshot();
     }
+    // The Root CRL is cheap to re-sign and not persisted: issue it on every start.
+    state.rebuild_and_sign_root_crl()?;
 
     let shared = Arc::new(Mutex::new(state));
     let shared_srv = Arc::clone(&shared);
@@ -2238,8 +2331,16 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         return;
     }
 
-    if req.method == "GET" && req.path == "/pki/crl.pem" {
-        let pem = to_pem("X509 CRL", &shared_state.lock().unwrap().latest_crl_der);
+    if req.method == "GET" && (req.path == "/pki/crl.pem" || req.path == "/pki/root-crl.pem") {
+        let mut st = shared_state.lock().unwrap();
+        st.refresh_crls_if_stale();
+        let der = if req.path == "/pki/crl.pem" {
+            &st.latest_crl_der
+        } else {
+            &st.latest_root_crl_der
+        };
+        let pem = to_pem("X509 CRL", der);
+        drop(st);
         write_http_response(
             &mut stream,
             200,
@@ -4923,7 +5024,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             let _ = st.chain.produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![]);
         }
 
-        if let Err(e) = st.rebuild_and_sign_crl(&rev_utc, target_height) {
+        if let Err(e) = st.rebuild_and_sign_crl(&rev_utc) {
             // The revocation itself stands (it is already on the ledger); only the CRL refresh
             // failed and is retried by the next revocation / CRL request.
             send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);

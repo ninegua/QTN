@@ -504,6 +504,18 @@ def main():
         crl = x509.load_pem_x509_crl(crl_pem)
         assert crl.is_signature_valid(ica_cert.public_key())
         assert crl.get_revoked_certificate_by_serial_number(leaf_cert.serial_number) is not None
+        assert crl.next_update_utc > datetime.datetime.now(datetime.timezone.utc)
+        # The ICA's own CDP points at the ROOT-signed CRL (so the intermediate can be revoked).
+        ica_cdp = ica_cert.extensions.get_extension_for_class(x509.CRLDistributionPoints).value
+        assert any(gn.value.endswith("/root-crl.pem") for dp in ica_cdp for gn in dp.full_name)
+        _, _, root_crl_pem = http_req("GET", f"{BASE_URL}/pki/root-crl.pem")
+        open(os.path.join(CERTS_OUT_DIR, "root.crl.pem"), "wb").write(root_crl_pem)
+        root_crl = x509.load_pem_x509_crl(root_crl_pem)
+        assert root_crl.is_signature_valid(root_cert.public_key()) and root_crl.issuer == root_cert.subject
+        assert root_crl.get_revoked_certificate_by_serial_number(ica_cert.serial_number) is None
+        crl_num = crl.extensions.get_extension_for_class(x509.CRLNumber).value.crl_number
+        root_crl_num = root_crl.extensions.get_extension_for_class(x509.CRLNumber).value.crl_number
+        assert crl_num != root_crl_num and min(crl_num, root_crl_num) > 1_700_000_000
         _, _, ab_after = http_req("GET", f"{BASE_URL}/acme/renewal-info/{ari_id}")
         ari_after = json.loads(ab_after)
         assert ari_after["qtnRevoked"] is True and ari_after["suggestedWindow"]["start"] < ari_before["suggestedWindow"]["start"]
