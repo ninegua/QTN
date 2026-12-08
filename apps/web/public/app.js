@@ -2,7 +2,8 @@
  * Zero external runtime dependencies.
  * Implements:
  * - Bilingual EN / ZH-CN i18n switcher (?lang=, localStorage, navigator.language)
- * - Live UTC countdown to Chrome 164+ ECDSA P-256 CA sunset (2027-03-15)
+ * - Live UTC countdown to Chrome's ECDSA P-256 CA key distrust (2027-03-15)
+ * - All user-facing copy lives in the I18N dictionary ({name} placeholders via fmt())
  * - Interactive 11-of-16 Quorum Q threshold lattice (4x4, f = 5)
  * - RFC 8659 DNS CAA record builder + Invoker Commands copy buttons with fallback
  * - Accessible tabs (focusgroup + hidden="until-found" + beforematch + keyboard fallback)
@@ -25,7 +26,7 @@
 
   const I18N = {
     en: {
-      pageTitle: 'QuantumTrust Network | Sovereign Post-Quantum PKI & Key-Derivation Chain',
+      pageTitle: 'QuantumTrust Network | The Post-Quantum CA With No Single Key',
       skip: 'Skip to content',
       'nav.arch': 'Dual Roots',
       'nav.crypto': 'Cryptography',
@@ -33,118 +34,139 @@
       'nav.roadmap': 'Roadmap',
       'nav.menu': 'Menu',
       'nav.close': 'Close',
-      'cta.devnet': 'Run Devnet',
-      'cta.blueprint': 'Read Blueprint',
-      'hero.sub': 'A sovereign post-quantum PKI and key-derivation chain. Standard ACME v2, threshold ML-DSA-65, and pure burn-and-mint Gas.',
+      'cta.devnet': 'Run the Devnet',
+      'cta.blueprint': 'Read the Blueprint',
+      'deadline.days': 'CHROME STOPS TRUSTING P-256 CA KEYS IN {n} DAYS · 2027-03-15',
+      'deadline.day': 'CHROME STOPS TRUSTING P-256 CA KEYS IN 1 DAY · 2027-03-15',
+      'deadline.past': 'CHROME NO LONGER TRUSTS P-256 CA KEYS · SINCE 2027-03-15',
+      'hero.line1': 'No single key.',
+      'hero.line2': 'No ',
+      'hero.accent': 'silent issuance.',
+      'hero.sub': 'A post-quantum certificate authority run as a blockchain. Its ML‑DSA‑65 root is split among 16 signers and signs only when 11 agree. Every issuance and revocation lands in a replayable block, and the front door is standard ACME v2.',
       'hero.axis': '4×4 LATTICE · y = x',
-      'hero.prompt': 'Toggle any share offline',
-      'hero.plateDesc': 'Genesis root uses 11-of-16 threshold ML-DSA-65. Keep at least 11 active to reach finality (fault tolerance f = 5).',
-      'hero.reset': 'Reset Q (11/16)',
-      'hero.drop': 'Drop 1 share',
+      'hero.prompt': 'Try to break the quorum.',
+      'hero.plateDesc': 'Click any cell to take a signer offline. Up to five can drop out and the root still signs; lose a sixth and signing halts. It fails closed.',
+      'hero.reset': 'Restore 11/16',
+      'hero.drop': 'Take one offline',
+      'quorum.ok': 'QUORUM {n}/16',
+      'quorum.unmet': 'UNMET {n}/16',
+      'quorum.stateOk': 'SIGNING · {n} ONLINE',
+      'quorum.stateErr': 'HALTED · NEED {m} MORE',
+      'quorum.share': 'Signer ({r},{c}): {s}',
+      'quorum.online': 'online',
+      'quorum.offline': 'offline',
       'spec.org': 'O=QuantumTrust Authority · Devnet Prototype',
       'spec.alg': 'ALGORITHM',
       'spec.eku': 'EKU ISOLATION',
       'spec.slot': 'FINALITY SLOT',
       'spec.status': 'SIGNING STATE',
-      'caa.label': 'Authorize your domain (RFC 8659)',
-      'caa.recordLabel': 'DNS CAA record (checked within 8 h of finalize)',
+      'caa.label': 'Try it on a test domain (RFC 8659)',
+      'caa.recordLabel': 'CAA record · checked within 8 h of issuance',
       'caa.wild': 'Wildcard (issuewild)',
-      'caa.standards': 'WIRE & PKI STANDARDS',
+      'caa.hint': 'Publish it alongside your current CA’s record: a CAA set that names only quantumtrust.network stops every other CA from renewing your certificates.',
+      'caa.standards': 'BUILT ON OPEN STANDARDS',
       'btn.copy': 'Copy',
       'btn.copied': 'Copied',
       'btn.copyFail': 'Copy failed',
-      'arch.title': 'Two trust roots on one consensus chain',
-      'arch.lead': 'Browser root programs take years of audits. QuantumTrust ships a sovereign machine-identity root immediately while advancing public WebPKI compliance in parallel.',
-      'arch.caption': 'Left channel: Track A public WebPKI compliance root. Right channel: Track B sovereign native root. Shared PoS-BFT finality substrate.',
+      'arch.title': 'Browser trust takes years. Machines can’t wait.',
+      'arch.lead': 'Getting a new root into browsers takes years of audits. So QuantumTrust runs two roots on one chain: a sovereign root that machines verify for themselves, launching first, and a WebPKI root held to the browsers’ rulebook from its very first certificate.',
+      'arch.caption': 'Silver channel, left: Track A, the public WebPKI root. Gold channel, right: Track B, the sovereign root. One PoS-BFT finality layer runs beneath both.',
       'arch.tabB': 'Track B · Sovereign Root',
       'arch.tabA': 'Track A · Public WebPKI',
-      'arch.bSummary': 'Launches first to generate sustainable fee demand without waiting for CCADB approval. Built for autonomous AI agents, multi-cloud mTLS, encrypted messaging, IoT fleets, and confidential key derivation.',
-      'arch.aSummary': 'Engineered for Chrome 2027 CQRP, Mozilla, and Apple root inclusion. Enforces strict EKU isolation, sub-100-day inclusive validity, and independent third-party log mirror cosignatures.',
+      'arch.bSummary': 'Launches first, because machine-to-machine trust doesn’t need a browser’s permission. Any service that embeds the light client checks certificates against chain finality on its own. Built for AI agents, multi-cloud mTLS, encrypted messaging, IoT fleets and confidential key derivation.',
+      'arch.aSummary': 'Held to the browsers’ rulebook from certificate one: serverAuth-only EKU, inclusive validity of 100 days or less, and independent mirror cosignatures, on the path toward Chrome’s MTC-only Quantum-resistant Root Program (CQRP), Mozilla and Apple. The audits take years. The discipline starts now.',
       'arch.relying': 'RELYING PARTIES',
       'arch.custody': 'KEY CUSTODY',
       'arch.verify': 'VERIFICATION',
       'arch.extra': 'CONFIDENTIAL PRIMITIVE',
       'arch.format': 'CERTIFICATE FORMAT',
-      'arch.revocation': 'REVOCATION INFRA',
-      'arch.bRelying': 'AI Agent networks (PQ-ICCSA), service meshes, dMsg, Web3 RPC nodes.',
-      'arch.bCustody': 'Threshold 9-of-13 / 11-of-16 ML-DSA-65 backed by staked QTN slashing.',
-      'arch.bVerify': 'Offline light-client check of 43-of-64 NTT finality plus compact SMT proof.',
-      'arch.bExtra': 'PQ-vetKD: 9-of-13 ZK-verified MLWE-KEM with no single decryption point.',
-      'arch.aRelying': 'Public browsers (Chrome 164+ CQRS), TLS endpoints, standard ACME clients.',
-      'arch.aCustody': 'QuantumTrust Authority foundation with off-the-shelf FIPS 140-3 Level 3 HSM t-of-n cosigning.',
-      'arch.aFormat': 'IETF PLANTS dense Merkle Tree Certificates (7d short-lived + ARI) and RFC 9881 X.509 fallback.',
-      'arch.aRevocation': 'ICA CRL (/pki/crl.pem) plus Root-signed ICA CRL (/pki/root-crl.pem), monotonic cRLNumber.',
-      'crypto.title': 'Discrete lattice cryptography, verified end to end',
-      'crypto.lead': 'Every signature, blinding factor, proof, and consensus calculation runs in checked integer arithmetic over zero-dependency Rust.',
+      'arch.revocation': 'REVOCATION',
+      'arch.bRelying': 'AI-agent networks (PQ-ICCSA), service meshes, encrypted messaging (dMsg), Web3 RPC nodes.',
+      'arch.bCustody': 'Threshold ML-DSA-65 (11-of-16 root, 9-of-13 issuing CA), backed by slashable QTN stake.',
+      'arch.bVerify': 'Fully offline: a light client checks 43-of-64 finality plus a Merkle proof that stays under 1 KB at 100M certificates.',
+      'arch.bExtra': 'PQ-vetKD: 9-of-13 threshold MLWE-KEM. No single party can decrypt, and each replica checks a ZK proof before releasing its share. Experimental.',
+      'arch.aRelying': 'Browsers (including Chrome’s quantum-resistant root store, CQRS), public TLS endpoints, standard ACME clients.',
+      'arch.aCustody': 'Mainnet plan: the non-profit QuantumTrust Authority, t-of-n cosigning on certified FIPS 140-3 Level 3 HSMs. The devnet runs in software.',
+      'arch.aFormat': 'Merkle Tree Certificates per IETF PLANTS (7-day + ARI), with RFC 9881 X.509 as fallback. The devnet uses a sparse-tree prototype.',
+      'arch.aRevocation': 'Free and never rate-limited. Leaf revocations at /pki/crl.pem; the issuing CA itself is revocable through a Root-signed CRL at /pki/root-crl.pem.',
+      'crypto.title': 'Post-quantum from root to leaf.',
+      'crypto.lead': 'Root, issuing CA and leaf keys are all ML-DSA-65; block finality and node-to-node RPC run on lattices too. Consensus math is checked integer arithmetic only, because one floating-point rounding difference is a fork waiting to happen.',
       'crypto.plateTitle': '11-of-16 Threshold ML-DSA-65',
       'crypto.plateMeta': '6×6 full-rank Pedersen blinding · ker(Bᵀ) = {0}',
-      'crypto.lockTitle': 'Irreversible pq_lock ratchet',
-      'crypto.lockDesc': 'Start with classical ES256 passkeys or ACME accounts, rotate via keyChange to ML-DSA-65, and engage pq_lock. Once enabled, classical COSE -7 is permanently rejected across every state-mutating route.',
+      'crypto.lockTitle': 'pq_lock: a one-way door',
+      'crypto.lockDesc': 'Start with an ES256 passkey or the ACME client you already run. Rotate to ML-DSA-65 with keyChange, then engage pq_lock: from that block on, classical ES256 signatures are rejected on every state-changing path. There is no unlock.',
       'crypto.lockPolicy': 'ACCOUNT AUTH POLICY',
-      'crypto.lockIdle': 'Select ML-DSA-65 to engage lock.',
-      'crypto.lockEngaged': 'Locked to ML-DSA-65. Try clicking ES256.',
-      'crypto.lockRejected': 'REJECTED: pq_lock blocks classical ES256.',
+      'crypto.lockIdle': 'Click “ML-DSA-65 + lock” to close the door.',
+      'crypto.lockEngaged': 'Locked. Now try going back to ES256.',
+      'crypto.lockRejected': 'Rejected. Once locked, ES256 can never sign for this account again.',
       'crypto.lockReset': 'Reset demo',
-      'crypto.smtTitle': 'Logarithmic SMT proof footprint',
-      'crypto.smtDesc': '256-level SHA3-256 Sparse Merkle CT tree (110 B fixed header plus 32 B per non-empty sibling). Verified prototype sizes from the protocol blueprint:',
+      'crypto.smtTitle': '100M certificates, under 1 KB of proof',
+      'crypto.smtDesc': 'Proofs grow with the log of the tree, not its size: a 110 B header plus 32 B per non-empty sibling in a 256-level SHA3-256 sparse Merkle tree. Expected sizes in the devnet prototype:',
       'crypto.smtAxis': 'ACTIVE CERTIFICATES (LOG SCALE)',
-      'crypto.paramsTitle': 'Core protocol primitives',
-      'crypto.paramsDesc': 'Single source of truth inside the ledger. Every gateway mutation seals as a typed SystemOp and replays deterministically into the V7 state root.',
-      'crypto.p1': 'Exact U[-4, 4] mod-9 sum with w₁-only truncation and rejected-slot zeroize.',
-      'crypto.p2': '52-bit prime Q_C = 2⁵² − 4095 with strict domain-separated challenges.',
-      'crypto.p3': 'Each replica verifies a Fiat-Shamir MLWE proof before releasing any share.',
-      'crypto.p4': 'Derived from proposer block_entropy, exceeding CA/B BR 64-bit floor.',
-      'econ.title': 'E-RoT pure burn-and-mint economics',
-      'econ.lead': 'No staking free quotas, no fiat oracle, and no reverse Gas redemption. Simulate steady-state QTN burn, EMA recycling, and five-pool rewards below.',
-      'econ.slMtc': 'Daily MTC 7-day certs',
-      'econ.costMtc': '2 Gas per cert · IETF PLANTS / CQRP short-lived',
-      'econ.slX509': 'Daily X.509 90-day certs',
-      'econ.costX509': '120 Gas per cert · RFC 9881 threshold ML-DSA-65',
-      'econ.slVetkd': 'Daily PQ-vetKD derivations',
-      'econ.costVetkd': '50 Gas per derivation · zero single-point KMS',
-      'econ.slRate': 'Assumed mint rate (QTN / 1,000 Gas)',
-      'econ.costRate': 'Dual-layer controller: r_reserve floor + 1h Stock-Flow',
-      'econ.preEarly': 'Early Network',
-      'econ.preBal': 'Exact Equilibrium',
-      'econ.preScale': '50M Burn Scale',
-      'econ.kpiBurn': 'ANNUAL QTN BURNED (100%)',
-      'econ.kpiDelta': 'NET ANNUAL SUPPLY DELTA',
-      'econ.kpiNetBurn': 'PERMANENT NET BURN (75%)',
-      'econ.kpiNetSub': 'Self-burn attacks always lose QTN',
-      'econ.kpiBudget': 'NODE SECURITY BUDGET / YR',
-      'econ.poolsTitle': 'FIVE-POOL PROOF-OF-SERVICE SPLIT (PERPETUAL TAIL BASELINE)',
+      'crypto.paramsTitle': 'Every parameter, on the table',
+      'crypto.paramsDesc': 'The ledger is the single source of truth: every gateway action is a typed SystemOp sealed into a block, and replay reproduces every V7 state root. Security levels are our own core-SVP estimates, pending external audit.',
+      'crypto.p1': 'Exact U[-4, 4] mod-9 sum, w₁-only truncation, rejected slots zeroized.',
+      'crypto.p2': '52-bit prime Q_C = 2⁵² − 4095; finality and SMT-root signing never share masks or challenges.',
+      'crypto.p3': 'Every replica verifies a Fiat-Shamir MLWE proof before it releases a share.',
+      'crypto.p4': 'From a CSPRNG, never from public data: nearly twice the CA/B Forum’s 64-bit floor.',
+      'econ.title': 'Usage burns. Service earns.',
+      'econ.lead': 'Every operation is paid in Gas, and Gas is minted one way: by burning QTN. No fiat oracle, no free staking quota, no redemption. 75% of every burn is gone for good; the other 25% flows back to the five service pools over 30 days. Drag the sliders to see where supply lands.',
+      'econ.slMtc': '7-day MTC certificates / day',
+      'econ.costMtc': '2 Gas each · IETF PLANTS / CQRP short-lived',
+      'econ.slX509': '90-day X.509 certificates / day',
+      'econ.costX509': '120 Gas each · RFC 9881 threshold ML-DSA-65',
+      'econ.slVetkd': 'PQ-vetKD derivations / day',
+      'econ.costVetkd': '50 Gas each · no single point of decryption',
+      'econ.slRate': 'Assumed mint rate (QTN per 1,000 Gas)',
+      'econ.costRate': 'Set on-chain: validator-voted floor + hourly stock-flow controller',
+      'econ.preEarly': 'Early network',
+      'econ.preBal': 'Zero net inflation',
+      'econ.preScale': '~50M burned / yr',
+      'econ.kpiBurn': 'QTN BURNED / YEAR',
+      'econ.kpiDelta': 'NET SUPPLY CHANGE / YEAR',
+      'econ.kpiNetBurn': 'BURNED FOR GOOD (75%)',
+      'econ.kpiNetSub': 'Wash-burning for rewards always loses QTN',
+      'econ.kpiBudget': 'SECURITY BUDGET / YEAR',
+      'econ.poolsTitle': 'FIVE-POOL PROOF-OF-SERVICE SPLIT',
+      'econ.perDay': ' / day',
+      'econ.deltaNeg': 'Net deflation · burn outpaces 3.942M tail + 25% recycling',
+      'econ.deltaZero': 'Exact equilibrium · 75% net burn = 3.942M tail',
+      'econ.deltaPos': 'Net issuance · 3.942M tail + 25% recycling − burn',
+      'econ.recycled': 'Includes {n} recycled QTN',
+      'econ.zeroGasStrong': 'REVOCATION COSTS 0 GAS',
+      'econ.zeroGasText': ' · Prepaid at issuance and exempt from rate limits. A leaked key should never wait on a balance.',
       'pool.val': 'L1 Validators',
       'pool.sig': 'L2 Signers',
       'pool.arc': 'MTC Archive',
       'pool.tre': 'Treasury',
       'pool.ins': 'Insurance*',
-      'econ.insNote': '*Insurance excess above 5% supply auto-burns (excluded from EMA).',
-      'qs.title': 'Run a persistent Devnet in 60 seconds',
-      'qs.lead': 'Build two Rust workspace binaries (qtn-core and qtn-cli) with atomic CBOR persistence, 39 HTTP routes, and standard ACME v2.',
-      'qs.tabBuild': '1. Build & Test',
-      'qs.tabNode': '2. Start Node',
-      'qs.tabCli': '3. Keygen & Burn Gas',
-      'qs.tabProof': '4. Verify Proof',
-      'road.title': 'Honest prototype boundary',
-      'road.lead': 'Cryptographic trust starts with refusing to overclaim. Today qtn-core is a single-host persistent Devnet prototype, not for production custody.',
-      'road.shippedTag': 'VERIFIED IN DEVNET v0.5.0',
-      'road.gatesTag': 'MAINNET PRODUCTION GATES',
-      'road.s1t': 'Full ACME v2 & WebPKI loop',
-      'road.s1d': 'ML-DSA-65 and ES256 accounts, HTTP-01 with SSRF guard, DNS-01 wildcards, keyChange + pqLock, RFC 8659 CAA, dynamic ARI, and Root-signed ICA CRL.',
-      'road.s2t': 'Block-sealed SystemOps & V7 replay',
-      'road.s2d': 'Every ledger mutation writes through a finalized block. replay_block reproduces state roots end to end with light-client account proofs.',
-      'road.s3t': 'Atomic CBOR & WAL persistence',
-      'road.s3d': 'Integer-keyed RFC 8949 snapshots (state.cbor), 0600 devnet key storage, and per-replica fsynced tombstone logs surviving cold restarts.',
-      'road.s4t': 'Automated verification suites',
-      'road.s4d': '48 release workspace tests, 39 HTTP routes, independent OpenSSL 4.1+ X.509/CRL checker, and 16-stage live E2E test runner.',
+      'econ.insNote': '*Insurance above 5% of supply is burned automatically (and never recycled).',
+      'qs.title': 'Four steps to your own post-quantum CA',
+      'qs.lead': 'Two Rust binaries. qtn-core runs the chain, the CA and 39 HTTP routes, ACME v2 included; qtn-cli holds your keys and signs your transactions. State survives restarts.',
+      'qs.tabBuild': '1. Build & test',
+      'qs.tabNode': '2. Start a node',
+      'qs.tabCli': '3. Keys & Gas',
+      'qs.tabProof': '4. Verify a proof',
+      'road.title': 'What works today. What doesn’t, yet.',
+      'road.lead': 'Trust infrastructure that overclaims fails its first audit. So, plainly: qtn-core v0.5.0 is a single-host devnet prototype. Don’t use it to protect anything real.',
+      'road.shippedTag': 'WORKS TODAY · DEVNET v0.5.0',
+      'road.gatesTag': 'NOT YET · GATES BEFORE MAINNET',
+      'road.s1t': 'The full ACME v2 & WebPKI loop',
+      'road.s1d': 'ML-DSA-65 and ES256 accounts, HTTP-01 with SSRF guard, DNS-01 wildcards, keyChange + pqLock, RFC 8659 CAA, dynamic ARI, and a Root-signed CRL for the issuing CA.',
+      'road.s2t': 'Nothing changes off the record',
+      'road.s2d': 'Every ledger mutation is sealed into a finalized block, as a signed transaction or a typed SystemOp. replay_block reproduces every state root, and light clients get account proofs.',
+      'road.s3t': 'Survives a cold restart',
+      'road.s3d': 'Atomic integer-keyed CBOR snapshots (state.cbor), 0600 devnet key files, and per-replica fsynced WAL tombstones.',
+      'road.s4t': 'Checked by OpenSSL, not just by us',
+      'road.s4d': '48 release workspace tests, an independent OpenSSL 4.1+ X.509/CRL verifier, and a 16-stage live ACME E2E suite with a cold restart.',
       'road.g1t': 'Multi-host BFT consensus',
-      'road.g1d': 'Replace single-host cluster daemon with geographically distributed Malachite / CometBFT networking and encrypted mTLS / X25519MLKEM768 transport.',
-      'road.g2t': 'Malicious-secure interactive MPC DKG',
-      'road.g2d': 'Replace the in-process trusted dealer with verifiable threshold key generation, binding blinding commitments, and identifiable abort.',
-      'road.g3t': 'Multi-vantage CAA & domain validation',
-      'road.g3d': 'Upgrade single-vantage DNS checking to multi-ASN consensus validation compliant with CA/B Forum MPIC requirements.',
-      'road.g4t': 'FIPS 140-3 Level 3 HSM & formal proofs',
-      'road.g4d': 'Integrate certified HSM cosigning for Track A, WebTrust/ETSI audits, dense PLANTS MTC storage, and ROS/vetKD formal security proofs.',
+      'road.g1d': 'Today finality is computed in-process on a single host. Mainnet needs independent validators on Malachite or CometBFT, linked by mTLS with X25519MLKEM768.',
+      'road.g2t': 'Dealer-free key generation',
+      'road.g2d': 'Today one process deals every share and coordinates signing, so the 11-of-16 split guards against compromised replicas, not a compromised gateway. Mainnet needs malicious-secure MPC DKG with identifiable abort.',
+      'road.g3t': 'Multi-vantage domain validation',
+      'road.g3d': 'CAA and challenges are checked from one network vantage point today. CA/B Forum MPIC requires corroboration from multiple networks (ASNs).',
+      'road.g4t': 'Certified HSMs, audits & proofs',
+      'road.g4d': 'FIPS 140-3 Level 3 HSM cosigning for Track A, WebTrust/ETSI audits, dense PLANTS MTC storage, an external cryptographic audit, and formal ROS / vetKD proofs.',
       'foot.github': 'GitHub',
       'foot.api': 'API Reference (39)',
       'foot.guide': 'User Guide',
@@ -152,126 +174,147 @@
       'foot.brand': 'Brand Kit',
     },
     zh: {
-      pageTitle: 'QuantumTrust Network | 主权后量子 PKI 与机密密钥派生公链',
+      pageTitle: 'QuantumTrust Network | 无单点私钥的后量子证书颁发机构',
       skip: '跳至正文',
       'nav.arch': '双轨根',
-      'nav.crypto': '密码学栈',
+      'nav.crypto': '密码学',
       'nav.econ': '经济模型',
       'nav.roadmap': '路线图',
       'nav.menu': '菜单',
       'nav.close': '关闭',
       'cta.devnet': '启动 Devnet',
-      'cta.blueprint': '阅读蓝图',
-      'hero.sub': '经济自持续的主权后量子 PKI 与机密密钥派生公链。原生支持标准 ACME v2、门限 ML-DSA-65 与纯 BME 单跳 Gas。',
-      'hero.axis': '4×4 整数格 · y = x 对称',
-      'hero.prompt': '点击任意格点模拟节点离线',
-      'hero.plateDesc': '创世根采用 11-of-16 门限 ML-DSA-65。保持至少 11 份额在线即可完成终局签名（拜占庭容错 f = 5）。',
-      'hero.reset': '恢复标准 Q (11/16)',
-      'hero.drop': '离线 1 份额',
-      'spec.org': 'O=QuantumTrust Authority · 本地测试网原型',
+      'cta.blueprint': '阅读协议蓝图',
+      'deadline.days': '{n} 天后，Chrome 将停止信任 P-256 CA 密钥 · 2027-03-15',
+      'deadline.day': '明天起，Chrome 将停止信任 P-256 CA 密钥 · 2027-03-15',
+      'deadline.past': 'Chrome 已停止信任 P-256 CA 密钥 · 自 2027-03-15 起',
+      'hero.line1': '无单点私钥。',
+      'hero.line2': '无',
+      'hero.accent': '暗箱签发。',
+      'hero.sub': '一座以区块链为底座的后量子证书颁发机构。ML‑DSA‑65 根密钥一分为十六，凑齐任意十一份才能签名；每一次签发与吊销都写入可重放的区块；你熟悉的 ACME v2，就是它的入口。',
+      'hero.axis': '4×4 整数格 · 关于 y = x 对称',
+      'hero.prompt': '试着击穿这个门限。',
+      'hero.plateDesc': '点击任意格点，让一个签名者离线。最多 5 个离线，根仍可签名；第 6 个离线，签名立即停止——宁可停摆，绝不降级。',
+      'hero.reset': '恢复 11/16',
+      'hero.drop': '离线一个',
+      'quorum.ok': '门限达成 {n}/16',
+      'quorum.unmet': '门限不足 {n}/16',
+      'quorum.stateOk': '可签名 · {n} 个在线',
+      'quorum.stateErr': '已停签 · 还差 {m} 个',
+      'quorum.share': '签名者 ({r},{c})：{s}',
+      'quorum.online': '在线',
+      'quorum.offline': '离线',
+      'spec.org': 'O=QuantumTrust Authority · Devnet 原型',
       'spec.alg': '签名算法',
       'spec.eku': 'EKU 隔离',
       'spec.slot': '终局槽位',
-      'spec.status': '签发状态',
-      'caa.label': '授权你的域名 (RFC 8659)',
-      'caa.recordLabel': 'DNS CAA 记录（finalize 前 8 小时内强制核验）',
+      'spec.status': '签名状态',
+      'caa.label': '用测试域名试试 (RFC 8659)',
+      'caa.recordLabel': 'CAA 记录 · 签发前 8 小时内核验',
       'caa.wild': '泛域名 (issuewild)',
-      'caa.standards': '协议编码与 PKI 标准',
+      'caa.hint': '请与现有 CA 的记录并存：若 CAA 只授权 quantumtrust.network，其他 CA 将无法再为该域名续签证书。',
+      'caa.standards': '基于开放标准',
       'btn.copy': '复制',
       'btn.copied': '已复制',
       'btn.copyFail': '复制失败',
-      'arch.title': '同一共识链上的双轨并行信任根',
-      'arch.lead': '公共浏览器根库审核通常耗时数年。QuantumTrust 优先上线主权机器身份根创收，同步推进 WebPKI 合规准入。',
-      'arch.caption': '左轨：Track A 公共 WebPKI 合规根。右轨：Track B 主权原生根。底层共享 PoS-BFT 终局账本。',
-      'arch.tabB': 'Track B · 原生主权根',
+      'arch.title': '浏览器信任要等几年，机器等不起。',
+      'arch.lead': '一个新根要进入浏览器，往往要经历数年审计。所以 QuantumTrust 在同一条链上并行运行两个根：率先上线、由机器自行校验的主权根；以及从第一张证书起就严守浏览器规则的 WebPKI 根。',
+      'arch.caption': '左侧银轨：Track A 公共 WebPKI 根。右侧金轨：Track B 主权根。两者之下，是同一层 PoS-BFT 终局。',
+      'arch.tabB': 'Track B · 主权根',
       'arch.tabA': 'Track A · 公共 WebPKI',
-      'arch.bSummary': '无需等待 CCADB 审批即可上线并形成真实付费闭环。专为 AI Agent 网络、多云零信任 mTLS、端到端加密通信、IoT 与去中心化机密派生打造。',
-      'arch.aSummary': '对齐 Chrome 2027 CQRP、Mozilla 与 Apple 根库标准。强制纯 EKU 隔离、不超过 100 天含首尾有效期，以及独立第三方透明日志镜像共签。',
-      'arch.relying': '目标依赖方',
-      'arch.custody': '私钥托管方式',
-      'arch.verify': '客户端校验',
+      'arch.bSummary': '率先上线——机器之间的信任，无需浏览器批准。任何集成轻客户端的服务，都能自行对照链上终局校验证书。为 AI Agent、多云 mTLS、加密通信、IoT 设备群与机密密钥派生而生。',
+      'arch.aSummary': '从第一张证书起就严守浏览器规则：纯 serverAuth EKU、含首尾不超过 100 天的有效期、独立镜像共签，朝着 Chrome 只收 MTC 的抗量子根计划 (CQRP) 以及 Mozilla、Apple 根库前进。审计要花数年，纪律从现在开始。',
+      'arch.relying': '依赖方',
+      'arch.custody': '密钥托管',
+      'arch.verify': '校验方式',
       'arch.extra': '机密计算原语',
       'arch.format': '证书格式',
-      'arch.revocation': '吊销基础设施',
-      'arch.bRelying': 'AI Agent 身份凭证 (PQ-ICCSA)、服务网格、dMsg 与 Web3 RPC 节点。',
-      'arch.bCustody': '去中心化 9-of-13 / 11-of-16 门限 ML-DSA-65，由高额 QTN 质押罚没担保。',
-      'arch.bVerify': '轻客户端离线校验 43-of-64 NTT 终局签名与紧凑 SMT 包含证明。',
-      'arch.bExtra': 'PQ-vetKD：9-of-13 副本端 ZK 校验的 MLWE-KEM，彻底消除单点解密风险。',
-      'arch.aRelying': '公共浏览器 (Chrome 164+ CQRS)、TLS 服务端与标准 ACME 客户端。',
-      'arch.aCustody': 'QuantumTrust Authority 非营利基金会 + 现成 FIPS 140-3 Level 3 HSM 共签。',
-      'arch.aFormat': 'IETF PLANTS 稠密默克尔树证书 (7 天短期 + ARI) 与 RFC 9881 X.509 回退。',
-      'arch.aRevocation': 'ICA CRL (/pki/crl.pem) 与根签发的 ICA CRL (/pki/root-crl.pem)，单调 cRLNumber。',
-      'crypto.title': '端到端可验证的离散格密码学',
-      'crypto.lead': '全部签名、盲化矩阵、证明校验与共识算术均以纯 Rust 溢出检查整数实现，共识层零浮点数。',
+      'arch.revocation': '吊销机制',
+      'arch.bRelying': 'AI Agent 网络 (PQ-ICCSA)、服务网格、加密通信 (dMsg)、Web3 RPC 节点。',
+      'arch.bCustody': '门限 ML-DSA-65（根 11-of-16，签发 CA 9-of-13），以可罚没的 QTN 质押担保。',
+      'arch.bVerify': '完全离线：轻客户端校验 43-of-64 终局签名，再加一份在一亿张证书规模下仍不足 1 KB 的默克尔证明。',
+      'arch.bExtra': 'PQ-vetKD：9-of-13 门限 MLWE-KEM。任何单方都无法解密，每个副本先验 ZK 证明再释放份额。实验性功能。',
+      'arch.aRelying': '浏览器（含 Chrome 抗量子根库 CQRS）、公网 TLS 服务端、标准 ACME 客户端。',
+      'arch.aCustody': '主网规划：由非营利的 QuantumTrust Authority 运营，在经认证的 FIPS 140-3 Level 3 HSM 上 t-of-n 共签。Devnet 目前为纯软件实现。',
+      'arch.aFormat': '遵循 IETF PLANTS 的默克尔树证书（7 天短期 + ARI），以 RFC 9881 X.509 兜底。Devnet 采用稀疏树原型。',
+      'arch.aRevocation': '免费，且永不限速。叶证书吊销列表见 /pki/crl.pem；签发 CA 自身也可被吊销，由根签名的 CRL 见 /pki/root-crl.pem。',
+      'crypto.title': '从根到叶，全程后量子。',
+      'crypto.lead': '根、签发 CA 与叶证书密钥全部采用 ML-DSA-65；区块终局与节点间 RPC 同样构建在格密码之上。共识算术只用带溢出检查的整数——浮点数的一次舍入差异，就是一次潜伏的分叉。',
       'crypto.plateTitle': '11-of-16 门限 ML-DSA-65',
       'crypto.plateMeta': '6×6 满秩 Pedersen 盲化 · ker(Bᵀ) = {0}',
-      'crypto.lockTitle': '不可逆 pq_lock 单向棘轮',
-      'crypto.lockDesc': '支持从古典 ES256 Passkey 或 ACME 账户平滑起步，经 keyChange 轮换为 ML-DSA-65 并开启 pq_lock。一旦锁定，全链状态变更路径永久拒绝 COSE -7。',
+      'crypto.lockTitle': 'pq_lock：只进不退的单向门',
+      'crypto.lockDesc': '先用 ES256 Passkey 或现有 ACME 客户端起步，经 keyChange 轮换到 ML-DSA-65，再开启 pq_lock：自该区块起，所有状态变更路径一律拒绝经典 ES256 签名。没有解锁键。',
       'crypto.lockPolicy': '账户鉴权策略',
-      'crypto.lockIdle': '点击右侧体验不可逆后量子锁定。',
-      'crypto.lockEngaged': '已锁定 ML-DSA-65。现在试着点击 ES256。',
-      'crypto.lockRejected': '已拒绝：pq_lock 禁止回退古典 ES256。',
+      'crypto.lockIdle': '点击「ML-DSA-65 + lock」，关上这扇门。',
+      'crypto.lockEngaged': '已锁定。现在，试着退回 ES256。',
+      'crypto.lockRejected': '已拒绝。一旦锁定，ES256 再也无法为该账户签名。',
       'crypto.lockReset': '重置演示',
-      'crypto.smtTitle': '对数级 SMT 证明体积',
-      'crypto.smtDesc': '256 层 SHA3-256 稀疏默克尔 CT 树（110 B 固定头 + 每非空兄弟 32 B）。以下为协议蓝图实测体积估算：',
-      'crypto.smtAxis': '活跃证书规模（对数刻度）',
-      'crypto.paramsTitle': '核心协议安全参数',
-      'crypto.paramsDesc': '账本为唯一权威真相源。所有网关变更均封装为带类型的 SystemOp 写入区块，可从父状态逐块重放复现 V7 状态根。',
-      'crypto.p1': '精确 U[-4, 4] 模 9 求和，仅导出 w₁ 截断值，被拒槽位立即 zeroize 清零。',
-      'crypto.p2': '52-bit 素数 Q_C = 2⁵² − 4095，区块终局与 SMT 根认证严格域隔离。',
-      'crypto.p3': '每个副本在释放解密份额前强制校验 Fiat-Shamir 短向量 MLWE 证明。',
-      'crypto.p4': '由出块者 block_entropy 派生，远超 CA/B BR 64-bit 序列号熵值下限。',
-      'econ.title': 'E-RoT 纯 BME 销毁铸造经济模型',
-      'econ.lead': '无质押免费额度、无外部法币预言机、无 Gas 反向赎回。拖动滑块实时推演 QTN 净销毁、EMA 回收与五池收益。',
-      'econ.slMtc': '日均 MTC 7 天短期证书',
-      'econ.costMtc': '2 Gas / 张 · IETF PLANTS / CQRP 短期证书',
-      'econ.slX509': '日均 X.509 90 天证书',
-      'econ.costX509': '120 Gas / 张 · RFC 9881 门限 ML-DSA-65',
-      'econ.slVetkd': '日均 PQ-vetKD 密钥派生',
-      'econ.costVetkd': '50 Gas / 次 · 无单点风险机密派生',
-      'econ.slRate': '假设铸造汇率 (QTN / 1,000 Gas)',
-      'econ.costRate': '双层控制器：r_reserve 验证者底价 + 1h Stock-Flow',
-      'econ.preEarly': '早期冷启动',
-      'econ.preBal': '精确零通胀均衡',
-      'econ.preScale': '50M 销毁规模',
-      'econ.kpiBurn': '年销毁 QTN 总量 (100%)',
-      'econ.kpiDelta': '年净供应量变化',
-      'econ.kpiNetBurn': '永久净销毁量 (75%)',
-      'econ.kpiNetSub': '自交易刷量销毁恒定净亏损',
-      'econ.kpiBudget': '全网节点年安全预算',
-      'econ.poolsTitle': '五池 Proof-of-Service 分配（永续尾部基准）',
+      'crypto.smtTitle': '一亿张证书，证明不到 1 KB',
+      'crypto.smtDesc': '证明体积随树规模的对数增长：256 层 SHA3-256 稀疏默克尔树，110 B 固定头 + 每个非空兄弟节点 32 B。Devnet 原型的预期体积：',
+      'crypto.smtAxis': '活跃证书数（对数刻度）',
+      'crypto.paramsTitle': '所有参数，摊在桌面上',
+      'crypto.paramsDesc': '账本是唯一的事实来源：每个网关动作都是写入区块的类型化 SystemOp，重放即可复现每一个 V7 状态根。安全强度为我们自行估算的 core-SVP 数值，尚待外部审计。',
+      'crypto.p1': '精确 U[-4, 4] 模 9 求和，仅导出 w₁ 截断值，被拒槽位即刻清零。',
+      'crypto.p2': '52-bit 素数 Q_C = 2⁵² − 4095；区块终局与 SMT 根认证互不共享掩码与挑战。',
+      'crypto.p3': '每个副本先校验 Fiat-Shamir MLWE 证明，再释放解密份额。',
+      'crypto.p4': '来自 CSPRNG，绝不取自公开数据，接近 CA/B Forum 64-bit 下限的两倍。',
+      'econ.title': '用量即销毁，服务即收益。',
+      'econ.lead': '每一次操作都以 Gas 支付，而 Gas 只有一种来源：销毁 QTN。没有法币预言机，没有质押白送的额度，也无法赎回。每笔销毁的 75% 永久消失，其余 25% 在 30 天内平滑回流五个服务池。拖动滑块，看看总供应量落在哪里。',
+      'econ.slMtc': '每日 7 天期 MTC 证书',
+      'econ.costMtc': '每张 2 Gas · IETF PLANTS / CQRP 短期证书',
+      'econ.slX509': '每日 90 天期 X.509 证书',
+      'econ.costX509': '每张 120 Gas · RFC 9881 门限 ML-DSA-65',
+      'econ.slVetkd': '每日 PQ-vetKD 密钥派生',
+      'econ.costVetkd': '每次 50 Gas · 无单点解密',
+      'econ.slRate': '假设铸造汇率（QTN / 1,000 Gas）',
+      'econ.costRate': '链上决定：验证者投票底价 + 每小时存量-流量控制器',
+      'econ.preEarly': '早期网络',
+      'econ.preBal': '净通胀为零',
+      'econ.preScale': '年销毁约 5000 万',
+      'econ.kpiBurn': '年销毁 QTN',
+      'econ.kpiDelta': '年净供应变化',
+      'econ.kpiNetBurn': '永久销毁 (75%)',
+      'econ.kpiNetSub': '刷量销毁换奖励，注定亏损',
+      'econ.kpiBudget': '年安全预算',
+      'econ.poolsTitle': '五池 Proof-of-Service 分配',
+      'econ.perDay': ' / 日',
+      'econ.deltaNeg': '净通缩 · 销毁超过 3.942M 尾部 + 25% 回流',
+      'econ.deltaZero': '精确均衡 · 75% 净销毁恰好抵消 3.942M 尾部',
+      'econ.deltaPos': '净增发 · 3.942M 尾部 + 25% 回流 − 销毁',
+      'econ.recycled': '含 25% 回流 {n} QTN',
+      'econ.zeroGasStrong': '吊销恒为 0 GAS',
+      'econ.zeroGasText': ' · 签发时已预付，且不受出块限速。私钥泄露时，绝不该卡在余额上。',
       'pool.val': 'L1 验证者',
       'pool.sig': 'L2 签名者',
       'pool.arc': 'MTC 归档镜像',
       'pool.tre': '合规国库',
       'pool.ins': '误签保险*',
-      'econ.insNote': '*保险池超出总供应量 5% 的部分自动永久销毁（不计入 EMA 回收）。',
-      'qs.title': '60 秒启动本地持久化 Devnet',
-      'qs.lead': '编译 qtn-core 与 qtn-cli 两个 Rust 工作区二进制，开箱即用原子 CBOR 持久化、39 个 HTTP 路由与标准 ACME v2。',
+      'econ.insNote': '*保险池超出总供应量 5% 的部分自动销毁（永不回流）。',
+      'qs.title': '四步，跑起你自己的后量子 CA',
+      'qs.lead': '两个 Rust 二进制：qtn-core 运行链、CA 与 39 个 HTTP 路由（含 ACME v2）；qtn-cli 管理你的密钥、签署你的交易。状态持久化，重启不丢。',
       'qs.tabBuild': '1. 编译与测试',
       'qs.tabNode': '2. 启动节点',
-      'qs.tabCli': '3. 生成密钥与铸 Gas',
-      'qs.tabProof': '4. 校验轻客户端证明',
-      'road.title': '诚实的原型边界与主网门禁',
-      'road.lead': '密码学信任始于拒绝夸大宣传。当前 qtn-core 为单机持久化本地测试网原型，严禁用于生产环境或托管真实资产。',
-      'road.shippedTag': 'DEVNET v0.5.0 已验证实现',
-      'road.gatesTag': '主网上线前置门禁',
-      'road.s1t': '完整 ACME v2 与 WebPKI 闭环',
-      'road.s1d': '支持 ML-DSA-65 与 ES256 账户、带 SSRF 屏蔽的 HTTP-01、DNS-01 泛域名、keyChange + pqLock、RFC 8659 CAA、动态 ARI 与根签发 ICA CRL。',
-      'road.s2t': '区块封装 SystemOps 与 V7 重放',
-      'road.s2d': '所有账本变更均通过终局区块落盘。replay_block 可端到端复现 V7 状态根，并支持轻客户端账户包含证明。',
-      'road.s3t': '原子 CBOR 快照与 WAL 墓碑日志',
-      'road.s3d': '整数键规范 RFC 8949 快照 (state.cbor)、0600 权限测试网密钥与每副本 fsync 防重放墓碑日志，支持冷重启恢复。',
-      'road.s4t': '全链路自动化验证套件',
-      'road.s4d': '48 项 release 工作区测试、39 个 HTTP 端点、独立 OpenSSL 4.1+ X.509/CRL 验证器与 16 阶段实机 E2E 套件。',
-      'road.g1t': '多主机分布式 BFT 共识',
-      'road.g1d': '将单机守护进程升级为跨地域 Malachite / CometBFT 网络，并接入 mTLS / X25519MLKEM768 加密传输层。',
-      'road.g2t': '抗恶意参与方交互式 MPC DKG',
-      'road.g2d': '替换当前进程内可信发牌方，实现可验证门限密钥生成、绑定性盲化承诺与可识别中止 (identifiable abort)。',
-      'road.g3t': '多视点 CAA 与域名控制权核验',
-      'road.g3d': '将单视点 DNS 校验升级为多 ASN 共识验证，满足 CA/B Forum MPIC 多视角签发规范。',
-      'road.g4t': 'FIPS 140-3 Level 3 HSM 与形式化证明',
-      'road.g4d': '集成认证 HSM 共签与 WebTrust/ETSI 审计，迁移至稠密 PLANTS MTC 存储，补全 ROS 与 vetKD 噪声淹没证明。',
+      'qs.tabCli': '3. 密钥与 Gas',
+      'qs.tabProof': '4. 校验证明',
+      'road.title': '今天能做什么，还不能做什么。',
+      'road.lead': '夸大其词的信任基础设施，过不了第一次审计。所以直说：qtn-core v0.5.0 是单机 Devnet 原型，请勿用它保护任何真实资产。',
+      'road.shippedTag': '今天可用 · DEVNET v0.5.0',
+      'road.gatesTag': '尚未完成 · 主网门槛',
+      'road.s1t': '完整的 ACME v2 与 WebPKI 闭环',
+      'road.s1d': 'ML-DSA-65 与 ES256 账户、带 SSRF 防护的 HTTP-01、DNS-01 泛域名、keyChange + pqLock、RFC 8659 CAA、动态 ARI，以及由根签名、可吊销签发 CA 的 CRL。',
+      'road.s2t': '没有一笔账外变更',
+      'road.s2d': '每一次账本变更都以签名交易或类型化 SystemOp 的形式封入终局区块。replay_block 可复现每一个状态根，轻客户端可获取账户证明。',
+      'road.s3t': '冷重启，状态不丢',
+      'road.s3d': '原子化整数键 CBOR 快照 (state.cbor)、0600 权限的 Devnet 密钥文件，以及每个副本 fsync 落盘的 WAL 墓碑日志。',
+      'road.s4t': '不止自证，也交给 OpenSSL 复核',
+      'road.s4d': '48 项 release 工作区测试、独立的 OpenSSL 4.1+ X.509/CRL 校验器，以及含冷重启的 16 阶段实机 ACME E2E 套件。',
+      'road.g1t': '多主机 BFT 共识',
+      'road.g1d': '目前终局签名在单机进程内完成。主网需要运行在 Malachite 或 CometBFT 上的独立验证者，并以 X25519MLKEM768 mTLS 互联。',
+      'road.g2t': '去掉可信发牌方',
+      'road.g2d': '目前由单一进程分发全部份额并协调签名，因此 11-of-16 拆分只能防御副本被攻破，防不住网关被攻破。主网需要抗恶意的交互式 MPC DKG，并支持可识别中止。',
+      'road.g3t': '多视角域名验证',
+      'road.g3d': '目前 CAA 与挑战验证只来自单一网络视角。CA/B Forum 的 MPIC 规则要求跨多个网络 (ASN) 交叉印证。',
+      'road.g4t': '认证 HSM、审计与形式化证明',
+      'road.g4d': 'Track A 的 FIPS 140-3 Level 3 HSM 共签、WebTrust/ETSI 审计、稠密 PLANTS MTC 存储、外部密码学审计，以及 ROS / vetKD 形式化证明。',
       'foot.github': 'GitHub 仓库',
       'foot.api': 'API 参考 (39)',
       'foot.guide': '用户指南',
@@ -302,6 +345,10 @@
     return (I18N[currentLang] && I18N[currentLang][key]) || I18N.en[key] || key;
   }
 
+  function fmt(key, vars = {}) {
+    return t(key).replace(/\{(\w+)\}/g, (match, name) => (name in vars ? String(vars[name]) : match));
+  }
+
   function formatInt(n) {
     return n.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
   }
@@ -324,7 +371,7 @@
     return `${sign}${abs} QTN`;
   }
 
-  /* 1. Countdown to Chrome 164+ P-256 CA sunset (2027-03-15 UTC) */
+  /* 1. Countdown to Chrome's ECDSA P-256 CA key distrust (announced 2026-12-03, effective 2027-03-15 UTC) */
   function renderCountdown() {
     const el = document.getElementById('deadline-text');
     if (!el) return;
@@ -332,50 +379,28 @@
     const todayUtc = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate());
     const targetUtc = Date.UTC(2027, 2, 15); // March 15, 2027
     const days = Math.ceil((targetUtc - todayUtc) / 86_400_000);
-    if (currentLang === 'zh') {
-      el.textContent = days > 0
-        ? `CHROME 164+ P-256 CA 停信倒计时 · 剩余 ${days} 天 (2027-03-15)`
-        : 'CHROME 164+ P-256 CA 停信已生效 (2027-03-15)';
-    } else {
-      el.textContent = days > 0
-        ? `CHROME 164+ P-256 CA SUNSET · T-${days} DAYS (2027-03-15)`
-        : 'CHROME 164+ P-256 CA SUNSET ACTIVE (2027-03-15)';
-    }
+    if (days > 1) el.textContent = fmt('deadline.days', { n: days });
+    else if (days === 1) el.textContent = t('deadline.day');
+    else el.textContent = t('deadline.past');
   }
 
   /* 2. Hero headline (two-line structure with single-family gold emphasis) */
   function renderHeroTitle() {
     const h1 = document.getElementById('hero-title');
     if (!h1) return;
-    h1.textContent = '';
-    if (currentLang === 'zh') {
-      h1.append('无单点私钥。', document.createElement('br'), '零浮点');
-      const span = document.createElement('span');
-      span.className = 'accent-word';
-      span.textContent = '信任根。';
-      h1.append(span);
-    } else {
-      h1.append('No single key.', document.createElement('br'), 'No ');
-      const span = document.createElement('span');
-      span.className = 'accent-word';
-      span.textContent = 'floating point.';
-      h1.append(span);
-    }
+    const span = document.createElement('span');
+    span.className = 'accent-word';
+    span.textContent = t('hero.accent');
+    h1.replaceChildren(t('hero.line1'), document.createElement('br'), t('hero.line2'), span);
   }
 
   /* 3. Zero-Gas revocation banner (preserves <strong> tag safely) */
   function renderZeroGasBanner() {
     const el = document.querySelector('[data-i18n="econ.zeroGas"]');
     if (!el) return;
-    el.textContent = '';
     const strong = document.createElement('strong');
-    if (currentLang === 'zh') {
-      strong.textContent = '证书吊销恒为 0 GAS';
-      el.append(strong, ' · 签发时预付并豁免出块限速，受损私钥永远不会被计费阻塞。');
-    } else {
-      strong.textContent = 'REVOCATION = 0 GAS';
-      el.append(strong, ' · Prepaid at issuance and exempt from block rate limits so compromised keys are never blocked.');
-    }
+    strong.textContent = t('econ.zeroGasStrong');
+    el.replaceChildren(strong, t('econ.zeroGasText'));
   }
 
   /* 4. Update external doc links for bilingual versions */
@@ -481,26 +506,14 @@
       const r = Math.floor(idx / 4);
       const c = idx % 4;
       btn.setAttribute('aria-pressed', String(on));
-      btn.setAttribute(
-        'aria-label',
-        currentLang === 'zh'
-          ? `签名份额 (${r},${c})：${on ? '在线' : '离线'}`
-          : `Signer share (${r},${c}): ${on ? 'active' : 'offline'}`
-      );
+      btn.setAttribute('aria-label', fmt('quorum.share', { r, c, s: t(on ? 'quorum.online' : 'quorum.offline') }));
     });
 
     pill.dataset.valid = String(valid);
-    if (currentLang === 'zh') {
-      pill.textContent = valid ? `门限达成 ${active}/16` : `门限不足 ${active}/16`;
-      statusText.textContent = valid
-        ? `有效 · ${active} 份额在线`
-        : `阻断 · 还差 ${QUORUM_THRESHOLD - active} 份额`;
-    } else {
-      pill.textContent = valid ? `QUORUM ${active}/16` : `UNMET ${active}/16`;
-      statusText.textContent = valid
-        ? `VALID · ${active} ACTIVE`
-        : `BLOCKED · NEED ${QUORUM_THRESHOLD - active} MORE`;
-    }
+    pill.textContent = fmt(valid ? 'quorum.ok' : 'quorum.unmet', { n: active });
+    statusText.textContent = valid
+      ? fmt('quorum.stateOk', { n: active })
+      : fmt('quorum.stateErr', { m: QUORUM_THRESHOLD - active });
     statusText.dataset.state = valid ? 'ok' : 'err';
   }
 
@@ -821,7 +834,7 @@
     const vetkd = BigInt(vetkdEl.value);
     const ratePer1k = BigInt(rateEl.value);
 
-    const perDaySuffix = currentLang === 'zh' ? ' / 日' : ' / day';
+    const perDaySuffix = t('econ.perDay');
     document.getElementById('val-mtc').textContent = `${formatInt(mtc)}${perDaySuffix}`;
     document.getElementById('val-x509').textContent = `${formatInt(x509)}${perDaySuffix}`;
     document.getElementById('val-vetkd').textContent = `${formatInt(vetkd)}${perDaySuffix}`;
@@ -845,21 +858,13 @@
     deltaEl.dataset.tone = netSupplyDelta <= 0n ? 'deflate' : 'idle';
 
     const deltaNote = document.getElementById('out-delta-note');
-    if (currentLang === 'zh') {
-      if (netSupplyDelta < 0n) deltaNote.textContent = '净通缩 · 销毁超过尾部 3.942M + 25% 回收';
-      else if (netSupplyDelta === 0n) deltaNote.textContent = '精确零通胀 · 75% 净销毁恰好抵消永续尾部';
-      else deltaNote.textContent = '净增发 · 尾部 3.942M + 25% 回收 − 销毁';
-    } else {
-      if (netSupplyDelta < 0n) deltaNote.textContent = 'Net deflation · burn exceeds tail + 25% EMA';
-      else if (netSupplyDelta === 0n) deltaNote.textContent = 'Exact equilibrium · 75% net burn = 3.942M tail';
-      else deltaNote.textContent = 'Tail 3.942M + 25% EMA − Burn';
-    }
+    if (netSupplyDelta < 0n) deltaNote.textContent = t('econ.deltaNeg');
+    else if (netSupplyDelta === 0n) deltaNote.textContent = t('econ.deltaZero');
+    else deltaNote.textContent = t('econ.deltaPos');
 
     document.getElementById('out-net75').textContent = formatInt(permanentNetBurn);
     document.getElementById('out-budget').textContent = formatInt(securityBudget);
-    document.getElementById('out-recycle').textContent = currentLang === 'zh'
-      ? `含 25% 销毁回收 ${formatInt(recycledQtn)} QTN`
-      : `Includes ${formatInt(recycledQtn)} recycled QTN`;
+    document.getElementById('out-recycle').textContent = fmt('econ.recycled', { n: formatInt(recycledQtn) });
 
     // Five-pool split: 35 / 40 / 15 / 7 / 3
     document.getElementById('pool-val-qtn').textContent = formatCompactQtn((securityBudget * 35n) / 100n);

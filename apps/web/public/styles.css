@@ -760,6 +760,14 @@ p, li {
   padding-block: 4px;
 }
 
+.caa-hint {
+  margin: 12px 0 0;
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  line-height: 1.5;
+  color: var(--silver);
+}
+
 .standards-row {
   margin-top: 20px;
   padding-top: 18px;

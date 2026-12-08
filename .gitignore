@@ -21,6 +21,7 @@ build/
 .turbo/
 .wrangler/
 .gradle/
+.claude/
 Pods/
 DerivedData/
 

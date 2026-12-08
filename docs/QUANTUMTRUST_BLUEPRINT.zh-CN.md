@@ -18,14 +18,14 @@ QuantumTrust Network 定位为一条**去中心化、经济自持续的后量子
 
 | 维度 | Track A：公共 WebPKI 合规根（CQRP / CCADB） | Track B：原生主权根（优先上线创收） |
 | :--- | :--- | :--- |
-| **目标依赖方** | 公共浏览器（Chrome 164+ / CQRS、Mozilla、Safari） | AI Agent 网络（`PQ-ICCSA`）、多云零信任 mTLS、加密通信（`dMsg`）、IoT、Web3 RPC 与跨链桥 |
+| **目标依赖方** | 公共浏览器（Chrome 抗量子根库 CQRS、Mozilla、Safari） | AI Agent 网络（`PQ-ICCSA`）、多云零信任 mTLS、加密通信（`dMsg`）、IoT、Web3 RPC 与跨链桥 |
 | **落地节奏** | 需完成年度 WebTrust / ETSI 与 CCADB 公审 | **立即可用**：通过轻客户端 SDK / Sidecar 离线验证 `43-of-64` BFT 终局与 MTC 证明 |
 | **私钥托管方式** | 非营利基金会 `QuantumTrust Authority` + **现成 FIPS 140-3 Level 3 HSM 执行 `t-of-n` 独立标准 `ML-DSA-65` 共同签名（共签）**（不受限于定制门限 HSM 固件认证） | 去中心化 `9-of-13` / `11-of-16` 门限 `ML-DSA-65` + 高额 `QTN` 质押罚没担保 |
 | **证书格式** | IETF PLANTS **追加型稠密默克尔树证书**（7 天短期证书 + ACME ARI + 独立第三方镜像共签）+ RFC 9881 X.509 回退 | 紧凑默克尔包含证明 + 纯 `serverAuth` / 纯 `emailProtection` 隔离的 RFC 9881 X.509v3 |
 
 ### 1.1 WebPKI 合规对齐（Chrome 2027 CQRP 与 CA/B BR）
 
-针对 2026 年 12 月 Chrome 根证书计划宣布自 2027 年 3 月 15 日（Chrome 164+）起停止信任 ECDSA `P-256` CA 密钥，以及 CA/Browser Forum 证书最长有效期缩减路线（`200 天 → 2027 年 3 月 100 天 → 2029 年 3 月 47 天`），`qtn-core v0.3.0` 强制执行：
+针对 Chrome 于 2026 年 12 月 3 日宣布自 2027 年 3 月 15 日起停止信任 ECDSA `P-256` CA 密钥，以及 CA/Browser Forum 证书最长有效期缩减路线（`200 天 → 2027 年 3 月 100 天 → 2029 年 3 月 47 天`），`qtn-core v0.3.0` 强制执行：
 - **严格 EKU 隔离**：将 `CertProfile::EndEntityTlsServer`（纯 `id-kp-serverAuth`）与 `CertProfile::EndEntitySmime`（纯 `id-kp-emailProtection`）彻底分离，禁止混装叶证书 EKU。
 - **不可伪造的 `<= 100 天` 有效期红线**：叶证书默认 **90 天**（`3,888,000` 个 2 秒块；CQRP 短期证书常量为 7 天）。`expires_at_height` 已写入 `CtCertRecord::leaf_hash()`，验证端同时强制检查 `lifetime <= 100 天` 与 `tree_head.finalized_block_height <= expires_at_height`。
 - **CA/B BR §7.1 序列号熵值**：16 字节正整数序列号，含 **126 bit** CSPRNG 输出（下限 64 bit）。网关签发的证书直接使用网关 CSPRNG；链上交易申请的证书由出块者 CSPRNG 种子派生序列号（`SHA3-256("QTN-TX-SERIAL-V7|" || block_entropy || tx_index)`），出块前不可预测，重放区块时可复现。

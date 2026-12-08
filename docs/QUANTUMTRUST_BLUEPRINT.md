@@ -18,14 +18,14 @@ QuantumTrust Network is designed as a **self-sustaining, sovereign post-quantum 
 
 | Dimension | Track A: Public WebPKI Compliance Root (CQRP / CCADB) | Track B: Sovereign Native Root (Immediate Revenue) |
 | :--- | :--- | :--- |
-| **Target Relying Parties** | Public browsers (Chrome 164+ / CQRS, Mozilla, Safari) | AI Agent meshes (`PQ-ICCSA`), zero-trust multi-cloud mTLS, encrypted email/chat (`dMsg`), IoT, Web3 RPCs & bridges |
+| **Target Relying Parties** | Public browsers (Chrome's quantum-resistant root store CQRS, Mozilla, Safari) | AI Agent meshes (`PQ-ICCSA`), zero-trust multi-cloud mTLS, encrypted email/chat (`dMsg`), IoT, Web3 RPCs & bridges |
 | **Time to Market** | Multi-year WebTrust / ETSI + CCADB audit cycle | **Immediate** via light-client SDK / sidecar verifying `43-of-64` BFT finality & MTC proofs |
 | **Key Custody** | Non-profit `QuantumTrust Authority` + **off-the-shelf FIPS 140-3 Level 3 HSM `t-of-n` independent `ML-DSA-65` cosigning** (no dependency on uncertified custom threshold HSM firmware) | Decentralized `9-of-13` / `11-of-16` threshold `ML-DSA-65` + high-stake `QTN` slashing bonds |
 | **Certificate Format** | IETF PLANTS **append-only dense Merkle Tree Certificates** (short-lived 7-day profile + ACME ARI + independent third-party mirror cosignatures) + RFC 9881 X.509 fallback | Compact Merkle inclusion proofs + pure `serverAuth` / pure `emailProtection` RFC 9881 X.509v3 profiles |
 
 ### 1.1 WebPKI Compliance Alignment (Chrome 2027 CQRP & CA/B BR)
 
-Following Chrome's December 2026 announcement distrusting ECDSA `P-256` CA keys effective March 15, 2027 (Chrome 164+) and CA/Browser Forum maximum TLS validity reductions (`200d → 100d in March 2027 → 47d in March 2029`), `qtn-core v0.3.0` enforces:
+Following Chrome's December 3, 2026 announcement that it will stop trusting ECDSA `P-256` CA keys from March 15, 2027 and CA/Browser Forum maximum TLS validity reductions (`200d → 100d in March 2027 → 47d in March 2029`), `qtn-core v0.3.0` enforces:
 - **Pure EKU isolation**: Dedicated `CertProfile::EndEntityTlsServer` (`id-kp-serverAuth` only) and `CertProfile::EndEntitySmime` (`id-kp-emailProtection` only), rejecting mixed EKU leaf certs.
 - **Unforgeable `<= 100-day` expiry**: Leaf certificates default to **90 days** (`3,888,000` 2s blocks; CQRP short-lived profile constant = 7 days). `expires_at_height` is committed inside `CtCertRecord::leaf_hash()`, and `verify_for_chrome_cqrs` checks both `lifetime <= 100d` and `tree_head.finalized_block_height <= expires_at_height`.
 - **CA/B BR §7.1 serial entropy**: 16-byte positive serial numbers carrying **126 bits** of CSPRNG output (floor: 64). Gateway-issued certificates use the gateway CSPRNG; certificates requested by on-chain transactions derive their serial from the block proposer's CSPRNG seed (`SHA3-256("QTN-TX-SERIAL-V7|" || block_entropy || tx_index)`), unpredictable before the block and reproducible when the block is replayed.
