@@ -25,6 +25,7 @@ use crate::chain_kernel::{
     GasRateState, PasskeyCredential, QueuedThresholdSyscall, ThresholdSyscallReceipt,
 };
 use crate::fast_plane::Q_C;
+use crate::identity::IdentityRegistration;
 use crate::mtc_cqrp::{IndependentMirrorCosignature, MtcTlsHandshakeBundle, SignedMtcTreeHead};
 use crate::p2p_node::SignedNodeAcmeAttestation;
 use crate::pki_chain::PkiBlockHeader;
@@ -1271,6 +1272,11 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 22)]
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub cumulative_gas_refunded: u64,
+    /// On-chain identity registry (`identity_uri -> {1 owner, 2 record_key, 3 registered_height,
+    /// 4 updated_height}`).
+    #[cbor(key = 23)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub identity_registry: BTreeMap<String, IdentityRegistration>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1316,6 +1322,7 @@ impl StableCodec for ChainLedgerSnapshot {
             emission_ema: self.emission_ema.to_repr()?,
             reserve_rate_votes: self.reserve_rate_votes.iter().cloned().collect(),
             cumulative_gas_refunded: self.cumulative_gas_refunded,
+            identity_registry: self.identity_registry.iter().cloned().collect(),
         })
     }
 
@@ -1359,6 +1366,7 @@ impl StableCodec for ChainLedgerSnapshot {
             emission_ema: EmissionEmaState::from_repr(repr.emission_ema)?,
             reserve_rate_votes: repr.reserve_rate_votes.into_iter().collect(),
             cumulative_gas_refunded: repr.cumulative_gas_refunded,
+            identity_registry: repr.identity_registry.into_iter().collect(),
         })
     }
 }
@@ -1496,12 +1504,8 @@ pub struct GatewaySnapshotRepr {
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub sponsor_accounts: BTreeMap<String, AccountId>,
-    #[cbor(key = 9)]
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub iccsa_uri_index: BTreeMap<String, Bytes32>,
-    #[cbor(key = 10)]
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub iccsa_uri_owners: BTreeMap<String, AccountId>,
+// Keys 9/10 (gateway-local ICCSA index/owners) retired in schema 7: identities live in the
+    // on-chain identity registry (`chain_snapshot`, ledger key 23).
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blocks: Vec<PkiBlockHeaderRepr>,
@@ -1673,8 +1677,6 @@ impl StableCodec for GatewayPersistentSnapshot {
             mtc_window_id: self.mtc_window_id,
             next_vetkd_session: self.next_vetkd_session,
             sponsor_accounts: self.sponsor_accounts.iter().cloned().collect(),
-            iccsa_uri_index: self.iccsa_uri_index.iter().cloned().collect(),
-            iccsa_uri_owners: self.iccsa_uri_owners.iter().cloned().collect(),
             blocks,
             accounts,
             orders,
@@ -1801,8 +1803,6 @@ impl StableCodec for GatewayPersistentSnapshot {
             mtc_window_id: repr.mtc_window_id,
             next_vetkd_session: repr.next_vetkd_session,
             sponsor_accounts: repr.sponsor_accounts.into_iter().collect(),
-            iccsa_uri_index: repr.iccsa_uri_index.into_iter().collect(),
-            iccsa_uri_owners: repr.iccsa_uri_owners.into_iter().collect(),
             blocks,
             accounts,
             orders,

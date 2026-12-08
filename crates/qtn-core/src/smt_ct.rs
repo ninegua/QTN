@@ -338,6 +338,12 @@ impl SparseMerklePkiTree {
         revocation_utc: &str,
         new_height: u64,
     ) -> Result<Hash256, &'static str> {
+        if !crate::x509::SUBSCRIBER_REVOCATION_REASONS.contains(&reason_code) {
+            return Err("INVALID_REVOCATION_REASON: allowed reasonCodes are 0, 1, 3, 4, 5, 9");
+        }
+        if crate::time_util::parse_x509_time(revocation_utc).is_none() {
+            return Err("INVALID_REVOCATION_TIME: expected an RFC 5280 UTCTime/GeneralizedTime");
+        }
         let mut rec = self
             .records
             .get(key)

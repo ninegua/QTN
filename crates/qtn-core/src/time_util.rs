@@ -39,6 +39,53 @@ pub const fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
+/// Converts `(year, month 1..=12, day 1..=31)` to days since `1970-01-01` (inverse of
+/// [`civil_from_days`], Howard Hinnant's `days_from_civil`).
+pub const fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64; // [0, 399]
+    let m = month as u64;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + day as u64 - 1; // [0, 365]
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy; // [0, 146096]
+    era * 146_097 + doe as i64 - 719_468
+}
+
+/// Strictly parses an RFC 5280 §4.1.2.5 time exactly as [`format_x509_time_from_unix`] emits it:
+/// `YYMMDDHHMMSSZ` (`UTCTime`, years 1970..=2049) or `YYYYMMDDHHMMSSZ` (`GeneralizedTime`,
+/// years >= 2050). Returns the UNIX timestamp, or `None` for anything else (wrong length,
+/// non-digits, out-of-range fields, non-canonical encodings, missing `Z`).
+pub fn parse_x509_time(ts: &str) -> Option<u64> {
+    let b = ts.as_bytes();
+    let digits = match b.len() {
+        13 | 15 => &b[..b.len() - 1],
+        _ => return None,
+    };
+    if b[b.len() - 1] != b'Z' || !digits.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let num = |s: &[u8]| s.iter().fold(0i64, |acc, d| acc * 10 + i64::from(d - b'0'));
+    let (year, rest) = if b.len() == 13 {
+        let yy = num(&digits[..2]);
+        (if yy >= 50 { 1900 + yy } else { 2000 + yy }, &digits[2..])
+    } else {
+        (num(&digits[..4]), &digits[4..])
+    };
+    let (month, day) = (num(&rest[..2]) as u32, num(&rest[2..4]) as u32);
+    let (hour, minute, second) = (num(&rest[4..6]), num(&rest[6..8]), num(&rest[8..10]));
+    if !(1..=12).contains(&month) || day == 0 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let unix = days * SECS_PER_DAY + hour * 3_600 + minute * 60 + second;
+    if unix < 0 {
+        return None;
+    }
+    // Round-trip check rejects impossible dates (Feb 30) and non-canonical forms
+    // (`GeneralizedTime` before 2050, `UTCTime` for 1950..=1969 which predates UNIX time).
+    (format_x509_time_from_unix(unix as u64) == ts).then_some(unix as u64)
+}
+
 /// Breaks a UNIX timestamp (seconds) into `(year, month, day, hour, minute, second)` in UTC.
 pub const fn utc_components(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = unix_secs.div_euclid(SECS_PER_DAY);
@@ -116,7 +163,8 @@ pub fn leaf_validity_window(validity_days: i64) -> (u64, u64, String, String) {
 
 /// Computes a dynamic **RFC 9773 ACME Renewal Information (ARI)** `suggestedWindow` `(start, end)`:
 /// - If `is_revoked`: immediate renewal window `[now, now + 1h]`.
-/// - Otherwise: centered at 2/3 of certificate lifetime, width = `min(24h, lifetime / 12)`.
+/// - Otherwise: centered at 2/3 of certificate lifetime, width = `clamp(lifetime / 12, 1h, 48h)`
+///   (clipped at `notAfter`).
 pub fn compute_ari_window_rfc3339(
     not_before_unix: u64,
     not_after_unix: u64,

@@ -919,7 +919,16 @@ pub struct PqIccsaCredential {
     pub block_consensus_sig: ConsensusBlockSignature,
 }
 
+/// Default freshness bound for offline `PQ-ICCSA` verification (blocks between the signed state
+/// and the newest chain height the relying party knows).
+pub const ICCSA_DEFAULT_MAX_PROOF_AGE_BLOCKS: u64 = 1_800;
+
 impl PqIccsaCredential {
+    /// Verifies the consensus signature, expiry and SMT inclusion proof of this credential.
+    ///
+    /// This does NOT bound the age of the proof: a credential that was revoked or superseded
+    /// afterwards keeps verifying until `expires_at_height`. Relying parties should use
+    /// [`Self::verify_offline_fresh`] with a recent chain height.
     pub fn verify_offline(
         &self,
         consensus_pk: &ConsensusPublicKey,
@@ -962,5 +971,23 @@ impl PqIccsaCredential {
             status: crate::smt_ct::CertLifecycleStatus::Active,
         };
         proof.verify(Some(&rec), empty_hashes)
+    }
+
+    /// [`Self::verify_offline`] plus freshness: the signed state must not be newer than
+    /// `known_chain_height` (a height the relying party trusts, e.g. from a recent signed MTC tree
+    /// head or `/chain/status`) and at most `max_age_blocks` older than it. Rejects stale proofs of
+    /// records that may since have been revoked or superseded.
+    pub fn verify_offline_fresh(
+        &self,
+        consensus_pk: &ConsensusPublicKey,
+        empty_hashes: &[Hash256; 257],
+        known_chain_height: u64,
+        max_age_blocks: u64,
+    ) -> bool {
+        let signed_at = self.block_consensus_sig.block_height;
+        signed_at <= known_chain_height
+            && known_chain_height - signed_at <= max_age_blocks
+            && known_chain_height <= self.expires_at_height
+            && self.verify_offline(consensus_pk, empty_hashes)
     }
 }

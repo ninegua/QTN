@@ -473,6 +473,27 @@ pub fn assemble_x509_certificate_der(tbs_der: &[u8], signature: &[u8; SIG_BYTES]
     ])
 }
 
+/// CRL reason codes a subscriber may request (RFC 5280 §5.3.1, CA/B Forum BR §7.2.2):
+/// `unspecified(0)` (encoded by OMITTING the reasonCode extension), `keyCompromise(1)`,
+/// `affiliationChanged(3)`, `superseded(4)`, `cessationOfOperation(5)`, `privilegeWithdrawn(9)`.
+/// `cACompromise(2)`, `certificateHold(6)`, `removeFromCRL(8)` and `aACompromise(10)` are never
+/// accepted for subscriber certificates.
+pub const SUBSCRIBER_REVOCATION_REASONS: [u8; 6] = [0, 1, 3, 4, 5, 9];
+/// `superseded(4)`: used when an identity record is rotated.
+pub const REVOCATION_REASON_SUPERSEDED: u8 = 4;
+
+/// Rejects CRL reason codes outside [`SUBSCRIBER_REVOCATION_REASONS`].
+pub fn validate_subscriber_revocation_reason(reason_code: u8) -> Result<(), String> {
+    if SUBSCRIBER_REVOCATION_REASONS.contains(&reason_code) {
+        Ok(())
+    } else {
+        Err(format!(
+            "INVALID_REVOCATION_REASON: reasonCode {} not allowed (allowed: 0, 1, 3, 4, 5, 9)",
+            reason_code
+        ))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct RevokedEntry {
     pub serial_be: Vec<u8>,
@@ -497,13 +518,17 @@ pub fn build_tbs_crl_der(
 
     let mut revoked_seqs = Vec::with_capacity(revoked.len());
     for entry in revoked {
-        let reason_enum = der_tlv(0x0A, &[entry.reason_code]);
-        let entry_exts = der_seq(&[encode_x509_ext(OID_EXT_CRL_REASON, false, &reason_enum)]);
-        revoked_seqs.push(der_seq(&[
+        let mut fields = vec![
             der_uint_bytes(&entry.serial_be),
             encode_x509_time(&entry.revocation_utc),
-            entry_exts,
-        ]));
+        ];
+        // RFC 5280 §5.3.1 / CA/B BR §7.2.2: `unspecified(0)` MUST be expressed by omitting the
+        // reasonCode extension (and with it the whole crlEntryExtensions field).
+        if entry.reason_code != 0 {
+            let reason_enum = der_tlv(0x0A, &[entry.reason_code]);
+            fields.push(der_seq(&[encode_x509_ext(OID_EXT_CRL_REASON, false, &reason_enum)]));
+        }
+        revoked_seqs.push(der_seq(&fields));
     }
 
     let aki_ext = encode_x509_ext(

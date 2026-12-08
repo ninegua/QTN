@@ -579,8 +579,20 @@ def main():
         new_pq_sk, new_pq_jwk = new_pq_sk2, new_pq_jwk2
         print(f"[12. ACME keyChange + pqLock OK] Unified ID={es_acct_id} | ES256->ML-DSA-65 | revokeOldChainKey verified")
 
-        # 13. Track B `mtls` profile with SPIFFE URI SAN!
-        spiffe = "spiffe://quantumtrust.network/agent/gateway-1"
+        # 13. Track B `mtls` profile with SPIFFE URI SAN! The URI host must be a DNS identifier
+        #     validated in the SAME order (no unvalidated third-party identities).
+        foreign = "spiffe://quantumtrust.network/agent/gateway-1"
+        code, hdrs, body = http_req(
+            "POST", directory["newOrder"],
+            sign_jws_pq(new_pq_sk, directory["newOrder"], nonce, {
+                "profile": "mtls",
+                "identifiers": [{"type": "dns", "value": "gw-1.dmsg.net"}, {"type": "uri", "value": foreign}],
+            }, kid=es_kid),
+            "application/jose+json",
+        )
+        assert code == 400 and "IDENTITY_DNS_PROOF_REQUIRED" in body.decode(), body
+        nonce = get_header_ci(hdrs, "Replay-Nonce")
+        spiffe = "spiffe://gw-1.dmsg.net/agent/gateway-1"
         code, hdrs, body = http_req(
             "POST", directory["newOrder"],
             sign_jws_pq(new_pq_sk, directory["newOrder"], nonce, {
@@ -669,10 +681,23 @@ def main():
         assert rv_out["voteCount"] == 1 and rv_out["currentVoteMedianUqtn"] == 12_000
         tx_out = json.loads(run_cli("tx", "transfer", "--url", BASE_URL, "--key", alice_k, f"--to={bob_info['accountId']}", "--amount", "5", "--cbor"))
         assert tx_out["status"] == "finalized" and tx_out["encoding"] == "cbor"
-        run_cli("iccsa", "register", "--url", BASE_URL, "--key", alice_k, "--uri", "agent://alice.dmsg/v1", "--spki-hash", "11" * 32)
-        assert json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", "agent://alice.dmsg/v1"))["is_active"] is True
-        run_cli("iccsa", "revoke", "--url", BASE_URL, "--key", alice_k, "--uri", "agent://alice.dmsg/v1")
-        assert json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", "agent://alice.dmsg/v1"))["is_active"] is False
+        # Identity registry: DNS-authority URIs need a current ACME authorization for the host.
+        squat = subprocess.run(
+            [QTN_CLI_BIN, "iccsa", "register", "--url", BASE_URL, "--key", alice_k,
+             "--uri", "spiffe://bank.example/payments", "--spki-hash", "11" * 32],
+            capture_output=True, text=True,
+        )
+        assert squat.returncode != 0 and "IDENTITY_DNS_PROOF_REQUIRED" in (squat.stdout + squat.stderr)
+        alice_uri = "urn:dmsg:alice:v1"
+        run_cli("iccsa", "register", "--url", BASE_URL, "--key", alice_k, "--uri", alice_uri, "--spki-hash", "11" * 32)
+        first_cred = json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", alice_uri))
+        assert first_cred["is_active"] is True
+        # Rotation supersedes the previous record (new serial, old one revoked).
+        run_cli("iccsa", "rotate", "--url", BASE_URL, "--key", alice_k, "--uri", alice_uri, "--spki-hash", "33" * 32)
+        rotated = json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", alice_uri))
+        assert rotated["is_active"] is True and rotated["record_serial_hex"] != first_cred["record_serial_hex"]
+        run_cli("iccsa", "revoke", "--url", BASE_URL, "--key", alice_k, "--uri", alice_uri)
+        assert json.loads(run_cli("iccsa", "get", "--url", BASE_URL, "--uri", alice_uri))["is_active"] is False
 
         # Single source of truth (no split-brain): enabling pq_lock on-chain via `qtn-cli tx add-key --enable-pq-lock`
         # MUST immediately block ACME ES256 requests using the same unified AccountId!
@@ -680,10 +705,10 @@ def main():
         run_cli("keygen", "--alg", "mldsa65", "--out", legacy_pq_k)
         run_cli("faucet", "--url", BASE_URL, "--key", legacy_k, "--liquid", "10", "--bond", "10")
         run_cli("tx", "burn-gas", "--url", BASE_URL, "--key", legacy_k, "--gas", "50", "--cbor")
-        run_cli("iccsa", "register", "--url", BASE_URL, "--key", legacy_k, "--uri", "agent://legacy.dmsg/v1", "--spki-hash", "22" * 32)
+        run_cli("iccsa", "register", "--url", BASE_URL, "--key", legacy_k, "--uri", "urn:dmsg:legacy:v1", "--spki-hash", "22" * 32)
         run_cli("tx", "add-key", "--url", BASE_URL, "--key", legacy_k, "--new-key", legacy_pq_k, "--enable-pq-lock", "--cbor")
         blocked_acme = subprocess.run(
-            [QTN_CLI_BIN, "iccsa", "revoke", "--url", BASE_URL, "--key", legacy_k, "--uri", "agent://legacy.dmsg/v1"],
+            [QTN_CLI_BIN, "iccsa", "revoke", "--url", BASE_URL, "--key", legacy_k, "--uri", "urn:dmsg:legacy:v1"],
             capture_output=True, text=True,
         )
         assert blocked_acme.returncode != 0 and "QUANTUM_RATCHET_REJECTED" in (blocked_acme.stdout + blocked_acme.stderr)

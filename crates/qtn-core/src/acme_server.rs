@@ -33,7 +33,7 @@
 
 use crate::account_id::{canonicalize_public_key_bytes, parse_u128_nonce_str};
 use crate::chain_kernel::{
-    block_base_emission_uqtn, derive_account_id, validate_vetkd_identity_suffix,
+    bind_identity, block_base_emission_uqtn, derive_account_id, supersede_identity_record, validate_vetkd_identity_suffix,
     validate_vetkd_request, AccountId, ChainLedgerSnapshot, CosePasskeyAlg,
     FaucetAccountOpening, GatewayFeeReceipt, PasskeyCredential, QuantumTrustChain, SignedPasskeyTx, BURN_RECYCLE_BPS,
     EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
@@ -46,6 +46,7 @@ use crate::chain_kernel::{
 };
 use crate::csr::{parse_and_verify_mldsa65_csr, verify_and_extract_x509_cert_serial_and_pk};
 use crate::fast_plane::{ConsensusBlockSignature, FastConsensusPlane, PqIccsaCredential};
+use crate::identity::authorize_identity_claim;
 use crate::mtc_cqrp::{
     issue_threshold_mtc_tree_head, MtcTlsHandshakeBundle, SignedMtcTreeHead,
     CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS,
@@ -70,8 +71,9 @@ use crate::time_util::{
 };
 use crate::x509::{
     assemble_x509_certificate_der, assemble_x509_crl_der, build_tbs_certificate_der,
-    build_tbs_crl_der, encode_spki_ml_dsa_65, generate_random_serial_16, to_pem, CertProfile,
-    DistinguishedName, RevokedEntry, TbsCertParams,
+    build_tbs_crl_der, encode_spki_ml_dsa_65, generate_random_serial_16, to_pem,
+    validate_subscriber_revocation_reason, CertProfile, DistinguishedName, RevokedEntry,
+    TbsCertParams,
 };
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -510,6 +512,16 @@ fn compute_rfc9773_cert_id(aki_20: &[u8; 20], serial_be: &[u8]) -> String {
     )
 }
 
+/// DNS proof for a Track B URI SAN: the URI host must be one of the order's DNS identifiers
+/// (which are validated by the same order before finalization).
+fn order_validates_host(order_domains: &[String], host: &str) -> Result<(), String> {
+    if order_domains.iter().any(|d| d == host) {
+        Ok(())
+    } else {
+        Err("the URI host must also be a dns identifier of this order".into())
+    }
+}
+
 fn is_safe_uri_san(uri: &str) -> bool {
     !uri.is_empty()
         && uri.len() <= 256
@@ -723,12 +735,8 @@ pub(crate) struct GatewayPersistentSnapshot {
     #[cbor(key = 8)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) sponsor_accounts: Vec<(String, AccountId)>,
-    #[cbor(key = 9)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) iccsa_uri_index: Vec<(String, ByteArray<32>)>,
-    #[cbor(key = 10)]
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) iccsa_uri_owners: Vec<(String, AccountId)>,
+    // Keys 9/10 (gateway-local ICCSA index/owners) retired in schema 7: identities now live in
+    // the on-chain `QuantumTrustChain::identity_registry` (`chain_snapshot`, ledger key 23).
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) blocks: Vec<PkiBlockHeader>,
@@ -776,8 +784,6 @@ pub struct AcmeGatewayState {
     pub next_vetkd_session: u64,
     /// Maps EAB sponsor `kid` -> standard registered on-chain `AccountId`.
     pub sponsor_accounts: BTreeMap<String, AccountId>,
-    pub iccsa_uri_index: BTreeMap<String, Hash256>,
-    pub iccsa_uri_owners: BTreeMap<String, AccountId>,
     pub blocks: Vec<PkiBlockHeader>,
     pub active_nonces: BTreeSet<String>,
     pub nonce_order: VecDeque<String>,
@@ -916,16 +922,6 @@ impl AcmeGatewayState {
                 .iter()
                 .map(|(k, v)| (k.clone(), *v))
                 .collect(),
-            iccsa_uri_index: self
-                .iccsa_uri_index
-                .iter()
-                .map(|(k, v)| (k.clone(), ByteArray::new(*v)))
-                .collect(),
-            iccsa_uri_owners: self
-                .iccsa_uri_owners
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect(),
             blocks: self.blocks.clone(),
             accounts: self.accounts.values().cloned().collect(),
             orders: self.orders.values().cloned().collect(),
@@ -951,6 +947,38 @@ impl AcmeGatewayState {
         let path = state_snapshot_path(dir);
         if let Err(e) = save_compact_cbor_atomic(&path, &snap, false) {
             eprintln!("[qtn-core] WARNING: failed to persist {}: {}", path.display(), e);
+        }
+    }
+
+    /// DNS proof for gateway identity bindings: `Ok` if `account` holds a `valid` ACME
+    /// authorization for `host` (exact name, or a wildcard authorization for its parent) whose
+    /// order has not expired yet.
+    pub fn account_dns_authorization(
+        &self,
+        account: AccountId,
+        host: &str,
+        now_rfc3339: &str,
+    ) -> Result<(), String> {
+        let covered = |az: &AcmeAuthz| match az.domain.strip_prefix("*.") {
+            Some(base) if az.wildcard => host.split_once('.').is_some_and(|(_, parent)| parent == base),
+            _ => !az.wildcard && az.domain == host,
+        };
+        let ok = self.authzs.values().any(|az| {
+            az.account_id == account
+                && az.status == "valid"
+                && covered(az)
+                && self
+                    .orders
+                    .get(&az.order_id)
+                    .is_some_and(|o| o.expires_rfc3339.as_str() > now_rfc3339)
+        });
+        if ok {
+            Ok(())
+        } else {
+            Err(format!(
+                "no current valid ACME authorization for '{}' held by this account",
+                host
+            ))
         }
     }
 
@@ -1264,8 +1292,6 @@ pub fn start_gateway_with_config(
         block_consensus_sigs: BTreeMap::new(),
         next_vetkd_session: 1,
         sponsor_accounts,
-        iccsa_uri_index: BTreeMap::new(),
-        iccsa_uri_owners: BTreeMap::new(),
         blocks: genesis_pki.blocks,
         active_nonces: BTreeSet::new(),
         nonce_order: VecDeque::new(),
@@ -1288,12 +1314,6 @@ pub fn start_gateway_with_config(
         state.latest_crl_der = snap.latest_crl_der.into_vec();
         state.mtc_window_id = snap.mtc_window_id;
         state.next_vetkd_session = snap.next_vetkd_session;
-        state.iccsa_uri_index = snap
-            .iccsa_uri_index
-            .into_iter()
-            .map(|(k, v)| (k, v.into_array()))
-            .collect();
-        state.iccsa_uri_owners = snap.iccsa_uri_owners.into_iter().collect();
         state.blocks = snap.blocks;
         state.accounts = snap
             .accounts
@@ -2119,7 +2139,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             return;
         };
         let st = shared_state.lock().unwrap();
-        let Some(&smt_key) = st.iccsa_uri_index.get(&uri_str) else {
+        let Some(smt_key) = st.chain.identity_registry.get(&uri_str).map(|r| *r.record_key) else {
             write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], b"not found");
             return;
         };
@@ -2778,41 +2798,33 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             );
             return;
         };
-        if reg_req.identity_uri.is_empty()
-            || reg_req.identity_uri.len() > 256
-            || reg_req.identity_uri.to_lowercase().starts_with("dns:")
-        {
+        // Identity registry rules (see `crate::identity`): DNS-authority URIs need a CURRENT
+        // valid ACME authorization for the host held by this account; opaque URIs are owner-only;
+        // `qtn://<AccountId>/` belongs to that account.
+        let now_rfc3339 = format_rfc3339_from_unix(unix_now_secs());
+        if let Err(e) = authorize_identity_claim(
+            &st.chain.identity_registry,
+            &reg_req.identity_uri,
+            acct.account_id,
+            |host| st.account_dns_authorization(acct.account_id, host, &now_rfc3339),
+        ) {
+            send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+            return;
+        }
+        let existing_owner = st
+            .chain
+            .identity_registry
+            .get(&reg_req.identity_uri)
+            .map(|r| r.owner);
+        if is_rotate && existing_owner != Some(acct.account_id) {
             send_acme_problem(
                 &mut stream,
                 &mut st,
-                403,
-                "urn:ietf:params:acme:error:unauthorized",
-                "identity_uri invalid or uses reserved 'dns:' namespace (requires dACME validation)",
+                404,
+                "urn:ietf:params:acme:error:malformed",
+                "cannot rotate an identity_uri this account has not registered",
             );
             return;
-        }
-        match st.iccsa_uri_owners.get(&reg_req.identity_uri) {
-            Some(owner) if *owner != acct.account_id => {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    403,
-                    "urn:ietf:params:acme:error:unauthorized",
-                    "identity_uri is already owned by another account",
-                );
-                return;
-            }
-            None if is_rotate => {
-                send_acme_problem(
-                    &mut stream,
-                    &mut st,
-                    404,
-                    "urn:ietf:params:acme:error:malformed",
-                    "cannot rotate unregistered identity_uri",
-                );
-                return;
-            }
-            _ => {}
         }
         let Ok(spki_vec) = hex::decode(&reg_req.spki_sha256_hex) else {
             send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad spki hex");
@@ -2830,6 +2842,23 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         let expires_at = target_height + DEFAULT_LEAF_VALIDITY_BLOCKS;
 
         let prev_smt = st.chain.smt_ct.clone();
+        // Rotation / DNS-proven transfer: the previous identity record is superseded (reason 4)
+        // so its old offline credentials stop verifying against fresh roots.
+        let rev_utc = x509_now_utc();
+        {
+            let chain = &mut st.chain;
+            if let Err(e) = supersede_identity_record(
+                &mut chain.smt_ct,
+                &chain.identity_registry,
+                &reg_req.identity_uri,
+                &rev_utc,
+                target_height,
+            ) {
+                chain.smt_ct = prev_smt;
+                send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
+                return;
+            }
+        }
         let rec = CtCertRecord {
             serial_bytes: ByteBuf::from(serial_be.clone()),
             subject_dn: reg_req.identity_uri.clone(),
@@ -2857,9 +2886,13 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
             return;
         }
-        st.iccsa_uri_index.insert(reg_req.identity_uri.clone(), smt_key);
-        st.iccsa_uri_owners
-            .insert(reg_req.identity_uri.clone(), acct.account_id);
+        bind_identity(
+            &mut st.chain.identity_registry,
+            &reg_req.identity_uri,
+            acct.account_id,
+            smt_key,
+            target_height,
+        );
         st.chain.cert_owners.insert(serial_be.clone(), acct.account_id);
         let proof = st.chain.smt_ct.generate_proof(&smt_key);
         st.sync_block_header_snapshot();
@@ -2907,7 +2940,11 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "bad iccsa revoke json");
             return;
         };
-        if st.iccsa_uri_owners.get(&rreq.identity_uri) != Some(&acct.account_id) {
+        let Some(reg) = st.chain.identity_registry.get(&rreq.identity_uri).cloned() else {
+            send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", "identity_uri not found");
+            return;
+        };
+        if reg.owner != acct.account_id {
             send_acme_problem(
                 &mut stream,
                 &mut st,
@@ -2917,10 +2954,11 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             );
             return;
         }
-        let Some(&smt_key) = st.iccsa_uri_index.get(&rreq.identity_uri) else {
-            send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", "identity_uri not found");
+        if let Err(e) = validate_subscriber_revocation_reason(rreq.reason_code) {
+            send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:badRevocationReason", &e);
             return;
-        };
+        }
+        let smt_key: Hash256 = *reg.record_key;
         let target_height = st.chain.height + 1;
         let rev_utc = x509_now_utc();
         let prev_smt = st.chain.smt_ct.clone();
@@ -3474,30 +3512,18 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         }
 
         let old_cred_id = acct.active_cred_id.clone();
-        let new_cid = {
-            let ca = st
-                .chain
-                .accounts
-                .get_mut(&acct.account_id)
-                .expect("on-chain AccountState must exist for verified ACME account");
-            let cid = format!("acme-rot-{}", ca.key_epoch + 1);
-            ca.credentials.insert(
-                cid.clone(),
-                PasskeyCredential {
-                    cred_id: cid.clone(),
-                    alg: new_decoded.cose_alg(),
-                    public_key_bytes: ByteBuf::from(new_decoded.as_bytes().to_vec()),
-                },
-            );
-            if req_pq_lock {
-                ca.pq_lock = true;
+        let new_cid = match st.chain.rotate_credential_from_gateway(
+            acct.account_id,
+            new_decoded.cose_alg(),
+            new_decoded.as_bytes().to_vec(),
+            req_pq_lock,
+            revoke_old_chain_key.then_some(old_cred_id.as_str()),
+        ) {
+            Ok(cid) => cid,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                return;
             }
-            if revoke_old_chain_key && old_cred_id != cid {
-                // Safe against lockout: `cid` was just inserted and satisfies `ca.pq_lock`.
-                ca.credentials.remove(&old_cred_id);
-            }
-            ca.key_epoch += 1;
-            cid
         };
         let updated = {
             let entry = st.accounts.get_mut(&acct.account_id).unwrap();
@@ -3647,6 +3673,17 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             }
         }
 
+        for u in &uri_sans {
+            if let Err(e) = authorize_identity_claim(
+                &st.chain.identity_registry,
+                u,
+                acct.account_id,
+                |host| order_validates_host(&domains, host),
+            ) {
+                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:rejectedIdentifier", &e);
+                return;
+            }
+        }
         if domains.is_empty()
             || domains.len() > 100
             || uri_sans.len() > 16
@@ -4116,6 +4153,19 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             return;
         }
         let mut final_uri_sans = order.uri_sans.clone();
+        // Re-check URI SAN authority at finalize time (the registry may have changed since the
+        // order was created): DNS-authority URIs must use a host validated in THIS order.
+        for u in &order.uri_sans {
+            if let Err(e) = authorize_identity_claim(
+                &st.chain.identity_registry,
+                u,
+                acct.account_id,
+                |host| order_validates_host(&order.domains, host),
+            ) {
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:rejectedIdentifier", &e);
+                return;
+            }
+        }
         if !verified_csr.uri_sans.is_empty() {
             let mut cu = verified_csr.uri_sans.clone();
             cu.sort();
@@ -4241,7 +4291,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             profile: cert_profile,
             dns_sans: csr_domains.clone(),
             email_sans: vec![],
-            uri_sans: final_uri_sans,
+            uri_sans: final_uri_sans.clone(),
             crl_dp_url: Some(cdp_url),
             ca_issuers_url: Some(aia_url),
             smt_ct_proof_bytes: Some(smt_proof.to_bytes()),
@@ -4277,10 +4327,20 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             }
         };
 
-        for d in &csr_domains {
-            let uri = format!("dns:{}", d);
-            st.iccsa_uri_index.insert(uri.clone(), smt_key);
-            st.iccsa_uri_owners.insert(uri, acct.account_id);
+        // Registry bindings: `dns:<name>` (latest validated certificate wins) and every URI SAN.
+        let bound: Vec<String> = csr_domains
+            .iter()
+            .map(|d| format!("dns:{}", d))
+            .chain(final_uri_sans.iter().cloned())
+            .collect();
+        for uri in &bound {
+            bind_identity(
+                &mut st.chain.identity_registry,
+                uri,
+                acct.account_id,
+                smt_key,
+                target_height,
+            );
         }
         st.chain.cert_owners.insert(serial_be.clone(), acct.account_id);
         st.sync_block_header_snapshot();

@@ -29,7 +29,8 @@ use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
 /// Persisted CBOR schema version (`7`: genesis certificates in the keystore, prepaid `Gas` on
-/// queued syscalls, `SyscallFailed` receipts and the cumulative refund counter).
+/// queued syscalls, `SyscallFailed` receipts, the cumulative refund counter and the on-chain
+/// identity registry replacing the gateway-local ICCSA maps).
 pub const STORAGE_SCHEMA_VERSION: u32 = 7;
 
 /// `<data_dir>/devnet_keys.cbor` (encoded via `stable_codec::DevnetKeystoreRepr`).

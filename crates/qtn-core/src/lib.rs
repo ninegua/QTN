@@ -4,6 +4,7 @@ pub mod chain_kernel;
 pub mod csr;
 pub mod dkg;
 pub mod fast_plane;
+pub mod identity;
 pub mod mtc_cqrp;
 pub mod p2p_node;
 pub mod pki_chain;
@@ -454,6 +455,14 @@ mod tests {
                 block_consensus_sig: blk_sig,
             };
             assert!(cred.verify_offline(&fast_plane.pk, &smt.empty_hashes));
+            // Freshness: the relying party's known height bounds the proof age.
+            let pk = &fast_plane.pk;
+            let eh = &smt.empty_hashes;
+            assert!(cred.verify_offline_fresh(pk, eh, height, 10));
+            assert!(cred.verify_offline_fresh(pk, eh, height + 10, 10));
+            assert!(!cred.verify_offline_fresh(pk, eh, height + 11, 10));
+            assert!(!cred.verify_offline_fresh(pk, eh, height.saturating_sub(1), 10));
+            assert!(!cred.verify_offline_fresh(pk, eh, expires + 1, u64::MAX));
         }
     }
 
@@ -1391,8 +1400,10 @@ mod tests {
             2,
             SystemPrimitivePayload::RegisterMtcCert {
                 root_track: crate::pki_chain::RootTrack::SovereignNative,
-                identity_uri: "agent://short.dmsg/v1".into(),
+                // Account-scoped identity: no DNS proof needed (owned by `voter` by construction).
+                identity_uri: format!("qtn://{}/short/v1", voter),
                 spki_sha256: [0xAB; 32].into(),
+                dacme_attestations: vec![],
                 shortlived: true,
             },
             Some(&v_sk),
@@ -1457,7 +1468,7 @@ mod tests {
             SystemPrimitivePayload::RevokeCert {
                 serial_be: mtc_serial.into(),
                 reason_code: 1,
-                revocation_utc: "2026-12-07T00:00:00Z".into(),
+                revocation_utc: String::new(),
             },
             Some(&v_sk),
             None,
@@ -1882,7 +1893,8 @@ mod tests {
             .unwrap_err()
             .contains("LOCKOUT_GUARD"));
 
-        // 2. Even adding a classical ES256 key, under pq_lock we STILL cannot revoke the last COSE -49 key!
+        // 2. Classical ES256 keys can not even be ADDED to a pq_lock account (ratchet), and the
+        //    last COSE -49 key still can not be revoked.
         let tx_add_es = sign_passkey_tx(
             alice,
             "pq-1",
@@ -1898,7 +1910,22 @@ mod tests {
             Some(&a_sk1),
             None,
         );
-        chain.produce_and_finalize_block(val, vec![tx_add_es]).unwrap();
+        assert!(chain
+            .produce_and_finalize_block(val, vec![tx_add_es])
+            .unwrap_err()
+            .contains("QUANTUM_RATCHET_REJECTED"));
+        // (consume nonce 1 with a benign transaction to keep the nonce sequence below)
+        let tx_noop = sign_passkey_tx(
+            alice,
+            "pq-1",
+            1,
+            SystemPrimitivePayload::SetGuardianRecovery {
+                guardian_account: None,
+            },
+            Some(&a_sk1),
+            None,
+        );
+        chain.produce_and_finalize_block(val, vec![tx_noop]).unwrap();
         let tx_bad_rev_pq = sign_passkey_tx(
             alice,
             "pq-1",
@@ -2459,6 +2486,385 @@ mod tests {
         let mut foreign = quorum.clone();
         foreign[10] = 99;
         assert!(pki.root_ca.threshold_sign(&foreign, b"m", b"").is_err());
+    }
+
+    #[test]
+    fn test_credential_guardrails_block_overwrite_ratchet_bypass_and_lockout() {
+        use crate::chain_kernel::{
+            check_credential_invariants, validate_credential_addition, MAX_PASSKEY_CREDENTIALS,
+        };
+        let mut rng = ChaCha20Rng::seed_from_u64(73_001);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let val_acct = AccountId::GATEWAY_PROPOSER;
+        let (pk, sk) = keygen_ml_dsa_65(&mut rng);
+        let pk_bytes = pk.into_bytes();
+        let user = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
+        chain
+            .register_derived_account(
+                user,
+                PasskeyCredential {
+                    cred_id: "k1".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: pk_bytes.to_vec().into(),
+                },
+                0,
+                true,
+                0,
+                MICRO_QTN,
+            )
+            .unwrap();
+        chain.accounts.get_mut(&user).unwrap().minted_gas = 20;
+        chain.total_gas_supply += 20;
+        let (es_pk, _) = keygen_p256(&mut rng);
+        let rotate = |cred_id: &str, alg, key: Vec<u8>, lock: bool| {
+            sign_passkey_tx(
+                user,
+                "k1",
+                1,
+                SystemPrimitivePayload::RotateOrAddPasskey {
+                    new_cred: PasskeyCredential {
+                        cred_id: cred_id.into(),
+                        alg,
+                        public_key_bytes: key.into(),
+                    },
+                    enable_pq_lock: lock,
+                },
+                Some(&sk),
+                None,
+            )
+        };
+        // 1. Overwriting the only ML-DSA credential with ES256 under the same id (review E3).
+        let err = chain
+            .produce_and_finalize_block(val_acct, vec![rotate("k1", CosePasskeyAlg::Es256Classical, es_pk.clone(), false)])
+            .unwrap_err();
+        assert!(err.contains("CREDENTIAL_EXISTS"), "{err}");
+        // 2. Adding a classical key to a pq_lock account is refused outright.
+        let err = chain
+            .produce_and_finalize_block(val_acct, vec![rotate("e1", CosePasskeyAlg::Es256Classical, es_pk.clone(), false)])
+            .unwrap_err();
+        assert!(err.contains("QUANTUM_RATCHET_REJECTED"), "{err}");
+        // 3. The same public key can not be bound twice; ids must be visible ASCII.
+        let err = chain
+            .produce_and_finalize_block(val_acct, vec![rotate("k1-copy", CosePasskeyAlg::MlDsa65PostQuantum, pk_bytes.to_vec(), false)])
+            .unwrap_err();
+        assert!(err.contains("CREDENTIAL_EXISTS"), "{err}");
+        let (pk2, _) = keygen_ml_dsa_65(&mut rng);
+        let pk2_bytes = pk2.into_bytes().to_vec();
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![rotate("k\n2", CosePasskeyAlg::MlDsa65PostQuantum, pk2_bytes.clone(), false)])
+            .is_err());
+        // 4. A fresh ML-DSA credential under a new id works.
+        chain
+            .produce_and_finalize_block(val_acct, vec![rotate("k2", CosePasskeyAlg::MlDsa65PostQuantum, pk2_bytes, false)])
+            .unwrap();
+        assert_eq!(chain.accounts[&user].credentials.len(), 2);
+        assert_eq!(chain.accounts[&user].credentials["k1"].public_key_bytes.as_slice(), &pk_bytes[..]);
+
+        // 5. Credential cap + invariants (pure functions).
+        let mut acct = chain.accounts[&user].clone();
+        while acct.credentials.len() < MAX_PASSKEY_CREDENTIALS {
+            let (p, _) = keygen_ml_dsa_65(&mut rng);
+            let id = format!("extra-{}", acct.credentials.len());
+            acct.credentials.insert(
+                id.clone(),
+                PasskeyCredential {
+                    cred_id: id,
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: p.into_bytes().to_vec().into(),
+                },
+            );
+        }
+        check_credential_invariants(&acct).unwrap();
+        let (p, _) = keygen_ml_dsa_65(&mut rng);
+        let one_more = PasskeyCredential {
+            cred_id: "one-more".into(),
+            alg: CosePasskeyAlg::MlDsa65PostQuantum,
+            public_key_bytes: p.into_bytes().to_vec().into(),
+        };
+        assert!(validate_credential_addition(&acct, &one_more, false)
+            .unwrap_err()
+            .contains("CREDENTIAL_LIMIT"));
+        let mut bricked = chain.accounts[&user].clone();
+        bricked.credentials.retain(|_, c| c.alg != CosePasskeyAlg::MlDsa65PostQuantum);
+        bricked.credentials.insert(
+            "e1".into(),
+            PasskeyCredential {
+                cred_id: "e1".into(),
+                alg: CosePasskeyAlg::Es256Classical,
+                public_key_bytes: es_pk.clone().into(),
+            },
+        );
+        assert!(check_credential_invariants(&bricked).unwrap_err().contains("LOCKOUT_GUARD"));
+
+        // 6. Gateway ACME keyChange path: same guardrails, never overwrites, never bricks.
+        assert!(chain
+            .rotate_credential_from_gateway(user, CosePasskeyAlg::Es256Classical, es_pk, false, None)
+            .unwrap_err()
+            .contains("QUANTUM_RATCHET_REJECTED"));
+        let (p3, _) = keygen_ml_dsa_65(&mut rng);
+        let cid = chain
+            .rotate_credential_from_gateway(
+                user,
+                CosePasskeyAlg::MlDsa65PostQuantum,
+                p3.into_bytes().to_vec(),
+                true,
+                Some("k1"),
+            )
+            .unwrap();
+        let acct = &chain.accounts[&user];
+        assert!(acct.credentials.contains_key(&cid) && !acct.credentials.contains_key("k1"));
+        assert!(acct.credentials.contains_key("k2"));
+        check_credential_invariants(acct).unwrap();
+    }
+
+    #[test]
+    fn test_revocation_inputs_block_time_and_crl_reason_encoding() {
+        use crate::time_util::{format_x509_time_from_unix, parse_x509_time, unix_now_secs};
+        use crate::x509::{build_tbs_crl_der, RevokedEntry};
+        // Strict RFC 5280 time parsing (exactly what the CA emits).
+        for (ts, unix) in [
+            ("700101000000Z", 0u64),
+            ("491231235959Z", 2_524_607_999),
+            ("20500101000000Z", 2_524_608_000),
+            ("280229120000Z", 1_835_438_400),
+        ] {
+            assert_eq!(parse_x509_time(ts), Some(unix), "{ts}");
+            assert_eq!(format_x509_time_from_unix(unix), ts);
+        }
+        for bad in [
+            "",
+            "2026-12-07T00:00:00Z",
+            "NOT-A-TIME\r\n<script>",
+            "270229120000Z",
+            "261301000000Z",
+            "261231246000Z",
+            "20261231000000Z",
+            "261231000000",
+            "26123100000Z",
+            "600101000000Z",
+        ] {
+            assert_eq!(parse_x509_time(bad), None, "{bad}");
+        }
+
+        let mut rng = ChaCha20Rng::seed_from_u64(73_002);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let val_acct = AccountId::GATEWAY_PROPOSER;
+        let (pk, sk) = keygen_ml_dsa_65(&mut rng);
+        let pk_bytes = pk.into_bytes();
+        let user = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
+        chain
+            .register_derived_account(
+                user,
+                PasskeyCredential {
+                    cred_id: "r1".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: pk_bytes.to_vec().into(),
+                },
+                0,
+                true,
+                0,
+                MICRO_QTN,
+            )
+            .unwrap();
+        chain.accounts.get_mut(&user).unwrap().minted_gas = 50;
+        chain.total_gas_supply += 50;
+        let reg = sign_passkey_tx(
+            user,
+            "r1",
+            1,
+            SystemPrimitivePayload::RegisterMtcCert {
+                root_track: crate::pki_chain::RootTrack::SovereignNative,
+                identity_uri: format!("qtn://{}/revoke-me", user),
+                spki_sha256: [0x42; 32].into(),
+                dacme_attestations: vec![],
+                shortlived: false,
+            },
+            Some(&sk),
+            None,
+        );
+        chain.produce_and_finalize_block(val_acct, vec![reg]).unwrap();
+        let serial = chain
+            .cert_owners
+            .iter()
+            .find(|(_, o)| **o == user)
+            .map(|(s, _)| s.clone())
+            .unwrap();
+        let revoke = |reason: u8, date: &str| {
+            sign_passkey_tx(
+                user,
+                "r1",
+                2,
+                SystemPrimitivePayload::RevokeCert {
+                    serial_be: serial.clone().into(),
+                    reason_code: reason,
+                    revocation_utc: date.into(),
+                },
+                Some(&sk),
+                None,
+            )
+        };
+        // Review E4: arbitrary reason codes / injected dates are refused.
+        for reason in [2u8, 6, 7, 8, 10, 255] {
+            let err = chain
+                .produce_and_finalize_block(val_acct, vec![revoke(reason, "")])
+                .unwrap_err();
+            assert!(err.contains("INVALID_REVOCATION_REASON"), "{reason}: {err}");
+        }
+        let err = chain
+            .produce_and_finalize_block(val_acct, vec![revoke(1, "NOT-A-TIME\r\n<script>")])
+            .unwrap_err();
+        assert!(err.contains("INVALID_REVOCATION_TIME"), "{err}");
+        // A well-formed but bogus caller date is ignored: the kernel stamps the block time.
+        let before = unix_now_secs();
+        chain
+            .produce_and_finalize_block(val_acct, vec![revoke(5, "991231235959Z")])
+            .unwrap();
+        let key = cert_smt_key(&chain.ica_ski, &serial);
+        let stored = parse_x509_time(&chain.smt_ct.revocation_dates[&key]).unwrap();
+        assert!(stored >= before && stored <= unix_now_secs() + 1);
+
+        // CRL encoding: `unspecified(0)` omits the reasonCode extension entirely.
+        let entries = vec![
+            RevokedEntry {
+                serial_be: vec![0x11; 16],
+                revocation_utc: "261207000000Z".into(),
+                reason_code: 0,
+            },
+            RevokedEntry {
+                serial_be: vec![0x22; 16],
+                revocation_utc: "261207000000Z".into(),
+                reason_code: 1,
+            },
+        ];
+        let tbs = build_tbs_crl_der(
+            &chain.ica_dn,
+            &chain.ica_ski,
+            "261207000000Z",
+            "261214000000Z",
+            7,
+            &entries,
+        );
+        let reason_oid = [0x06u8, 0x03, 0x55, 0x1D, 0x15];
+        let hits = tbs.windows(reason_oid.len()).filter(|w| *w == reason_oid).count();
+        assert_eq!(hits, 1);
+    }
+
+    #[test]
+    fn test_identity_registry_blocks_impersonation_and_supersedes_rotations() {
+        use crate::smt_ct::CertLifecycleStatus;
+        let mut rng = ChaCha20Rng::seed_from_u64(73_003);
+        let (mut chain, attestor_sks) = boot_test_sovereign_chain();
+        let val_acct = AccountId::GATEWAY_PROPOSER;
+        let mut open = |cred: &str| {
+            let (pk, sk) = keygen_ml_dsa_65(&mut rng);
+            let pk_bytes = pk.into_bytes();
+            let id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
+            chain
+                .register_derived_account(
+                    id,
+                    PasskeyCredential {
+                        cred_id: cred.into(),
+                        alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                        public_key_bytes: pk_bytes.to_vec().into(),
+                    },
+                    0,
+                    true,
+                    0,
+                    MICRO_QTN,
+                )
+                .unwrap();
+            chain.accounts.get_mut(&id).unwrap().minted_gas = 100;
+            chain.total_gas_supply += 100;
+            (id, sk)
+        };
+        let (alice, alice_sk) = open("a1");
+        let (mallory, mallory_sk) = open("m1");
+        let mtc = |who: AccountId, cred: &str, sk: &ml_dsa_65::PrivateKey, nonce: u64, uri: &str, spki: [u8; 32], atts| {
+            sign_passkey_tx(
+                who,
+                cred,
+                nonce,
+                SystemPrimitivePayload::RegisterMtcCert {
+                    root_track: crate::pki_chain::RootTrack::SovereignNative,
+                    identity_uri: uri.into(),
+                    spki_sha256: spki.into(),
+                    dacme_attestations: atts,
+                    shortlived: false,
+                },
+                Some(sk),
+                None,
+            )
+        };
+        let bank = "spiffe://bank.example/payments";
+        // 1. Review E4: an arbitrary account can no longer claim somebody else's DNS identity.
+        let err = chain
+            .produce_and_finalize_block(val_acct, vec![mtc(mallory, "m1", &mallory_sk, 1, bank, [0x66; 32], vec![])])
+            .unwrap_err();
+        assert!(err.contains("IDENTITY_DNS_PROOF_REQUIRED"), "{err}");
+        // Attestations for the wrong name or the wrong key do not count either.
+        let atts_for = |domain: &str, spki: [u8; 32]| -> Vec<_> {
+            (1..=9u32)
+                .map(|id| DAcmeReplicaAttestation::sign_new(id, domain.into(), true, true, spki, &attestor_sks[&id]))
+                .collect()
+        };
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![mtc(mallory, "m1", &mallory_sk, 1, bank, [0x66; 32], atts_for("evil.example", [0x66; 32]))])
+            .is_err());
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![mtc(mallory, "m1", &mallory_sk, 1, bank, [0x66; 32], atts_for("bank.example", [0x67; 32]))])
+            .is_err());
+        // 2. A dACME quorum for bank.example bound to the registered key is accepted.
+        chain
+            .produce_and_finalize_block(val_acct, vec![mtc(alice, "a1", &alice_sk, 1, bank, [0x77; 32], atts_for("bank.example", [0x77; 32]))])
+            .unwrap();
+        assert_eq!(chain.identity_registry[bank].owner, alice);
+
+        // 3. Opaque identities: first come, owner only.
+        let urn = "urn:dmsg:alice:v1";
+        chain
+            .produce_and_finalize_block(val_acct, vec![mtc(alice, "a1", &alice_sk, 2, urn, [0x01; 32], vec![])])
+            .unwrap();
+        let first_key = *chain.identity_registry[urn].record_key;
+        let err = chain
+            .produce_and_finalize_block(val_acct, vec![mtc(mallory, "m1", &mallory_sk, 1, urn, [0x02; 32], vec![])])
+            .unwrap_err();
+        assert!(err.contains("IDENTITY_OWNED_BY_ANOTHER_ACCOUNT"), "{err}");
+        // 4. Rotation by the owner supersedes (revokes, reason 4) the previous record.
+        chain
+            .produce_and_finalize_block(val_acct, vec![mtc(alice, "a1", &alice_sk, 3, urn, [0x03; 32], vec![])])
+            .unwrap();
+        let reg = chain.identity_registry[urn].clone();
+        assert_ne!(*reg.record_key, first_key);
+        assert_eq!(reg.owner, alice);
+        assert!(reg.registered_height < reg.updated_height);
+        assert_eq!(
+            chain.smt_ct.records[&first_key].status,
+            CertLifecycleStatus::Revoked { reason_code: 4 }
+        );
+        assert_eq!(chain.smt_ct.records[&*reg.record_key].status, CertLifecycleStatus::Active);
+
+        // 5. Account-scoped and reserved namespaces.
+        let scoped = format!("qtn://{}/agent", alice);
+        let err = chain
+            .produce_and_finalize_block(val_acct, vec![mtc(mallory, "m1", &mallory_sk, 1, &scoped, [0x04; 32], vec![])])
+            .unwrap_err();
+        assert!(err.contains("IDENTITY_ACCOUNT_SCOPE_MISMATCH"), "{err}");
+        for bad in ["dns:bank.example", "mailto:ceo@bank.example", "spiffe://Bank.example/x"] {
+            assert!(chain
+                .produce_and_finalize_block(val_acct, vec![mtc(mallory, "m1", &mallory_sk, 1, bad, [0x05; 32], vec![])])
+                .unwrap_err()
+                .contains("INVALID_IDENTITY_URI"));
+        }
+
+        // 6. The registry survives a snapshot round trip.
+        let snap = chain.export_ledger_snapshot();
+        let bytes = crate::stable_codec::to_canonical_compact_vec(&snap).unwrap();
+        let back: crate::chain_kernel::ChainLedgerSnapshot =
+            crate::stable_codec::from_compact_slice(&bytes).unwrap();
+        assert_eq!(back.identity_registry.len(), chain.identity_registry.len());
+        let (mut chain2, _) = boot_test_sovereign_chain();
+        chain2.restore_ledger_snapshot(back).unwrap();
+        assert_eq!(chain2.identity_registry, chain.identity_registry);
     }
 
     #[test]
@@ -3074,8 +3480,6 @@ mod tests {
             mtc_window_id: 3,
             next_vetkd_session: 9,
             sponsor_accounts: vec![("sp-1".into(), sender_id)],
-            iccsa_uri_index: vec![("agent://a.test".into(), ByteArray::new([0x33u8; 32]))],
-            iccsa_uri_owners: vec![("agent://a.test".into(), sender_id)],
             blocks: sample_blocks,
             accounts: vec![AcmeAccountMeta {
                 account_id: sender_id,

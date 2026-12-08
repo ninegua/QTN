@@ -54,6 +54,7 @@ pub use crate::account_id::{
 };
 use crate::dkg::PqKeyTranscript;
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, FastConsensusPlane};
+use crate::identity::{authorize_identity_claim, IdentityRegistration, IdentityRegistry};
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{is_safe_dns_name, NetworkedP2pCluster, GATEWAY_VETKD_SESSION_NAMESPACE};
 use crate::pki_chain::{
@@ -71,11 +72,13 @@ use crate::smt_ct::{
 };
 use crate::stash::{NonceSamplingMode, PqPreSignatureStash, PreSignatureBundlePublic};
 use crate::time_util::{
-    leaf_validity_window, DEFAULT_LEAF_VALIDITY_DAYS, SHORTLIVED_LEAF_VALIDITY_DAYS,
+    format_x509_time_from_unix, leaf_validity_window, parse_x509_time, unix_now_secs,
+    DEFAULT_LEAF_VALIDITY_DAYS, SHORTLIVED_LEAF_VALIDITY_DAYS,
 };
 use crate::x509::{
     assemble_x509_certificate_der, build_tbs_certificate_der, encode_spki_ml_dsa_65,
-    generate_random_serial_16, CertProfile, DistinguishedName, TbsCertParams,
+    generate_random_serial_16, validate_subscriber_revocation_reason, CertProfile,
+    DistinguishedName, TbsCertParams, REVOCATION_REASON_SUPERSEDED,
 };
 use cbor2::Cbor;
 use cose2::{iana as cose_iana, Error as CoseError, Key as CoseKey, Label as CoseLabel, Sign1Message};
@@ -928,6 +931,12 @@ pub enum SystemPrimitivePayload {
     },
     /// Registers a native or CQRP MTC leaf entry in the Sparse Merkle CT tree (`<= 100-day` expiry).
     /// Setting `shortlived = true` issues a 7-day CQRP entry (`2 Gas` vs `5 Gas` for 90-day).
+    ///
+    /// `identity_uri` is bound through the on-chain identity registry ([`crate::identity`]):
+    /// DNS-authority URIs (`scheme://<dns-name>/...`, `did:web:`) require `>= threshold` signed
+    /// `dACME` attestations for that name bound to `spki_sha256`; opaque URIs are owner-only and
+    /// `qtn://<AccountId>/...` belongs to that account. Re-registering supersedes (revokes, reason
+    /// 4) the identity's previous record.
     RegisterMtcCert {
         #[cbor(key = 20)]
         root_track: RootTrack,
@@ -935,12 +944,19 @@ pub enum SystemPrimitivePayload {
         identity_uri: String,
         #[cbor(key = 22)]
         spki_sha256: ByteArray<32>,
+        #[cbor(key = 29)]
+        #[serde(default)]
+        dacme_attestations: Vec<DAcmeReplicaAttestation>,
         #[cbor(key = 35)]
         #[serde(default)]
         shortlived: bool,
     },
     /// High-priority emergency certificate revocation (caller must own the certificate; **`0 Gas`**,
     /// prepaid at issuance for zero-friction WebPKI compromise response!).
+    ///
+    /// `reason_code` must be a subscriber reason (`0, 1, 3, 4, 5, 9`). The kernel ALWAYS stamps the
+    /// block time as `revocationDate`; `revocation_utc` is kept for wire compatibility and must be
+    /// empty or a well-formed RFC 5280 time (it is otherwise ignored).
     RevokeCert {
         #[cbor(key = 23)]
         serial_be: ByteBuf,
@@ -960,6 +976,7 @@ pub enum SystemPrimitivePayload {
         #[cbor(key = 28)]
         subject_pk: ByteArray<PK_BYTES>,
         #[cbor(key = 29)]
+        #[serde(default)]
         dacme_attestations: Vec<DAcmeReplicaAttestation>,
         #[cbor(key = 35)]
         #[serde(default)]
@@ -1154,6 +1171,7 @@ impl SignedPasskeyTx {
                 root_track,
                 identity_uri,
                 spki_sha256,
+                dacme_attestations,
                 shortlived,
             } => {
                 sha3::Digest::update(&mut h, [0x07]);
@@ -1161,6 +1179,11 @@ impl SignedPasskeyTx {
                 hash_str(&mut h, identity_uri);
                 sha3::Digest::update(&mut h, &**spki_sha256);
                 sha3::Digest::update(&mut h, [u8::from(*shortlived)]);
+                sha3::Digest::update(&mut h, (dacme_attestations.len() as u32).to_be_bytes());
+                for att in dacme_attestations {
+                    hash_bytes(&mut h, &att.canonical_message());
+                    hash_bytes(&mut h, &att.signature);
+                }
             }
             SystemPrimitivePayload::RevokeCert {
                 serial_be,
@@ -1818,7 +1841,7 @@ pub struct GatewayFeeReceipt {
     pub block_height: u64,
 }
 
-/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 6`).
+/// Canonical CBOR-serializable snapshot of `QuantumTrustChain` ledger state (`schema_version = 7`).
 #[derive(Clone, Debug, Cbor)]
 pub struct ChainLedgerSnapshot {
     #[cbor(key = 1)]
@@ -1872,14 +1895,145 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 22)]
     #[serde(default)]
     pub cumulative_gas_refunded: u64,
+    #[cbor(key = 23)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub identity_registry: Vec<(String, IdentityRegistration)>,
 }
 
+/// Revokes (`superseded(4)`) the record `identity_uri` currently points at, if it is a still
+/// active IDENTITY record (`subject_dn == identity_uri`, i.e. `RegisterMtcCert` / `PQ-ICCSA`).
+/// X.509 certificate records that merely carry the identity as a SAN are never auto-revoked.
+/// Returns `true` if a record was superseded.
+pub fn supersede_identity_record(
+    smt: &mut SparseMerklePkiTree,
+    registry: &IdentityRegistry,
+    identity_uri: &str,
+    revocation_utc: &str,
+    height: u64,
+) -> Result<bool, String> {
+    let Some(prev) = registry.get(identity_uri) else {
+        return Ok(false);
+    };
+    let key: Hash256 = *prev.record_key;
+    let active_identity_record = smt.records.get(&key).is_some_and(|r| {
+        r.status == CertLifecycleStatus::Active && r.subject_dn == identity_uri
+    });
+    if !active_identity_record {
+        return Ok(false);
+    }
+    smt.revoke_certificate_at(&key, REVOCATION_REASON_SUPERSEDED, revocation_utc, height)
+        .map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// Inserts / updates the registry entry for `identity_uri` (keeps `registered_height` while the
+/// owner is unchanged).
+pub fn bind_identity(
+    registry: &mut IdentityRegistry,
+    identity_uri: &str,
+    owner: AccountId,
+    record_key: Hash256,
+    height: u64,
+) {
+    let registered_height = registry
+        .get(identity_uri)
+        .filter(|r| r.owner == owner)
+        .map(|r| r.registered_height)
+        .unwrap_or(height);
+    registry.insert(
+        identity_uri.to_string(),
+        IdentityRegistration {
+            owner,
+            record_key: ByteArray::new(record_key),
+            registered_height,
+            updated_height: height,
+        },
+    );
+}
+
+/// Maximum number of Passkey credentials bound to one account.
+pub const MAX_PASSKEY_CREDENTIALS: usize = 16;
+/// Maximum `dACME` attestations accepted in one transaction payload.
+pub const MAX_DACME_ATTESTATIONS_PER_TX: usize = 64;
+
+/// Structural credential validation: `cred_id` is `1..=128` visible ASCII bytes and the public
+/// key is canonically encoded for its COSE algorithm.
 pub fn validate_passkey_credential(cred: &PasskeyCredential) -> Result<(), String> {
     if cred.cred_id.is_empty() || cred.cred_id.len() > 128 {
         return Err("cred_id must be 1..=128 bytes".into());
     }
+    if !cred.cred_id.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err("cred_id must consist of visible ASCII characters".into());
+    }
     validate_canonical_public_key_bytes(cred.alg, &cred.public_key_bytes)
         .map_err(|e| e.to_string())
+}
+
+/// Validates ADDING `new_cred` to `acct` (optionally enabling `pq_lock` in the same step):
+/// an existing credential is NEVER overwritten, the same public key is never bound twice, the
+/// per-account credential cap holds, and classical `COSE -7` keys are refused whenever the account
+/// is (or is about to become) `pq_lock`ed.
+pub fn validate_credential_addition(
+    acct: &AccountState,
+    new_cred: &PasskeyCredential,
+    enable_pq_lock: bool,
+) -> Result<(), String> {
+    validate_passkey_credential(new_cred)?;
+    if acct.credentials.contains_key(&new_cred.cred_id) {
+        return Err(format!(
+            "CREDENTIAL_EXISTS: cred_id '{}' is already bound (credentials are never overwritten; revoke it first or pick a new cred_id)",
+            new_cred.cred_id
+        ));
+    }
+    if acct
+        .credentials
+        .values()
+        .any(|c| c.public_key_bytes == new_cred.public_key_bytes)
+    {
+        return Err("CREDENTIAL_EXISTS: this public key is already bound to the account".into());
+    }
+    if acct.credentials.len() >= MAX_PASSKEY_CREDENTIALS {
+        return Err(format!(
+            "CREDENTIAL_LIMIT: at most {} credentials per account",
+            MAX_PASSKEY_CREDENTIALS
+        ));
+    }
+    if (acct.pq_lock || enable_pq_lock) && new_cred.alg != CosePasskeyAlg::MlDsa65PostQuantum {
+        return Err(
+            "QUANTUM_RATCHET_REJECTED: classical COSE -7 credentials can not be added to a pq_lock account"
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+/// Credential invariants that must hold after EVERY account mutation: at least one credential,
+/// at most [`MAX_PASSKEY_CREDENTIALS`], map keys equal `cred_id`, and `pq_lock` implies at least
+/// one `COSE -49` ML-DSA-65 credential (otherwise the account would be permanently bricked).
+pub fn check_credential_invariants(acct: &AccountState) -> Result<(), String> {
+    if acct.credentials.is_empty() {
+        return Err("LOCKOUT_GUARD: account must retain at least one Passkey credential".into());
+    }
+    if acct.credentials.len() > MAX_PASSKEY_CREDENTIALS {
+        return Err(format!(
+            "CREDENTIAL_LIMIT: at most {} credentials per account",
+            MAX_PASSKEY_CREDENTIALS
+        ));
+    }
+    if acct.credentials.iter().any(|(k, c)| *k != c.cred_id) {
+        return Err("corrupt credential map: key != cred_id".into());
+    }
+    if acct.pq_lock
+        && !acct
+            .credentials
+            .values()
+            .any(|c| c.alg == CosePasskeyAlg::MlDsa65PostQuantum)
+    {
+        return Err(
+            "LOCKOUT_GUARD: pq_lock requires at least one COSE -49 ML-DSA-65 credential".into(),
+        );
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug)]
@@ -2196,6 +2350,9 @@ pub struct QuantumTrustChain {
     pub delegations: BTreeMap<(AccountId, AccountId), u64>,
     /// Maps certificate `serial_be` -> owning `AccountId` (authorizes on-chain `RevokeCert`).
     pub cert_owners: BTreeMap<Vec<u8>, AccountId>,
+    /// On-chain identity registry (`identity_uri -> owner + current SMT-CT record`), shared by
+    /// `RegisterMtcCert`, `/pki/iccsa/*`, ACME `dns:` bindings and Track B URI SANs.
+    pub identity_registry: IdentityRegistry,
     pub smt_ct: SparseMerklePkiTree,
     pub fast_consensus: FastConsensusPlane,
     /// L1 PoS multi-vantage dACME validator ML-DSA-65 identity public keys.
@@ -2295,6 +2452,7 @@ impl QuantumTrustChain {
             insurance_pool_account,
             delegations: BTreeMap::new(),
             cert_owners: BTreeMap::new(),
+            identity_registry: BTreeMap::new(),
             smt_ct,
             fast_consensus,
             dacme_attestor_pks,
@@ -2832,6 +2990,91 @@ impl QuantumTrustChain {
         Ok(generated)
     }
 
+    /// ACME `keyChange` (RFC 8555 §7.3.5) credential rotation with the SAME guardrails as the
+    /// `RotateOrAddPasskey` transaction: existing credentials are never overwritten (a fresh
+    /// `acme-rot-<n>` id is chosen; an already-bound identical key is reused), the ratchet and the
+    /// credential cap hold, and the post-state must satisfy [`check_credential_invariants`].
+    /// Applied atomically; returns the credential id now backing the ACME account key.
+    pub fn rotate_credential_from_gateway(
+        &mut self,
+        account: AccountId,
+        alg: CosePasskeyAlg,
+        public_key_bytes: Vec<u8>,
+        enable_pq_lock: bool,
+        revoke_cred_id: Option<&str>,
+    ) -> Result<String, String> {
+        let mut next = self
+            .accounts
+            .get(&account)
+            .cloned()
+            .ok_or("unknown on-chain account")?;
+        let reused = next
+            .credentials
+            .values()
+            .find(|c| c.alg == alg && c.public_key_bytes.as_slice() == public_key_bytes.as_slice())
+            .map(|c| c.cred_id.clone());
+        let cid = match reused {
+            Some(cid) => {
+                if (next.pq_lock || enable_pq_lock) && alg != CosePasskeyAlg::MlDsa65PostQuantum {
+                    return Err("QUANTUM_RATCHET_REJECTED: pq_lock requires an ML-DSA-65 key".into());
+                }
+                cid
+            }
+            None => {
+                let mut n = next.key_epoch.checked_add(1).ok_or("key_epoch overflow")?;
+                let mut cid = format!("acme-rot-{}", n);
+                while next.credentials.contains_key(&cid) {
+                    n = n.checked_add(1).ok_or("key_epoch overflow")?;
+                    cid = format!("acme-rot-{}", n);
+                }
+                let cred = PasskeyCredential {
+                    cred_id: cid.clone(),
+                    alg,
+                    public_key_bytes: ByteBuf::from(public_key_bytes),
+                };
+                validate_credential_addition(&next, &cred, enable_pq_lock)?;
+                next.credentials.insert(cid.clone(), cred);
+                cid
+            }
+        };
+        if enable_pq_lock {
+            next.pq_lock = true;
+        }
+        if let Some(old) = revoke_cred_id {
+            if old != cid {
+                next.credentials.remove(old);
+            }
+        }
+        next.key_epoch = next.key_epoch.checked_add(1).ok_or("key_epoch overflow")?;
+        check_credential_invariants(&next)?;
+        self.accounts.insert(account, next);
+        Ok(cid)
+    }
+
+    /// Validator IDs holding a valid, CAA-authorized, challenge-verified `dACME` attestation for
+    /// `domain` bound to `spki_sha256` (signatures checked against `dacme_attestor_pks`).
+    pub fn dacme_attestors_for(
+        &self,
+        domain: &str,
+        spki_sha256: &Hash256,
+        attestations: &[DAcmeReplicaAttestation],
+    ) -> BTreeSet<NodeId> {
+        attestations
+            .iter()
+            .filter(|att| {
+                att.domain.to_lowercase() == domain
+                    && att.caa_authorized
+                    && att.challenge_verified
+                    && *att.spki_sha256 == *spki_sha256
+                    && self
+                        .dacme_attestor_pks
+                        .get(&att.validator_id)
+                        .is_some_and(|pk| att.verify(pk))
+            })
+            .map(|att| att.validator_id)
+            .collect()
+    }
+
     /// Read-only affordability check for a gateway operation (`payer` prepaid `Gas`, or an EAB
     /// sponsor's `Gas` + on-demand `QTN -> Gas` burn capacity). Run it BEFORE asking replicas to do
     /// expensive work so unfunded callers can not consume threshold resources for free.
@@ -3240,6 +3483,11 @@ impl QuantumTrustChain {
                 .map(|(a, r)| (*a, *r))
                 .collect(),
             cumulative_gas_refunded: self.cumulative_gas_refunded,
+            identity_registry: self
+                .identity_registry
+                .iter()
+                .map(|(u, r)| (u.clone(), r.clone()))
+                .collect(),
         }
     }
 
@@ -3278,7 +3526,20 @@ impl QuantumTrustChain {
                 summed_gas, snap.total_gas_supply
             ));
         }
+        // System-reserved pool accounts hold no credentials by design.
+        for a in snap.accounts.iter().filter(|a| !a.account_id.is_system_reserved()) {
+            check_credential_invariants(a)
+                .map_err(|e| format!("corrupt snapshot: account {}: {}", a.account_id, e))?;
+        }
         let smt = SparseMerklePkiTree::from_snapshot(snap.smt_snapshot)?;
+        for (uri, reg) in &snap.identity_registry {
+            if !smt.records.contains_key(&*reg.record_key) {
+                return Err(format!(
+                    "corrupt snapshot: identity '{}' points at a missing SMT-CT record",
+                    uri
+                ));
+            }
+        }
         self.chain_id = snap.chain_id;
         self.height = snap.height;
         self.total_liquid_and_locked_supply_uqtn = snap.total_liquid_and_locked_supply_uqtn;
@@ -3306,6 +3567,7 @@ impl QuantumTrustChain {
             .into_iter()
             .map(|(s, o)| (s.into_vec(), o))
             .collect();
+        self.identity_registry = snap.identity_registry.into_iter().collect();
         self.smt_ct = smt;
         self.next_call_id = snap.next_call_id;
         self.next_bundle_id = self.next_bundle_id.max(snap.next_bundle_id);
@@ -3460,7 +3722,10 @@ impl QuantumTrustChain {
         let mut staged_delegations = self.delegations.clone();
         let mut staged_smt = self.smt_ct.clone();
         let mut staged_cert_owners = self.cert_owners.clone();
+        let mut staged_identities = self.identity_registry.clone();
         let mut staged_next_call_id = self.next_call_id;
+        // Block time: stamped into revocation dates (never taken from transaction payloads).
+        let block_time_utc = format_x509_time_from_unix(unix_now_secs());
         let mut staged_gas_rate = self.gas_rate.clone();
         let mut staged_ema = self.emission_ema.clone();
         let mut staged_reserve_votes = self.reserve_rate_votes.clone();
@@ -3564,19 +3829,11 @@ impl QuantumTrustChain {
                     new_cred,
                     enable_pq_lock,
                 } => {
-                    validate_passkey_credential(new_cred)?;
-                    if *enable_pq_lock {
-                        let has_pq_already = staged_accounts[&tx.sender]
-                            .credentials
-                            .values()
-                            .any(|c| c.alg == CosePasskeyAlg::MlDsa65PostQuantum);
-                        if !has_pq_already && new_cred.alg != CosePasskeyAlg::MlDsa65PostQuantum {
-                            return Err(
-                                "cannot enable pq_lock without at least one COSE -49 ML-DSA-65 credential"
-                                    .into(),
-                            );
-                        }
-                    }
+                    validate_credential_addition(
+                        &staged_accounts[&tx.sender],
+                        new_cred,
+                        *enable_pq_lock,
+                    )?;
                 }
                 SystemPrimitivePayload::RevokePasskey { cred_id } => {
                     let acct = &staged_accounts[&tx.sender];
@@ -3777,12 +4034,23 @@ impl QuantumTrustChain {
                         ));
                     }
                 }
-                SystemPrimitivePayload::RevokeCert { serial_be, .. } => {
+                SystemPrimitivePayload::RevokeCert {
+                    serial_be,
+                    reason_code,
+                    revocation_utc,
+                } => {
                     let owner = staged_cert_owners
                         .get(serial_be.as_ref())
                         .ok_or("certificate serial not found")?;
                     if *owner != tx.sender {
                         return Err("UNAUTHORIZED_REVOCATION: caller does not own certificate".into());
+                    }
+                    validate_subscriber_revocation_reason(*reason_code)?;
+                    if !revocation_utc.is_empty() && parse_x509_time(revocation_utc).is_none() {
+                        return Err(
+                            "INVALID_REVOCATION_TIME: revocation_utc must be empty or an RFC 5280 UTCTime/GeneralizedTime (the kernel stamps the block time)"
+                                .into(),
+                        );
                     }
                 }
                 SystemPrimitivePayload::RequestThresholdX509Cert {
@@ -3795,6 +4063,12 @@ impl QuantumTrustChain {
                     if dns_sans.is_empty() {
                         return Err("DACME_REJECTED: at least 1 DNS SAN required".into());
                     }
+                    if dacme_attestations.len() > MAX_DACME_ATTESTATIONS_PER_TX {
+                        return Err(format!(
+                            "DACME_REJECTED: at most {} attestations per transaction",
+                            MAX_DACME_ATTESTATIONS_PER_TX
+                        ));
+                    }
                     ml_dsa_65::PublicKey::try_from_bytes(**subject_pk)
                         .map_err(|_| "malformed subject ML-DSA-65 PK")?;
                     let spki_sha256: Hash256 =
@@ -3806,20 +4080,8 @@ impl QuantumTrustChain {
                         if !is_safe_dns_name(&dom) {
                             return Err(format!("invalid DNS SAN '{}'", raw_dom));
                         }
-                        let valid_ids: BTreeSet<NodeId> = dacme_attestations
-                            .iter()
-                            .filter(|att| {
-                                att.domain.to_lowercase() == dom
-                                    && att.caa_authorized
-                                    && att.challenge_verified
-                                    && *att.spki_sha256 == spki_sha256
-                                    && self
-                                        .dacme_attestor_pks
-                                        .get(&att.validator_id)
-                                        .is_some_and(|pk| att.verify(pk))
-                            })
-                            .map(|att| att.validator_id)
-                            .collect();
+                        let valid_ids =
+                            self.dacme_attestors_for(&dom, &spki_sha256, dacme_attestations);
                         if valid_ids.len() < self.ica_transcript.threshold {
                             return Err(format!(
                                 "DACME_QUORUM_REQUIRED: domain '{}' has only {}/{} signed validator attestations",
@@ -3860,10 +4122,32 @@ impl QuantumTrustChain {
                         );
                     }
                 }
-                SystemPrimitivePayload::RegisterMtcCert { identity_uri, .. } => {
-                    if identity_uri.is_empty() || identity_uri.len() > 256 {
-                        return Err("invalid MTC identity_uri length".into());
+                SystemPrimitivePayload::RegisterMtcCert {
+                    identity_uri,
+                    spki_sha256,
+                    dacme_attestations,
+                    ..
+                } => {
+                    if dacme_attestations.len() > MAX_DACME_ATTESTATIONS_PER_TX {
+                        return Err(format!(
+                            "DACME_REJECTED: at most {} attestations per transaction",
+                            MAX_DACME_ATTESTATIONS_PER_TX
+                        ));
                     }
+                    let threshold = self.ica_transcript.threshold;
+                    authorize_identity_claim(&staged_identities, identity_uri, tx.sender, |host| {
+                        let n = self
+                            .dacme_attestors_for(host, spki_sha256, dacme_attestations)
+                            .len();
+                        if n >= threshold {
+                            Ok(())
+                        } else {
+                            Err(format!(
+                                "DACME_QUORUM_REQUIRED: {}/{} signed validator attestations",
+                                n, threshold
+                            ))
+                        }
+                    })?;
                 }
             }
 
@@ -3983,6 +4267,14 @@ impl QuantumTrustChain {
                 acct.tx_nonce += 1;
             }
 
+            // Accounts whose credentials must satisfy the invariants after this transaction.
+            let touched_accounts = match &tx.payload {
+                SystemPrimitivePayload::RegisterAccount { new_account_id, .. } => {
+                    vec![tx.sender, *new_account_id]
+                }
+                _ => vec![tx.sender],
+            };
+
             // Apply state transition onto staged snapshot
             match tx.payload {
                 SystemPrimitivePayload::RotateOrAddPasskey {
@@ -3990,6 +4282,7 @@ impl QuantumTrustChain {
                     enable_pq_lock,
                 } => {
                     let acct = staged_accounts.get_mut(&tx.sender).unwrap();
+                    // Pre-validated by `validate_credential_addition`: never an overwrite.
                     acct.credentials.insert(new_cred.cred_id.clone(), new_cred);
                     if enable_pq_lock {
                         acct.pq_lock = true;
@@ -4197,6 +4490,22 @@ impl QuantumTrustChain {
                     };
                     let serial_be = generate_random_serial_16(&mut temp_rng);
                     let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
+                    // Re-binding an identity (owner rotation or DNS-proven transfer) supersedes
+                    // its previous record so stale proofs stop verifying.
+                    supersede_identity_record(
+                        &mut staged_smt,
+                        &staged_identities,
+                        &identity_uri,
+                        &block_time_utc,
+                        new_height,
+                    )?;
+                    bind_identity(
+                        &mut staged_identities,
+                        &identity_uri,
+                        tx.sender,
+                        smt_key,
+                        new_height,
+                    );
                     staged_smt.upsert_record(
                         smt_key,
                         CtCertRecord {
@@ -4217,9 +4526,10 @@ impl QuantumTrustChain {
                     reason_code,
                     revocation_utc,
                 } => {
+                    let _ = revocation_utc; // informational only (validated above)
                     let smt_key = cert_smt_key(&self.ica_ski, &serial_be);
                     staged_smt
-                        .revoke_certificate_at(&smt_key, reason_code, &revocation_utc, new_height)
+                        .revoke_certificate_at(&smt_key, reason_code, &block_time_utc, new_height)
                         .map_err(|e| e.to_string())?;
                 }
                 SystemPrimitivePayload::RequestThresholdX509Cert {
@@ -4298,6 +4608,12 @@ impl QuantumTrustChain {
                         paid_gas: gas_cost,
                     });
                 }
+            }
+            for id in &touched_accounts {
+                let acct = staged_accounts
+                    .get(id)
+                    .ok_or("internal: touched account missing")?;
+                check_credential_invariants(acct)?;
             }
         }
 
@@ -4435,6 +4751,7 @@ impl QuantumTrustChain {
         self.delegations = staged_delegations;
         self.smt_ct = staged_smt;
         self.cert_owners = staged_cert_owners;
+        self.identity_registry = staged_identities;
         self.next_call_id = staged_next_call_id;
         self.gas_rate = staged_gas_rate;
         self.emission_ema = staged_ema;
