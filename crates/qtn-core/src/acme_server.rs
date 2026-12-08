@@ -1961,7 +1961,6 @@ fn format_account_json(base_url: &str, acct: &AcmeAccountMeta, chain: &QuantumTr
     })
 }
 
-/// Builds the `/chain/account/{id}/proof` document (see `qtn-cli verify account-proof`).
 /// Maps a gateway-operation error to an ACME problem `(status, type)`.
 fn gateway_op_problem(e: &str) -> (u16, &'static str) {
     if e.contains("BLOCK_RATE_LIMITED") || e.contains("SYSTEM_OP_BACKLOG") {
@@ -4915,18 +4914,19 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "missing certificate field");
             return;
         };
+        // CA/B BR §7.2.2: subscribers may only use reasons 0, 1, 3, 4, 5 and 9 (no
+        // cACompromise, certificateHold, removeFromCRL or aACompromise).
         let reason_u64 = body_val["reason"].as_u64().unwrap_or(0);
-        if reason_u64 > 10 || reason_u64 == 7 {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                400,
-                "urn:ietf:params:acme:error:badRevocationReason",
-                "unsupported RFC 5280 CRLReason code",
-            );
-            return;
-        }
-        let reason_code = reason_u64 as u8;
+        let reason_code = match u8::try_from(reason_u64)
+            .map_err(|_| format!("INVALID_REVOCATION_REASON: reasonCode {} out of range", reason_u64))
+            .and_then(|r| validate_subscriber_revocation_reason(r).map(|()| r))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:badRevocationReason", &e);
+                return;
+            }
+        };
         let Ok(cert_der) = URL_SAFE_NO_PAD.decode(cert_b64) else {
             send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", "invalid base64url certificate");
             return;

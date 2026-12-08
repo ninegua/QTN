@@ -496,6 +496,10 @@ def main():
         rc2, rh2, _ = http_req("POST", directory["revokeCert"], sign_jws_pq(att_sk, directory["revokeCert"], nonce, {"certificate": b64u(forged_cert), "reason": 1}, jwk=att_jwk), "application/jose+json")
         assert rc2 == 403
         nonce = get_header_ci(rh2, "Replay-Nonce")
+        # CA/B BR §7.2.2: certificateHold (6) is never a valid subscriber reason.
+        rc_hold, rh_hold, rb_hold = http_req("POST", directory["revokeCert"], sign_jws_pq(tls_sk, directory["revokeCert"], nonce, {"certificate": b64u(leaf_der), "reason": 6}, jwk=make_pq_jwk(tls_sk.public_key())), "application/jose+json")
+        assert rc_hold == 400 and b"badRevocationReason" in rb_hold, (rc_hold, rb_hold)
+        nonce = get_header_ci(rh_hold, "Replay-Nonce")
         rc3, rh3, _ = http_req("POST", directory["revokeCert"], sign_jws_pq(tls_sk, directory["revokeCert"], nonce, {"certificate": b64u(leaf_der), "reason": 4}, jwk=make_pq_jwk(tls_sk.public_key())), "application/jose+json")
         assert rc3 == 200
         nonce = get_header_ci(rh3, "Replay-Nonce")
