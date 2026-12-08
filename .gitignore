@@ -19,6 +19,7 @@ build/
 .next/
 .vite/
 .turbo/
+.wrangler/
 .gradle/
 Pods/
 DerivedData/

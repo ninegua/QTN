@@ -2,24 +2,61 @@
 
 Zero-dependency bilingual (**English / 简体中文**) static site for `https://quantumtrust.network`, implementing the **HSM Monolith × Quorum `Q`** brand identity (`../../brand/`).
 
-## Highlights
+## Layout
 
-- **Zero build step & zero external runtime CDNs**: plain semantic HTML5, modern CSS (`color-scheme: dark`, `accent-color` + `@supports not` fallback, `text-wrap: balance/pretty`, `@supports ((animation-timeline: view()) and (animation-range: entry))` entry reveals), and vanilla JS.
-- **Interactive protocol demos**:
-  - **11-of-16 Quorum `Q` lattice**: toggle any of the 16 threshold root shares offline/online to verify `f = 5` Byzantine fault tolerance live.
-  - **RFC 8659 DNS `CAA` record builder**: enter a domain and optional `issuewild` flag to generate and copy `0 issue "quantumtrust.network"`.
-  - **Dual-Track root tabs (`Track B` vs `Track A`)**: accessible `focusgroup="tablist nomemory"` + `hidden="until-found"` with `beforematch` and keyboard arrow fallback.
-  - **`pq_lock` one-way ratchet**: upgrade `ES256 (COSE -7)` to `ML-DSA-65 (COSE -49)` and experience classical downgrade rejection.
-  - **Pure-integer (`BigInt`) E-RoT BME simulator**: adjust daily `MTC 7d`, `X.509 90d`, `PQ-vetKD`, and mint rate to inspect 75% permanent net burn, 25% EMA recycling, perpetual tail equilibrium (`3.942M QTN/yr`), and `35 / 40 / 15 / 7 / 3` five-pool allocation.
-- **Self-contained deployment**: all required favicons, OpenGraph card (`1200×630`), logo mark, and machined HSM raster plates live in `apps/web/assets/`.
+```text
+apps/web/
+├── wrangler.jsonc          # Cloudflare Pages config (`pages_build_output_dir: "./public"`)
+├── README.md               # Not uploaded to Pages
+└── public/                 # Clean static deploy artifact root
+    ├── _headers            # Cloudflare Pages security headers (CSP/HSTS) & cache policy
+    ├── index.html
+    ├── styles.css
+    ├── app.js
+    └── assets/             # Self-contained favicons, logo-mark, OG card & HSM plates
+```
+
+Keeping static assets under `public/` prevents `wrangler.jsonc` and `README.md` from being published as public URLs.
 
 ## Local Preview
 
 ```bash
-python3 -B -m http.server 8080 --directory apps/web
-# Open http://127.0.0.1:8080 (append ?lang=zh or ?lang=en to force language)
+# Quick stdlib server
+python3 -B -m http.server 8080 --directory apps/web/public
+
+# Or Cloudflare Pages emulator (also applies public/_headers)
+cd apps/web && npx wrangler pages dev
+# Append ?lang=zh or ?lang=en to force language
 ```
 
-## Static Hosting
+## Deploy to Cloudflare Pages (`quantumtrust.network`)
 
-Deploy `apps/web/` directly as the publish root on Cloudflare Pages, GitHub Pages, Vercel, Netlify, or Nginx with no build command required.
+### Option 1: Git Integration (Recommended)
+
+1. In **Cloudflare Dashboard → Workers & Pages → Create → Pages → Connect to Git**, select `quantumtrust-network/qtn`.
+2. Set:
+   - **Project name**: `quantumtrust-web` (matches `wrangler.jsonc`)
+   - **Production branch**: `main`
+   - **Root directory**: `apps/web`
+   - **Build command**: *(leave empty)*
+   - **Build output directory**: `public`
+3. Deploy.
+
+### Option 2: Direct Upload via Wrangler CLI
+
+```bash
+cd apps/web
+npx wrangler login
+npx wrangler pages project create quantumtrust-web --production-branch main
+npx wrangler pages deploy
+```
+
+### Bind Custom Domain (`quantumtrust.network`)
+
+Cloudflare Pages does **not** accept `routes` / `custom_domain` inside `wrangler.jsonc`. Bind the domain in the dashboard after the first deployment:
+
+1. Open **Workers & Pages → `quantumtrust-web` → Custom domains → Set up a custom domain**.
+2. Add `quantumtrust.network` (and optionally `www.quantumtrust.network`, redirected to apex via a Cloudflare Redirect Rule).
+3. If the `quantumtrust.network` zone is already on Cloudflare DNS, Cloudflare creates the apex `CNAME` (flattened) and provisions the TLS certificate automatically.
+
+> **DNS `CAA` note for Universal SSL**: Do not publish *only* `0 issue "quantumtrust.network"` on the live `quantumtrust.network` zone until Track A is trusted by public browsers. While Cloudflare Universal SSL serves the site, allow Cloudflare's issuing CAs (e.g. `pki.goog` / `letsencrypt.org`) or let Cloudflare manage automatic `CAA` records when binding the domain.

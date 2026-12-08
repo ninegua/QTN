@@ -1,0 +1,7 @@
+{
+  // Cloudflare Pages configuration for https://quantumtrust.network
+  //
+  "name": "quantumtrust-web",
+  "compatibility_date": "2026-12-08",
+  "pages_build_output_dir": "./public"
+}
