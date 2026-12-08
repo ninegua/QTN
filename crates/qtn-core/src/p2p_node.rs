@@ -800,7 +800,11 @@ pub(crate) fn parse_dns_response(
                 .ok_or("truncated DNS answer RDATA")?;
             if rclass == 1 {
                 let cname_target = if rtype == DNS_TYPE_CNAME {
-                    Some(read_dns_name(resp, rstart)?.0)
+                    let (target, cend) = read_dns_name(resp, rstart)?;
+                    if cend != rstart + rdlen {
+                        return Err("malformed DNS CNAME RDATA length".into());
+                    }
+                    Some(target)
                 } else {
                     None
                 };
@@ -879,7 +883,13 @@ pub fn dns_query(resolver_addr: &str, qname: &str, qtype: u16) -> Result<DnsResp
     };
     let parsed = if truncated {
         let resp = dns_query_tcp(resolver, &query)?;
-        let (_, full) = parse_dns_response(&resp, txid, qname, qtype)?;
+        let (tcp_truncated, full) = parse_dns_response(&resp, txid, qname, qtype)?;
+        if tcp_truncated {
+            return Err(format!(
+                "DNS TCP response remained truncated (TC=1) for {} type {}",
+                qname, qtype
+            ));
+        }
         full
     } else {
         parsed
@@ -894,30 +904,48 @@ pub fn dns_query(resolver_addr: &str, qname: &str, qtype: u16) -> Result<DnsResp
 }
 
 /// Owner names that answer for `qname`: `qname` plus its CNAME chain inside the response.
-fn dns_answer_owners(qname: &str, answers: &[DnsRecord]) -> Vec<String> {
+/// Fails closed on CNAME loops, conflicting CNAME targets for the same owner, or chains exceeding
+/// [`DNS_MAX_CNAME_CHAIN`] hops so CAA lookups can never drop terminal records silently.
+fn dns_answer_owners(qname: &str, answers: &[DnsRecord]) -> Result<Vec<String>, String> {
     let mut owners = vec![qname.trim_end_matches('.').to_ascii_lowercase()];
     for _ in 0..DNS_MAX_CNAME_CHAIN {
         let last = owners.last().cloned().unwrap_or_default();
-        match answers
+        let mut cnames = answers
             .iter()
-            .find(|r| r.rtype == DNS_TYPE_CNAME && r.owner == last)
-            .and_then(|r| r.cname_target.clone())
-        {
-            Some(t) if !owners.contains(&t) => owners.push(t),
-            _ => break,
+            .filter(|r| r.rtype == DNS_TYPE_CNAME && r.owner == last)
+            .filter_map(|r| r.cname_target.as_ref());
+        let Some(first) = cnames.next() else {
+            return Ok(owners);
+        };
+        if cnames.any(|other| other != first) {
+            return Err(format!("conflicting DNS CNAME records for '{}'", last));
         }
+        if owners.contains(first) {
+            return Err(format!("DNS CNAME loop detected at '{}'", first));
+        }
+        owners.push(first.clone());
     }
-    owners
+    let last = owners.last().cloned().unwrap_or_default();
+    if answers
+        .iter()
+        .any(|r| r.rtype == DNS_TYPE_CNAME && r.owner == last)
+    {
+        return Err(format!(
+            "DNS CNAME chain for '{}' exceeded {} hops",
+            qname, DNS_MAX_CNAME_CHAIN
+        ));
+    }
+    Ok(owners)
 }
 
 /// Records of `rtype` that answer `qname` (directly or via its CNAME chain).
-fn relevant_records(qname: &str, rtype: u16, answers: &[DnsRecord]) -> Vec<DnsRecord> {
-    let owners = dns_answer_owners(qname, answers);
-    answers
+fn relevant_records(qname: &str, rtype: u16, answers: &[DnsRecord]) -> Result<Vec<DnsRecord>, String> {
+    let owners = dns_answer_owners(qname, answers)?;
+    Ok(answers
         .iter()
         .filter(|r| r.rtype == rtype && owners.contains(&r.owner))
         .cloned()
-        .collect()
+        .collect())
 }
 
 /// RFC 1035 `TXT` lookup for `dns-01` (RFC 8555 §8.4): multi-chunk character-strings inside each
@@ -925,7 +953,7 @@ fn relevant_records(qname: &str, rtype: u16, answers: &[DnsRecord]) -> Vec<DnsRe
 pub fn query_dns_txt_records(resolver_addr: &str, qname: &str) -> Result<Vec<String>, String> {
     let resp = dns_query(resolver_addr, qname, DNS_TYPE_TXT)?;
     let mut out = Vec::new();
-    for rec in relevant_records(qname, DNS_TYPE_TXT, &resp.answers) {
+    for rec in relevant_records(qname, DNS_TYPE_TXT, &resp.answers)? {
         let rdata = &rec.rdata;
         let mut rpos = 0usize;
         let mut joined = Vec::new();
@@ -995,9 +1023,14 @@ pub fn evaluate_caa_rrset(
     if relevant.is_empty() {
         return Ok(()); // only iodef / unrecognized non-critical properties: unrestricted
     }
+    // RFC 8659 §4.2 / RFC 8657: this verifier does not yet evaluate CAA parameters (such as
+    // `accounturi=` or `validationmethods=`), so fail closed and treat any record carrying
+    // non-empty parameters after `;` as non-authorizing rather than silently ignoring them.
     let permitted = relevant.iter().any(|p| {
-        let issuer = p.value.split(';').next().unwrap_or_default().trim();
-        issuer.eq_ignore_ascii_case(issuer_domain)
+        let mut parts = p.value.splitn(2, ';');
+        let issuer = parts.next().unwrap_or_default().trim();
+        let params = parts.next().unwrap_or_default().trim();
+        issuer.eq_ignore_ascii_case(issuer_domain) && params.is_empty()
     });
     if permitted {
         Ok(())
@@ -1030,7 +1063,9 @@ pub fn check_caa_issuance(
     loop {
         let resp = dns_query(resolver_addr, name, DNS_TYPE_CAA)
             .map_err(|e| format!("CAA_LOOKUP_FAILED for '{}': {}", name, e))?;
-        let props: Vec<CaaProperty> = relevant_records(name, DNS_TYPE_CAA, &resp.answers)
+        let matched = relevant_records(name, DNS_TYPE_CAA, &resp.answers)
+            .map_err(|e| format!("CAA_LOOKUP_FAILED for '{}': {}", name, e))?;
+        let props: Vec<CaaProperty> = matched
             .iter()
             .map(|r| parse_caa_rdata(&r.rdata))
             .collect::<Result<_, _>>()

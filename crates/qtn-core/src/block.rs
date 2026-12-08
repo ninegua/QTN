@@ -159,6 +159,24 @@ pub struct FinalizedPublicBlock {
     pub block_entropy: Hash256,
 }
 
+/// Per-block PoS seal and Gas / burn / five-pool accounting fields hashed into
+/// [`FinalizedPublicBlock::compute_accounting_root`] so light clients reject tampered headers.
+pub struct BlockAccountingInputs<'a> {
+    pub pos_seal: &'a ServiceStakedPosSeal,
+    pub tx_count: usize,
+    pub gas_minted: u64,
+    pub gas_consumed: u64,
+    pub gas_mint_burned_uqtn: u64,
+    pub insurance_overflow_burned_uqtn: u64,
+    pub burned_uqtn: u64,
+    pub burn_recycled_uqtn: u64,
+    pub validator_pool_uqtn: u64,
+    pub signer_pool_uqtn: u64,
+    pub archive_pool_uqtn: u64,
+    pub treasury_pool_uqtn: u64,
+    pub insurance_pool_uqtn: u64,
+}
+
 /// Inputs of the `V7` block state root.
 pub struct StateRootInputs<'a> {
     pub chain_id: &'a str,
@@ -180,10 +198,54 @@ pub struct StateRootInputs<'a> {
     pub emission_slots: u64,
     pub system_ops_root: &'a Hash256,
     pub block_entropy: &'a Hash256,
+    pub accounting_root: &'a Hash256,
 }
 
 
 impl FinalizedPublicBlock {
+    /// Commitment over `pos_seal` and per-block accounting fields (`QTN-BLOCK-ACCOUNTING-V7|`).
+    pub fn compute_accounting_root(a: &BlockAccountingInputs<'_>) -> Hash256 {
+        let mut h = <Sha3_256 as sha3::Digest>::new();
+        sha3::Digest::update(&mut h, b"QTN-BLOCK-ACCOUNTING-V7|");
+        sha3::Digest::update(&mut h, a.pos_seal.proposer_account.as_bytes());
+        sha3::Digest::update(&mut h, a.pos_seal.epoch.to_be_bytes());
+        sha3::Digest::update(&mut h, a.pos_seal.view_round.to_be_bytes());
+        sha3::Digest::update(&mut h, a.pos_seal.total_active_stake_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.pos_seal.base_emission_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, (a.tx_count as u64).to_be_bytes());
+        sha3::Digest::update(&mut h, a.gas_minted.to_be_bytes());
+        sha3::Digest::update(&mut h, a.gas_consumed.to_be_bytes());
+        sha3::Digest::update(&mut h, a.gas_mint_burned_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.insurance_overflow_burned_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.burned_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.burn_recycled_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.validator_pool_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.signer_pool_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.archive_pool_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.treasury_pool_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, a.insurance_pool_uqtn.to_be_bytes());
+        sha3::Digest::finalize(h).into()
+    }
+
+    /// Recomputes this block's `accounting_root`.
+    pub fn accounting_root(&self) -> Hash256 {
+        Self::compute_accounting_root(&BlockAccountingInputs {
+            pos_seal: &self.pos_seal,
+            tx_count: self.tx_count,
+            gas_minted: self.gas_minted,
+            gas_consumed: self.gas_consumed,
+            gas_mint_burned_uqtn: self.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: self.insurance_overflow_burned_uqtn,
+            burned_uqtn: self.burned_uqtn,
+            burn_recycled_uqtn: self.burn_recycled_uqtn,
+            validator_pool_uqtn: self.validator_pool_uqtn,
+            signer_pool_uqtn: self.signer_pool_uqtn,
+            archive_pool_uqtn: self.archive_pool_uqtn,
+            treasury_pool_uqtn: self.treasury_pool_uqtn,
+            insurance_pool_uqtn: self.insurance_pool_uqtn,
+        })
+    }
+
     /// `V7` block state root (domain `QTN-BLOCK-STATE-ROOT-V7|`).
     pub fn compute_state_root(i: &StateRootInputs<'_>) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
@@ -207,11 +269,13 @@ impl FinalizedPublicBlock {
         sha3::Digest::update(&mut h, i.emission_slots.to_be_bytes());
         sha3::Digest::update(&mut h, i.system_ops_root);
         sha3::Digest::update(&mut h, i.block_entropy);
+        sha3::Digest::update(&mut h, i.accounting_root);
         sha3::Digest::finalize(h).into()
     }
 
     /// Recomputes this block's state root from its own header fields.
     pub fn recompute_state_root(&self) -> Hash256 {
+        let accounting_root = self.accounting_root();
         Self::compute_state_root(&StateRootInputs {
             chain_id: &self.chain_id,
             height: self.height,
@@ -232,6 +296,7 @@ impl FinalizedPublicBlock {
             emission_slots: self.emission_slots,
             system_ops_root: &self.system_ops_root,
             block_entropy: &self.block_entropy,
+            accounting_root: &accounting_root,
         })
     }
 
@@ -343,7 +408,8 @@ pub fn verify_finalized_block(
             ThresholdSyscallReceipt::SyscallFailed { refunded_gas, .. } => *refunded_gas,
             _ => 0,
         })
-        .fold(0u64, u64::saturating_add);
+        .try_fold(0u64, u64::checked_add)
+        .ok_or("gas_refunded receipt sum overflow")?;
     if expected_refunds != block.gas_refunded {
         return Err("gas_refunded does not match the SyscallFailed receipts".into());
     }
@@ -365,18 +431,18 @@ pub fn verify_finalized_block(
     {
         return Err("43-of-64 fast-plane BFT finality signature INVALID".into());
     }
-    if block.gas_mint_burned_uqtn
-        != block
-            .gas_minted
-            .saturating_mul(block.gas_mint_rate_uqtn)
-    {
+    let expected_mint_burn = block
+        .gas_minted
+        .checked_mul(block.gas_mint_rate_uqtn)
+        .ok_or("BME gas mint burn overflow")?;
+    if block.gas_mint_burned_uqtn != expected_mint_burn {
         return Err("BME gas mint burn invariant violated".into());
     }
-    if block.burned_uqtn
-        != block
-            .gas_mint_burned_uqtn
-            .saturating_add(block.insurance_overflow_burned_uqtn)
-    {
+    let expected_burned = block
+        .gas_mint_burned_uqtn
+        .checked_add(block.insurance_overflow_burned_uqtn)
+        .ok_or("block burn breakdown overflow")?;
+    if block.burned_uqtn != expected_burned {
         return Err("block burn breakdown invariant violated".into());
     }
     if block.gas_mint_rate_uqtn < block.reserve_rate_uqtn {
@@ -385,14 +451,16 @@ pub fn verify_finalized_block(
     let gross_emission = block
         .pos_seal
         .base_emission_uqtn
-        .saturating_add(block.burn_recycled_uqtn);
+        .checked_add(block.burn_recycled_uqtn)
+        .ok_or("gross emission overflow")?;
     let distributed = block
         .validator_pool_uqtn
-        .saturating_add(block.signer_pool_uqtn)
-        .saturating_add(block.archive_pool_uqtn)
-        .saturating_add(block.treasury_pool_uqtn)
-        .saturating_add(block.insurance_pool_uqtn)
-        .saturating_add(block.insurance_overflow_burned_uqtn);
+        .checked_add(block.signer_pool_uqtn)
+        .and_then(|x| x.checked_add(block.archive_pool_uqtn))
+        .and_then(|x| x.checked_add(block.treasury_pool_uqtn))
+        .and_then(|x| x.checked_add(block.insurance_pool_uqtn))
+        .and_then(|x| x.checked_add(block.insurance_overflow_burned_uqtn))
+        .ok_or("five-pool emission sum overflow")?;
     if distributed != gross_emission {
         return Err("five-pool emission conservation invariant violated".into());
     }

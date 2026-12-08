@@ -276,21 +276,24 @@ system-op = { "FaucetCredit": { 1 => account, ? 2 => faucet-opening, 3 => uint, 
           / { "BindIdentity": { 13 => bstr .size 32, 15 => uint, 19 => account, 20 => tstr } }
           / { "SupersedeIdentity": { 15 => uint, 17 => tstr, 20 => tstr } }
           / { "RotateCredential": { 1 => account, 21 => int, 22 => bstr, 23 => bool, ? 24 => tstr } }
+          / { "SlashValidator": { 1 => account, 25 => uint } }
 account = bstr .size 16
 faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  ; 2 = u128 nonce, 4 = COSE_Sign1 PoP
 
 ; Persistent Devnet Snapshot (<data-dir>/state.cbor, GatewaySnapshotRepr in crates/qtn-core/src/stable_codec.rs)
-; Uses integer CBOR map keys (1..=19; keys 9 and 10 are retired since the identity registry moved
-; on-chain), raw bstr (ByteBuf / ByteArray<N>) for all binary/hash/sig fields, leaf-only X.509 DER
-; for issued certificates (key 16), 52-bit packed VetKD shares, omitted zero/empty defaults,
+; Uses integer CBOR map keys (1..=21; keys 9 and 10 are retired since the identity registry moved
+; on-chain; key 20 = last_crl_number, key 21 = crl_this_update_unix), raw bstr (ByteBuf / ByteArray<N>)
+; for all binary/hash/sig fields, leaf-only X.509 DER for issued certificates (key 16), 52-bit packed
+; VetKD shares, omitted zero/empty defaults,
 ; AccountStateRepr keys 1..=14 (is_l2_signer = 14), AcmeAuthzRepr key 12 = caa_checked_unix,
 ; GasRateStateRepr keys 1..=7 (reserve_epoch = 6, reserve_rate_uqtn = 7),
 ; FinalizedBlockSummaryRepr keys 1..=33 (28 timestamp_unix_ms, 29 gas_refunded, 30 emission_slots,
-; 31 aux_root, 32 system_ops_root, 33 system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=27
+; 31 aux_root, 32 system_ops_root, 33 system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=28
 ; (pending_syscalls = 15, total_gas_supply = 16, cumulative_gas_minted = 17,
 ; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
 ; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
-; last_block_timestamp_ms = 25, staking_rewards = 26, pending_system_ops = 27).
+; last_block_timestamp_ms = 25, staking_rewards = 26, pending_system_ops = 27,
+; used_dacme_attestations = 28).
 ```
 
 ---
@@ -303,6 +306,7 @@ faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  
 | `400` | `urn:ietf:params:acme:error:badSignatureAlgorithm` | Unsupported `alg` or `alg`/JWK mismatch |
 | `400` | `urn:ietf:params:acme:error:invalidProfile` | Profile not in `{tls-server, shortlived, tls-client, mtls}` |
 | `400` | `urn:ietf:params:acme:error:rejectedIdentifier` | Invalid DNS/URI SAN, or wildcard requested without `--dns-resolver` |
+| `400` | `urn:ietf:params:acme:error:badRevocationReason` | Non-integer, negative, or non-subscriber revocation reason (allowed: `{0, 1, 3, 4, 5, 9}`) |
 | `400` | `urn:ietf:params:acme:error:alreadyRevoked` | Certificate or `PQ-ICCSA` URI already revoked |
 | `403` | `urn:ietf:params:acme:error:badCSR` | Invalid `ML-DSA-65` PoP, mismatched SANs/CN, or forbidden email/URI SAN |
 | `403` | `urn:ietf:params:acme:error:unauthorized` | Invalid signature, cross-account access, SSRF port override, `pq_lock` rejection, forged cert revocation, invalid `PQ-vetKD` ZK proof, invalid EAB, `INSUFFICIENT_GAS`, `INSUFFICIENT_MINTED_GAS`, `GAS_WINDOW_MINT_CAP_EXCEEDED`, `INSUFFICIENT_LIQUID_QTN`, `INVALID_RESERVE_RATE_VOTE`, or `INSUFFICIENT_VALIDATOR_STAKE` |

@@ -342,12 +342,16 @@ fn run_quantumtrust_v4_simulation() {
         let spki_hash: [u8; 32] = Sha256::digest(encode_spki_ml_dsa_65(&sub_pk_bytes)).into();
         let atts: Vec<_> = (1..=9u32)
             .map(|id| {
-                DAcmeReplicaAttestation::sign_new(
+                DAcmeReplicaAttestation::sign_bound(
                     id,
                     dom.clone(),
                     true,
                     true,
                     spki_hash,
+                    enterprise_id,
+                    chain.height,
+                    chain.height + 100,
+                    k,
                     &attestor_sks[&id],
                 )
             })

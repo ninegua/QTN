@@ -35,9 +35,10 @@ use crate::account_id::{canonicalize_public_key_bytes, parse_u128_nonce_str};
 use crate::clock::{unix_now_ms, ChainClock, SLOT_MS};
 use crate::chain_kernel::{
     block_base_emission_uqtn, compute_accounts_root, derive_account_id,
-    validate_vetkd_identity_suffix, validate_vetkd_request, AccountId, ChainLedgerSnapshot,
-    CosePasskeyAlg, FaucetAccountOpening, GatewayFeeReceipt, GatewayOperation, PasskeyCredential,
-    QuantumTrustChain, SignedPasskeyTx, BURN_RECYCLE_BPS,
+    supersede_identity_record, validate_vetkd_identity_suffix, validate_vetkd_request, AccountId,
+    ChainLedgerSnapshot, CosePasskeyAlg, FaucetAccountOpening, GatewayFeeReceipt,
+    GatewayOperation, PasskeyCredential, QuantumTrustChain, SignedPasskeyTx,
+    SystemPrimitivePayload, BURN_RECYCLE_BPS,
     EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
     GAS_COST_MTC_SHORTLIVED, GAS_COST_PQ_VETKD, GAS_COST_REVOCATION, GAS_COST_THRESHOLD_X509,
     GAS_COST_THRESHOLD_X509_SHORTLIVED, GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_UQTN,
@@ -786,6 +787,53 @@ pub(crate) struct GatewayPersistentSnapshot {
     pub(crate) cert_ari_meta: Vec<CertAriMeta>,
     #[cbor(key = 19)]
     pub(crate) chain_snapshot: ChainLedgerSnapshot,
+    /// Last issued CRL number (persisted so RFC 5280 §5.2.3 monotonicity survives restarts).
+    #[cbor(key = 20)]
+    #[serde(default)]
+    pub(crate) last_crl_number: u64,
+    /// `thisUpdate` (UNIX s) of `latest_crl_der`.
+    #[cbor(key = 21)]
+    #[serde(default)]
+    pub(crate) crl_this_update_unix: u64,
+}
+
+/// Cap on unsealed zero-Gas gateway operations (`new-account`, `key-change`) buffered within a
+/// single wall-clock slot burst; keeps headroom below `MAX_PENDING_SYSTEM_OPS` (revocations are
+/// always exempt).
+const MAX_PENDING_FREE_SYSTEM_OPS: usize = 256;
+
+/// Releases an in-flight `/pki/vetkd/derive` Gas reservation if the thread unwinds while the
+/// gateway mutex is released across network RPCs.
+struct InflightVetKdGuard {
+    state: Arc<Mutex<AcmeGatewayState>>,
+    billed_account: AccountId,
+    reserved_gas: u64,
+    released: bool,
+}
+
+impl InflightVetKdGuard {
+    fn release_locked(&mut self, st: &mut AcmeGatewayState) {
+        if !self.released {
+            if let Some(v) = st.inflight_vetkd_gas.get_mut(&self.billed_account) {
+                *v = v.saturating_sub(self.reserved_gas);
+                if *v == 0 {
+                    st.inflight_vetkd_gas.remove(&self.billed_account);
+                }
+            }
+            self.released = true;
+        }
+    }
+}
+
+impl Drop for InflightVetKdGuard {
+    fn drop(&mut self) {
+        if !self.released {
+            let state = Arc::clone(&self.state);
+            if let Ok(mut st) = state.lock() {
+                self.release_locked(&mut st);
+            };
+        }
+    }
 }
 
 pub struct AcmeGatewayState {
@@ -813,6 +861,8 @@ pub struct AcmeGatewayState {
     pub(crate) last_crl_number: u64,
     pub block_consensus_sigs: BTreeMap<u64, ConsensusBlockSignature>,
     pub next_vetkd_session: u64,
+    /// In-memory `Gas` reservations for concurrent `/pki/vetkd/derive` RPCs running without the lock.
+    pub(crate) inflight_vetkd_gas: BTreeMap<AccountId, u64>,
     /// Maps EAB sponsor `kid` -> standard registered on-chain `AccountId`.
     pub sponsor_accounts: BTreeMap<String, AccountId>,
     pub blocks: Vec<PkiBlockHeader>,
@@ -891,8 +941,9 @@ impl AcmeGatewayState {
         }
     }
 
-    /// Monotonic CRL number (`max(last + 1, unix_now)`, RFC 5280 §5.2.3), so numbers keep
-    /// increasing across restarts without persisting a counter.
+    /// Monotonic CRL number (`max(last + 1, unix_now)`, RFC 5280 §5.2.3), persisted across
+    /// restarts in `state.cbor` (key 20) so same-second revocations or clock rollbacks never emit
+    /// duplicate or decreasing CRL numbers.
     fn next_crl_number(&mut self) -> u64 {
         self.last_crl_number = self.last_crl_number.saturating_add(1).max(unix_now_secs());
         self.last_crl_number
@@ -905,15 +956,21 @@ impl AcmeGatewayState {
     }
 
     pub(crate) fn refresh_crls_if_stale_at(&mut self, now: u64) {
+        let mut refreshed = false;
         if now >= self.crl_this_update_unix.saturating_add(CRL_REFRESH_SECS) {
-            if let Err(e) = self.rebuild_and_sign_crl(&x509_now_utc()) {
-                eprintln!("[qtn-core] WARNING: ICA CRL refresh failed: {}", e);
+            match self.rebuild_and_sign_crl(&x509_now_utc()) {
+                Ok(()) => refreshed = true,
+                Err(e) => eprintln!("[qtn-core] WARNING: ICA CRL refresh failed: {}", e),
             }
         }
         if now >= self.root_crl_this_update_unix.saturating_add(CRL_REFRESH_SECS) {
-            if let Err(e) = self.rebuild_and_sign_root_crl() {
-                eprintln!("[qtn-core] WARNING: Root CRL refresh failed: {}", e);
+            match self.rebuild_and_sign_root_crl() {
+                Ok(()) => refreshed = true,
+                Err(e) => eprintln!("[qtn-core] WARNING: Root CRL refresh failed: {}", e),
             }
+        }
+        if refreshed {
+            self.persist_snapshot();
         }
     }
 
@@ -962,7 +1019,12 @@ impl AcmeGatewayState {
 
     fn rebuild_and_sign_crl(&mut self, this_update_utc: &str) -> Result<(), String> {
         let mut revoked_entries = Vec::new();
+        let ica_ski = self.chain.ica_ski;
         for (key, rec) in &self.chain.smt_ct.records {
+            // Only include certificates issued by this ICA (never leak Root-issued CA revocations).
+            if *key != cert_smt_key(&ica_ski, &rec.serial_bytes) {
+                continue;
+            }
             if let CertLifecycleStatus::Revoked { reason_code } = rec.status {
                 let orig_date = self
                     .chain
@@ -1057,6 +1119,8 @@ impl AcmeGatewayState {
                 .collect(),
             cert_ari_meta: self.cert_ari_by_id.values().cloned().collect(),
             chain_snapshot: self.chain.export_ledger_snapshot(),
+            last_crl_number: self.last_crl_number,
+            crl_this_update_unix: self.crl_this_update_unix,
         };
         let path = state_snapshot_path(dir);
         if let Err(e) = save_compact_cbor_atomic(&path, &snap, false) {
@@ -1326,8 +1390,16 @@ pub fn start_gateway_with_config(
         genesis_unix_ms: unix_now_ms(),
     };
     if let Some(ref snap) = prior_snap {
-        chain.root_cert_der = snap.root_cert_der.to_vec();
-        chain.ica_cert_der = snap.ica_cert_der.to_vec();
+        // Keep the cryptographically verified genesis certificates loaded from `devnet_keys.cbor`;
+        // refuse any snapshot whose stored Root/ICA DER bytes diverge from the verified ceremony.
+        if snap.root_cert_der.as_slice() != chain.root_cert_der.as_slice()
+            || snap.ica_cert_der.as_slice() != chain.ica_cert_der.as_slice()
+        {
+            return Err(
+                "corrupt state.cbor: Root/ICA certificates do not match verified devnet_keys.cbor"
+                    .into(),
+            );
+        }
         chain.restore_ledger_snapshot(snap.chain_snapshot.clone())?;
         if chain.clock == ChainClock::Manual {
             chain.clock = ChainClock::WallClock {
@@ -1435,6 +1507,7 @@ pub fn start_gateway_with_config(
         last_crl_number: 0,
         block_consensus_sigs: BTreeMap::new(),
         next_vetkd_session: 1,
+        inflight_vetkd_gas: BTreeMap::new(),
         sponsor_accounts,
         blocks: genesis_pki.blocks,
         active_nonces: BTreeSet::new(),
@@ -1456,6 +1529,8 @@ pub fn start_gateway_with_config(
 
     if let Some(snap) = prior_snap {
         state.latest_crl_der = snap.latest_crl_der.into_vec();
+        state.last_crl_number = snap.last_crl_number;
+        state.crl_this_update_unix = snap.crl_this_update_unix;
         state.mtc_window_id = snap.mtc_window_id;
         state.next_vetkd_session = snap.next_vetkd_session;
         state.blocks = snap.blocks;
@@ -1472,7 +1547,19 @@ pub fn start_gateway_with_config(
         state.authzs = snap
             .authzs
             .into_iter()
-            .map(|a| (a.authz_id.clone(), a))
+            .map(|mut a| {
+                // Any in-flight challenge from before a crash/restart is no longer running:
+                // reset back to `pending` so it cannot stay permanently wedged.
+                if a.status == "pending" {
+                    if a.http_chall_status == "processing" {
+                        a.http_chall_status = "pending".into();
+                    }
+                    if a.dns_chall_status == "processing" {
+                        a.dns_chall_status = "pending".into();
+                    }
+                }
+                (a.authz_id.clone(), a)
+            })
             .collect();
         state.chall_to_authz = snap.chall_to_authz.into_iter().collect();
         state.issued_certs_pem_chain = snap.issued_certs_pem_chain.into_iter().collect();
@@ -1500,8 +1587,10 @@ pub fn start_gateway_with_config(
         state.rebuild_and_sign_crl(&now_utc)?;
         state.persist_snapshot();
     }
-    // The Root CRL is cheap to re-sign and not persisted: issue it on every start.
+    // The Root CRL is cheap to re-sign and not persisted: issue it on every start and persist
+    // the bumped `last_crl_number` so immediate restarts remain strictly monotonic.
     state.rebuild_and_sign_root_crl()?;
+    state.persist_snapshot();
 
     let shared = Arc::new(Mutex::new(state));
     let shared_srv = Arc::clone(&shared);
@@ -2024,6 +2113,7 @@ pub(crate) fn account_proof_json(
             "emissionSlots": blk.emission_slots,
             "systemOpsRootHex": hex::encode(blk.system_ops_root),
             "blockEntropyHex": hex::encode(blk.block_entropy),
+            "accountingRootHex": hex::encode(blk.accounting_root()),
             "blockStateRootHex": hex::encode(blk.block_state_root),
         },
         "finalitySignatureCborHex": hex::encode(sig_cbor),
@@ -2373,25 +2463,25 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             write_http_response(&mut stream, 400, "Bad Request", "text/plain", &[], b"bad utf8 uri");
             return;
         };
-        let st = shared_state.lock().unwrap();
+        let mut st = shared_state.lock().unwrap();
         let Some(smt_key) = st.chain.identity_registry.get(&uri_str).map(|r| *r.record_key) else {
             write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], b"not found");
             return;
         };
-        let Some(rec) = st.chain.smt_ct.records.get(&smt_key) else {
+        let Some(rec) = st.chain.smt_ct.records.get(&smt_key).cloned() else {
             write_http_response(&mut stream, 404, "Not Found", "text/plain", &[], b"missing record");
             return;
         };
         let cur_h = st.chain.smt_ct.block_height;
         let proof = st.chain.smt_ct.generate_proof(&smt_key);
-        let Some(blk_sig) = st
-            .block_consensus_sigs
-            .get(&cur_h)
-            .or_else(|| st.block_consensus_sigs.values().next_back())
-            .cloned()
-        else {
-            write_http_response(&mut stream, 500, "Error", "text/plain", &[], b"missing sig");
-            return;
+        let smt_root = st.chain.smt_ct.root();
+        let blk_sig = match st.block_consensus_sigs.get(&cur_h).cloned() {
+            Some(sig) if *sig.state_root == smt_root => sig,
+            _ => {
+                // Re-certify the exact `(cur_h, smt_root)` if evicted after >256 non-SMT blocks
+                // or across restart, so offline proof verification never gets a mismatched height.
+                st.certify_smt_root(cur_h, smt_root)
+            }
         };
         let cred = PqIccsaCredential {
             identity_uri: uri_str,
@@ -3029,6 +3119,10 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         };
         let mut st = shared_state.lock().unwrap();
         let prev_smt_root = st.chain.smt_ct.root();
+        let revoked_serial_opt = match &tx.payload {
+            SystemPrimitivePayload::RevokeCert { serial_be, .. } => Some(serial_be.to_vec()),
+            _ => None,
+        };
         match st
             .chain
             .produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![tx])
@@ -3039,6 +3133,22 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 st.sync_block_header_snapshot();
                 if smt_root != prev_smt_root {
                     st.roll_mtc_tree_head();
+                }
+                if let Some(serial_be) = revoked_serial_opt {
+                    if let Some(ari_id) = st.cert_ari_by_serial.get(&serial_be).cloned() {
+                        if let Some(meta) = st.cert_ari_by_id.get_mut(&ari_id) {
+                            meta.revoked = true;
+                        }
+                    }
+                    let rev_utc = format_x509_time_from_unix(blk.timestamp_unix_ms / 1_000);
+                    if let Err(e) = st.rebuild_and_sign_crl(&rev_utc) {
+                        st.crl_this_update_unix = 0; // force retry on next GET /pki/crl.pem
+                        eprintln!(
+                            "[qtn-core] WARNING: ICA CRL refresh after on-chain RevokeCert failed: {}",
+                            e
+                        );
+                    }
+                    st.metrics_certs_revoked += 1;
                 }
                 st.persist_snapshot();
                 let summary = blk.to_summary(if is_cbor {
@@ -3320,7 +3430,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
     }
 
     if req.path == "/pki/vetkd/derive" {
-        let (acct, session_id, enforced_scope, enforced_identity, vreq) = {
+        let parsed = {
             let mut st = shared_state.lock().unwrap();
             let (caller, payload) = match verify_acme_jws(&mut st, &req.path, &req.body, false) {
                 Ok(v) => v,
@@ -3352,22 +3462,41 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
                 return;
             }
+            let sponsor = st.resolve_sponsor(&acct);
+            let billed_account = sponsor
+                .as_ref()
+                .map(|(sid_acct, _)| *sid_acct)
+                .unwrap_or(acct.account_id);
+            let already_reserved = st
+                .inflight_vetkd_gas
+                .get(&billed_account)
+                .copied()
+                .unwrap_or(0);
+            let total_needed = already_reserved.saturating_add(GAS_COST_PQ_VETKD);
             if let Err(e) = st
                 .chain
-                .preflight_gateway_fee(acct.account_id, st.resolve_sponsor(&acct), GAS_COST_PQ_VETKD)
+                .preflight_gateway_fee(acct.account_id, sponsor, total_needed)
             {
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
                 return;
             }
+            *st.inflight_vetkd_gas.entry(billed_account).or_insert(0) += GAS_COST_PQ_VETKD;
             // Gateway sessions live in the upper half of the u64 space; on-chain call IDs in the
             // lower half, so replicas' session tombstones never collide across origins.
             let sid = GATEWAY_VETKD_SESSION_NAMESPACE | (st.next_vetkd_session & !GATEWAY_VETKD_SESSION_NAMESPACE);
             st.next_vetkd_session = st.next_vetkd_session.saturating_add(1);
-            (acct, sid, scope, bound_id, vreq)
+            (acct, billed_account, sid, scope, bound_id, vreq)
+        };
+        let (acct, billed_account, session_id, enforced_scope, enforced_identity, vreq) = parsed;
+        let mut vetkd_guard = InflightVetKdGuard {
+            state: Arc::clone(&shared_state),
+            billed_account,
+            reserved_gas: GAS_COST_PQ_VETKD,
+            released: false,
         };
 
         let signer_set: Vec<NodeId> = (1..=9).collect();
-        // Replica RPCs run WITHOUT the gateway lock (the session id is already reserved).
+        // Replica RPCs run WITHOUT the gateway lock (session id + Gas reservation already held).
         let cluster = Arc::clone(&shared_state.lock().unwrap().chain.p2p_cluster);
         let agg_res = cluster.request_vetkd_aggregated_share(
             session_id,
@@ -3378,6 +3507,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             &vreq.transport_public_key,
         );
         let mut st = shared_state.lock().unwrap();
+        vetkd_guard.release_locked(&mut st);
         match agg_res {
             Ok(agg) => {
                 let sponsor = st.resolve_sponsor(&acct);
@@ -3646,7 +3776,9 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         } else {
             let auto_fund = sponsor_id.is_none() && st.config.auto_fund_devnet_acme;
             let welcome_gas = 1_000u64;
-            let gas_burn_seed = if auto_fund {
+            let do_welcome_burn =
+                auto_fund && st.chain.gas_rate.remaining_mint_capacity() >= welcome_gas;
+            let gas_burn_seed = if do_welcome_burn {
                 st.chain
                     .gas_rate
                     .quote_burn_uqtn(welcome_gas)
@@ -3672,9 +3804,9 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 derivation_nonce,
                 pq_lock: false,
             }];
-            // Devnet welcome grant: 1,000 prepaid Gas via a real 100%-burn BME conversion (skipped
-            // when the current Gas window has no mint capacity left).
-            if auto_fund && st.chain.gas_rate.remaining_mint_capacity() >= welcome_gas {
+            // Devnet welcome grant: 1,000 prepaid Gas via a real 100%-burn BME conversion (only
+            // seeded and burned when the current Gas window has mint capacity left).
+            if do_welcome_burn {
                 ops.push(SystemOp::MintGasByBurn {
                     payer: acct_id,
                     recipient: acct_id,
@@ -3682,24 +3814,47 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     max_burn_uqtn: gas_burn_seed,
                 });
             }
-            if let Err(e) = st.chain.settle_gateway_operation(
-                GATEWAY_PROPOSER_ACCOUNT,
-                GatewayOperation {
-                    payer_account: acct_id,
-                    note: "acme-new-account".into(),
-                    ops,
-                    ..Default::default()
-                },
-            ) {
-                let (code, kind) = if e.contains("BLOCK_RATE_LIMITED") || e.contains("SYSTEM_OP_BACKLOG") {
-                    gateway_op_problem(&e)
-                } else {
-                    (400, "urn:ietf:params:acme:error:malformed")
-                };
-                send_acme_problem(&mut stream, &mut st, code, kind, &e);
-                return;
+            // Seal immediately only when the wall clock has already advanced past `chain.height`;
+            // during same-slot bursts, journal atomically without consuming run-ahead slots so
+            // unfunded 0-Gas `new-account` traffic cannot lock the chain in `BLOCK_RATE_LIMITED`.
+            let apply_res = if st.chain.can_seal_without_run_ahead() {
+                st.chain
+                    .settle_gateway_operation(
+                        GATEWAY_PROPOSER_ACCOUNT,
+                        GatewayOperation {
+                            payer_account: acct_id,
+                            note: "acme-new-account".into(),
+                            ops,
+                            ..Default::default()
+                        },
+                    )
+                    .map(|_| true)
+            } else if st.chain.pending_system_ops.len().saturating_add(ops.len())
+                > MAX_PENDING_FREE_SYSTEM_OPS
+            {
+                Err(format!(
+                    "SYSTEM_OP_BACKLOG: too many unsealed free account operations (cap {}); retry shortly",
+                    MAX_PENDING_FREE_SYSTEM_OPS
+                ))
+            } else {
+                st.chain.apply_system_ops_atomic(ops).map(|()| false)
+            };
+            match apply_res {
+                Ok(sealed) => {
+                    if sealed {
+                        st.sync_block_header_snapshot();
+                    }
+                }
+                Err(e) => {
+                    let (code, kind) = if e.contains("BLOCK_RATE_LIMITED") || e.contains("SYSTEM_OP_BACKLOG") {
+                        gateway_op_problem(&e)
+                    } else {
+                        (400, "urn:ietf:params:acme:error:malformed")
+                    };
+                    send_acme_problem(&mut stream, &mut st, code, kind, &e);
+                    return;
+                }
             }
-            st.sync_block_header_snapshot();
             cid
         };
 
@@ -3836,27 +3991,48 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         let old_cred_id = acct.active_cred_id.clone();
         let new_alg = new_decoded.cose_alg();
         let new_key = new_decoded.as_bytes().to_vec();
-        // Recorded as a `RotateCredential` system operation and sealed in its own block.
-        if let Err(e) = st.chain.settle_gateway_operation(
-            GATEWAY_PROPOSER_ACCOUNT,
-            GatewayOperation {
-                payer_account: acct.account_id,
-                note: "acme-key-change".into(),
-                ops: vec![SystemOp::RotateCredential {
-                    account: acct.account_id,
-                    alg: new_alg,
-                    public_key_bytes: ByteBuf::from(new_key.clone()),
-                    enable_pq_lock: req_pq_lock,
-                    revoke_cred_id: revoke_old_chain_key.then(|| old_cred_id.clone()),
-                }],
-                ..Default::default()
-            },
-        ) {
-            let (code, kind) = gateway_op_problem(&e);
-            send_acme_problem(&mut stream, &mut st, code, kind, &e);
-            return;
+        // Recorded as a `RotateCredential` system operation; only seals its own block when the
+        // wall clock has advanced past `chain.height` (otherwise batched into the next block so
+        // 0-Gas key changes cannot exhaust `MAX_RUN_AHEAD_SLOTS`).
+        let rot_op = SystemOp::RotateCredential {
+            account: acct.account_id,
+            alg: new_alg,
+            public_key_bytes: ByteBuf::from(new_key.clone()),
+            enable_pq_lock: req_pq_lock,
+            revoke_cred_id: revoke_old_chain_key.then(|| old_cred_id.clone()),
+        };
+        let rot_res = if st.chain.can_seal_without_run_ahead() {
+            st.chain
+                .settle_gateway_operation(
+                    GATEWAY_PROPOSER_ACCOUNT,
+                    GatewayOperation {
+                        payer_account: acct.account_id,
+                        note: "acme-key-change".into(),
+                        ops: vec![rot_op],
+                        ..Default::default()
+                    },
+                )
+                .map(|_| true)
+        } else if st.chain.pending_system_ops.len() >= MAX_PENDING_FREE_SYSTEM_OPS {
+            Err(format!(
+                "SYSTEM_OP_BACKLOG: too many unsealed free account operations (cap {}); retry shortly",
+                MAX_PENDING_FREE_SYSTEM_OPS
+            ))
+        } else {
+            st.chain.apply_system_ops_atomic(vec![rot_op]).map(|()| false)
+        };
+        match rot_res {
+            Ok(sealed) => {
+                if sealed {
+                    st.sync_block_header_snapshot();
+                }
+            }
+            Err(e) => {
+                let (code, kind) = gateway_op_problem(&e);
+                send_acme_problem(&mut stream, &mut st, code, kind, &e);
+                return;
+            }
         }
-        st.sync_block_header_snapshot();
         let Some(new_cid) = st.chain.accounts.get(&acct.account_id).and_then(|a| {
             a.credentials
                 .values()
@@ -4224,21 +4400,36 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", "wrong account");
                 return;
             }
-            // Validation runs outside the lock: only a PENDING authorization whose challenge is not
-            // already being processed may start a (single) validation run.
-            let chall_status = if ctype == "dns-01" {
-                &authz.dns_chall_status
-            } else {
-                &authz.http_chall_status
+            let now_rfc = format_rfc3339_from_unix(unix_now_secs());
+            let Some(parent_order) = st.orders.get(&authz.order_id) else {
+                send_acme_problem(&mut stream, &mut st, 404, "urn:ietf:params:acme:error:malformed", "parent order not found");
+                return;
             };
-            if authz.status != "pending" || chall_status == "processing" {
+            if parent_order.status != "pending" || parent_order.expires_rfc3339 <= now_rfc {
+                send_acme_problem(
+                    &mut stream,
+                    &mut st,
+                    403,
+                    "urn:ietf:params:acme:error:orderNotReady",
+                    "order is not pending or has expired",
+                );
+                return;
+            }
+            // Validation runs outside the lock: reject starting if EITHER challenge (`http-01` or
+            // `dns-01`) on this authorization is already `processing`, preventing sibling races.
+            if authz.status != "pending"
+                || authz.http_chall_status == "processing"
+                || authz.dns_chall_status == "processing"
+            {
                 let detail = format!(
-                    "authorization is '{}' and challenge is '{}' (only pending challenges can be validated)",
-                    authz.status, chall_status
+                    "authorization is '{}' (http-01='{}', dns-01='{}'; only one pending challenge may validate at a time)",
+                    authz.status, authz.http_chall_status, authz.dns_chall_status
                 );
                 send_acme_problem(&mut stream, &mut st, 400, "urn:ietf:params:acme:error:malformed", &detail);
                 return;
             }
+            let expected_account = acct.account_id;
+            let expected_thumbprint = acct.thumbprint.clone();
             let ka = format!("{}.{}", authz.token, acct.thumbprint);
             let threshold = st.chain.ica_transcript.threshold;
             let task = if ctype == "dns-01" {
@@ -4313,9 +4504,9 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     az.http_chall_status = "processing".into();
                 }
             }
-            (task, st.caa_resolver())
+            (task, st.caa_resolver(), expected_account, expected_thumbprint)
         };
-        let (task, caa_resolver) = task;
+        let (task, caa_resolver, expected_account, expected_thumbprint) = task;
         // RFC 8659 CAA (network-bound, outside the lock): checked before any validator works.
         let caa_check = |domain: &str| -> Result<(), String> {
             match &caa_resolver {
@@ -4368,6 +4559,44 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         };
 
         let mut st = shared_state.lock().unwrap();
+        // Re-verify state after re-acquiring the lock so concurrent challenge completions, order
+        // transitions/expiration, or mid-flight `keyChange` cannot resurrect `invalid` orders or
+        // reset `valid` orders back to `ready`.
+        let now_rfc = format_rfc3339_from_unix(unix_now_secs());
+        let state_still_valid = st.authzs.get(&authz_id).is_some_and(|az| {
+            let cs = if ctype_str == "dns-01" {
+                &az.dns_chall_status
+            } else {
+                &az.http_chall_status
+            };
+            az.status == "pending" && cs == "processing"
+        }) && st
+            .orders
+            .get(&order_id)
+            .is_some_and(|o| o.status == "pending" && o.expires_rfc3339 > now_rfc)
+            && st.accounts.get(&expected_account).is_some_and(|a| {
+                a.status == AcmeAccountStatus::Valid && a.thumbprint == expected_thumbprint
+            });
+        if !state_still_valid {
+            if let Some(az) = st.authzs.get_mut(&authz_id) {
+                let cs = if ctype_str == "dns-01" {
+                    &mut az.dns_chall_status
+                } else {
+                    &mut az.http_chall_status
+                };
+                if cs == "processing" {
+                    *cs = "invalid".into();
+                }
+            }
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                409,
+                "urn:ietf:params:acme:error:orderNotReady",
+                "authorization, order, or account key changed while validation was in flight",
+            );
+            return;
+        }
         let (attestations, caa_error) = match attestations {
             Ok(a) => (a, None),
             Err(e) => (Vec::new(), Some(e)),
@@ -4486,6 +4715,16 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 403,
                 "urn:ietf:params:acme:error:orderNotReady",
                 &format!("order status is '{}', expected 'ready'", order.status),
+            );
+            return;
+        }
+        if order.expires_rfc3339 <= format_rfc3339_from_unix(unix_now_secs()) {
+            send_acme_problem(
+                &mut stream,
+                &mut st,
+                403,
+                "urn:ietf:params:acme:error:orderNotReady",
+                "order has expired",
             );
             return;
         }
@@ -4667,6 +4906,19 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         let expires_at = target_height + validity_blocks;
         let smt_key = cert_smt_key(&st.chain.ica_ski, &serial_be);
         let mut staged_smt = st.chain.smt_ct.clone();
+        let finalize_utc = x509_now_utc();
+        for uri in &final_uri_sans {
+            if let Err(e) = supersede_identity_record(
+                &mut staged_smt,
+                &st.chain.identity_registry,
+                uri,
+                &finalize_utc,
+                target_height,
+            ) {
+                send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
+                return;
+            }
+        }
 
         let rec = CtCertRecord {
             serial_bytes: ByteBuf::from(serial_be.clone()),
@@ -4677,7 +4929,13 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             expires_at_height: expires_at,
             status: CertLifecycleStatus::Active,
         };
-        let state_root = staged_smt.upsert_record(smt_key, rec.clone(), target_height);
+        let state_root = match staged_smt.try_upsert_record(smt_key, rec.clone(), target_height) {
+            Ok(r) => r,
+            Err(e) => {
+                send_acme_problem(&mut stream, &mut st, 409, "urn:ietf:params:acme:error:conflict", e);
+                return;
+            }
+        };
         let smt_proof = staged_smt.generate_proof(&smt_key);
         drop(staged_smt);
 
@@ -4725,20 +4983,27 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             }
         };
 
-        // One block at `target_height` records the SMT-CT entry, the owner, the registry bindings
-        // (`dns:<name>`, latest validated certificate wins, plus every URI SAN) and the fee. On
-        // any failure nothing is applied and the signed certificate is discarded (never released).
-        let mut ops = vec![
-            SystemOp::UpsertCertRecord {
-                record_key: ByteArray::new(smt_key),
+        // One block at `target_height` supersedes any prior identity record for Track B URI SANs,
+        // records the SMT-CT entry, the owner, the registry bindings (`dns:<name>`, latest
+        // validated certificate wins, plus every URI SAN) and the fee. On any failure nothing is
+        // applied and the signed certificate is discarded (never released).
+        let mut ops: Vec<SystemOp> = final_uri_sans
+            .iter()
+            .map(|uri| SystemOp::SupersedeIdentity {
                 height: target_height,
-                record: rec,
-            },
-            SystemOp::SetCertOwner {
-                serial_be: ByteBuf::from(serial_be.clone()),
-                owner: acct.account_id,
-            },
-        ];
+                revocation_utc: finalize_utc.clone(),
+                identity_uri: uri.clone(),
+            })
+            .collect();
+        ops.push(SystemOp::UpsertCertRecord {
+            record_key: ByteArray::new(smt_key),
+            height: target_height,
+            record: rec,
+        });
+        ops.push(SystemOp::SetCertOwner {
+            serial_be: ByteBuf::from(serial_be.clone()),
+            owner: acct.account_id,
+        });
         ops.extend(
             csr_domains
                 .iter()
@@ -4915,8 +5180,24 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             return;
         };
         // CA/B BR §7.2.2: subscribers may only use reasons 0, 1, 3, 4, 5 and 9 (no
-        // cACompromise, certificateHold, removeFromCRL or aACompromise).
-        let reason_u64 = body_val["reason"].as_u64().unwrap_or(0);
+        // cACompromise, certificateHold, removeFromCRL or aACompromise). Non-integer / negative
+        // values are rejected instead of being silently coerced to 0 (`unspecified`).
+        let reason_u64 = match body_val.get("reason") {
+            None | Some(Value::Null) => 0u64,
+            Some(v) => match v.as_u64() {
+                Some(n) => n,
+                None => {
+                    send_acme_problem(
+                        &mut stream,
+                        &mut st,
+                        400,
+                        "urn:ietf:params:acme:error:badRevocationReason",
+                        "INVALID_REVOCATION_REASON: 'reason' must be a non-negative integer",
+                    );
+                    return;
+                }
+            },
+        };
         let reason_code = match u8::try_from(reason_u64)
             .map_err(|_| format!("INVALID_REVOCATION_REASON: reasonCode {} out of range", reason_u64))
             .and_then(|r| validate_subscriber_revocation_reason(r).map(|()| r))
@@ -5024,12 +5305,9 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             let _ = st.chain.produce_and_finalize_block(GATEWAY_PROPOSER_ACCOUNT, vec![]);
         }
 
-        if let Err(e) = st.rebuild_and_sign_crl(&rev_utc) {
-            // The revocation itself stands (it is already on the ledger); only the CRL refresh
-            // failed and is retried by the next revocation / CRL request.
-            send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
-            return;
-        }
+        // Always update ARI, certified SMT root, MTC tree head, and persist the snapshot BEFORE
+        // handling any CRL re-signing error so a transient signing failure never loses the
+        // revocation on restart or leaves ARI reporting `revoked = false`.
         if let Some(ari_id) = st.cert_ari_by_serial.get(&serial_be).cloned() {
             if let Some(meta) = st.cert_ari_by_id.get_mut(&ari_id) {
                 meta.revoked = true;
@@ -5039,7 +5317,15 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         st.certify_smt_root(target_height, state_root);
         st.roll_mtc_tree_head();
         st.metrics_certs_revoked += 1;
+        let crl_res = st.rebuild_and_sign_crl(&rev_utc);
+        if crl_res.is_err() {
+            st.crl_this_update_unix = 0; // force retry on next GET /pki/crl.pem
+        }
         st.persist_snapshot();
+        if let Err(e) = crl_res {
+            send_acme_problem(&mut stream, &mut st, 500, "urn:ietf:params:acme:error:serverInternal", &e);
+            return;
+        }
 
         let nonce = st.issue_nonce();
         write_http_response(

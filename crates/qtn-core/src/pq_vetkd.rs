@@ -235,11 +235,14 @@ impl ReplicaEncryptedVetKdShare {
         sha3::Digest::update(&mut h, enforced_scope.as_bytes());
         sha3::Digest::update(&mut h, (enforced_identity.len() as u32).to_be_bytes());
         sha3::Digest::update(&mut h, enforced_identity.as_bytes());
+        sha3::Digest::update(&mut h, (self.c1.len() as u64).to_be_bytes());
         for p in &self.c1 {
+            sha3::Digest::update(&mut h, (p.0.len() as u64).to_be_bytes());
             for &c in &p.0 {
                 sha3::Digest::update(&mut h, c.to_le_bytes());
             }
         }
+        sha3::Digest::update(&mut h, (self.c2.0.len() as u64).to_be_bytes());
         for &c in &self.c2.0 {
             sha3::Digest::update(&mut h, c.to_le_bytes());
         }

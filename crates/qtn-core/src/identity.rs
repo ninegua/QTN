@@ -96,17 +96,45 @@ pub fn classify_identity_uri(uri: &str) -> Result<IdentityAuthority, String> {
         return dns_authority(authority);
     }
     match scheme {
-        "did" => match rest.strip_prefix("web:") {
-            Some(web) => {
-                let host = web.split(':').next().unwrap_or_default();
-                dns_authority(host)
+        "did" => {
+            let Some((method, id)) = rest.split_once(':') else {
+                return Err("INVALID_IDENTITY_URI: did:<method>:<id> expected".into());
+            };
+            // W3C DID Core §3.1: method names are strictly lowercase `[a-z0-9]+`. Rejecting
+            // uppercase prevents `did:WEB:example.com` from bypassing `did:web:` DNS proofs.
+            if method.is_empty()
+                || !method
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                || id.is_empty()
+            {
+                return Err(
+                    "INVALID_IDENTITY_URI: DID method must match [a-z0-9]+ with non-empty id".into(),
+                );
             }
-            None if rest.split_once(':').is_some_and(|(m, id)| !m.is_empty() && !id.is_empty()) => {
+            if method == "web" {
+                let host = id.split(':').next().unwrap_or_default();
+                dns_authority(host)
+            } else {
                 Ok(IdentityAuthority::Opaque)
             }
-            None => Err("INVALID_IDENTITY_URI: did:<method>:<id> expected".into()),
-        },
-        "urn" if rest.split_once(':').is_some_and(|(n, s)| !n.is_empty() && !s.is_empty()) => {
+        }
+        "urn" => {
+            let Some((nid, nss)) = rest.split_once(':') else {
+                return Err("INVALID_IDENTITY_URI: urn:<nid>:<nss> expected".into());
+            };
+            // Canonical lowercase URN NID prevents case-alias squatting (`urn:DMSG:` vs `urn:dmsg:`).
+            let mut nb = nid.bytes();
+            let nid_ok = nb
+                .next()
+                .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                && nb.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !nid.ends_with('-');
+            if !nid_ok || nss.is_empty() {
+                return Err(
+                    "INVALID_IDENTITY_URI: URN namespace id must be lowercase [a-z0-9-] with non-empty nss".into(),
+                );
+            }
             Ok(IdentityAuthority::Opaque)
         }
         _ => Err(

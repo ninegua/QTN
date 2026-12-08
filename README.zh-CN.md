@@ -66,7 +66,7 @@ qtn/
 │   │       ├── merkle.rs               # V7 账户 Merkle 树与包含证明
 │   │       ├── light_client.rs         # 账户证明校验（叶子 -> 根 -> 终局签名）
 │   │       ├── identity.rs             # 链上身份注册表规则（DNS / 账户 / 不透明 URI）
-│   │       ├── lib.rs                  # 核心模块导出与 45 项密码学/经济/安全/重放测试
+│   │       ├── lib.rs                  # 核心模块导出与单元测试（工作区共 48 项）
 │   │       └── main.rs                 # v0.5.0 主权公链仿真、产物导出与可配置节点守护进程
 │   └── qtn-cli/                        # 独立命令行 crate（`qtn-cli` 二进制）
 │       ├── Cargo.toml
@@ -89,7 +89,7 @@ qtn/
 ## 快速编译与全链路验证
 
 ```bash
-# 1. 运行全部 45 项密码学、经济模型、重放、模糊、DNS-01 与持久化测试
+# 1. 运行全部 48 项密码学、经济模型、重放、模糊、DNS-01 与持久化测试
 cargo test --release --workspace --all-targets
 
 # 2. 编译 Workspace 两个二进制：节点 qtn-core 与用户命令行工具 qtn-cli

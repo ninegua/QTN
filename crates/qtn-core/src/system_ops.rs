@@ -149,6 +149,15 @@ pub enum SystemOp {
         #[cbor(key = 24)]
         revoke_cred_id: Option<String>,
     },
+    /// Slashes a misbehaving validator/signer account (50% burned, 50% to `INSURANCE_POOL`).
+    /// Draws from `locked_bond_uqtn` first and spills into `unbonding_uqtn` so pending unbonds
+    /// cannot evade slashing.
+    SlashValidator {
+        #[cbor(key = 1)]
+        account: AccountId,
+        #[cbor(key = 25)]
+        slash_uqtn: u64,
+    },
 }
 
 impl SystemOp {
@@ -165,6 +174,7 @@ impl SystemOp {
             Self::BindIdentity { .. } => "BindIdentity",
             Self::SupersedeIdentity { .. } => "SupersedeIdentity",
             Self::RotateCredential { .. } => "RotateCredential",
+            Self::SlashValidator { .. } => "SlashValidator",
         }
     }
 
@@ -172,7 +182,9 @@ impl SystemOp {
     pub fn digest(&self) -> Hash256 {
         let mut h = Sha3_256::new();
         h.update(b"QTN-SYSTEM-OP-V7|");
-        h.update(cbor2::to_canonical_vec(self).unwrap_or_default());
+        let encoded = cbor2::to_canonical_vec(self)
+            .expect("SystemOp canonical CBOR serialization must be infallible");
+        h.update(encoded);
         h.finalize().into()
     }
 }
@@ -206,7 +218,9 @@ impl GatewayFeeRecord {
         let mut h = Sha3_256::new();
         h.update(b"QTN-GATEWAY-OP-V7|");
         h.update(height.to_be_bytes());
-        h.update(cbor2::to_canonical_vec(self).unwrap_or_default());
+        let encoded = cbor2::to_canonical_vec(self)
+            .expect("GatewayFeeRecord canonical CBOR serialization must be infallible");
+        h.update(encoded);
         h.finalize().into()
     }
 }
@@ -226,7 +240,10 @@ impl QuantumTrustChain {
     /// Validates and applies one system operation to the live ledger and journals it for the
     /// next block. Every variant is atomic: on error nothing changed and nothing is journaled.
     pub fn apply_system_op(&mut self, op: SystemOp) -> Result<(), String> {
-        if self.pending_system_ops.len() >= MAX_PENDING_SYSTEM_OPS {
+        // Certificate revocations are NEVER blocked by the pending system-op backlog cap.
+        if !matches!(op, SystemOp::RevokeCertRecord { .. })
+            && self.pending_system_ops.len() >= MAX_PENDING_SYSTEM_OPS
+        {
             return Err(format!(
                 "SYSTEM_OP_BACKLOG: {} operations await the next block; retry shortly",
                 MAX_PENDING_SYSTEM_OPS
@@ -303,7 +320,9 @@ impl QuantumTrustChain {
                 if **record_key != cert_smt_key(&self.ica_ski, &record.serial_bytes) {
                     return Err("INVALID_SYSTEM_OP: record_key != cert_smt_key(ica_ski, serial)".into());
                 }
-                self.smt_ct.upsert_record(**record_key, record.clone(), *height);
+                self.smt_ct
+                    .try_upsert_record(**record_key, record.clone(), *height)
+                    .map_err(String::from)?;
             }
             SystemOp::RevokeCertRecord {
                 record_key,
@@ -329,6 +348,9 @@ impl QuantumTrustChain {
                 identity_uri,
             } => {
                 future_height(*height)?;
+                if owner.is_system_reserved() {
+                    return Err("INVALID_SYSTEM_OP: identity owner must be a user account".into());
+                }
                 if !self.smt_ct.records.contains_key(&**record_key) {
                     return Err("INVALID_SYSTEM_OP: identity points at a missing SMT-CT record".into());
                 }
@@ -368,6 +390,12 @@ impl QuantumTrustChain {
                     *enable_pq_lock,
                     revoke_cred_id.as_deref(),
                 )?;
+            }
+            SystemOp::SlashValidator {
+                account,
+                slash_uqtn,
+            } => {
+                self.slash_validator_inner(*account, *slash_uqtn)?;
             }
         }
         self.pending_system_ops.push(op);

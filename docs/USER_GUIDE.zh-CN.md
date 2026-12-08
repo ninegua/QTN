@@ -33,7 +33,7 @@
 git clone https://github.com/quantumtrust-network/qtn.git
 cd qtn
 
-# 1. 运行全部 45 项密码学、经济模型、重放、模糊、DNS-01 与持久化测试
+# 1. 运行全部 48 项密码学、经济模型、重放、模糊、DNS-01 与持久化测试
 cargo test --release --workspace --all-targets
 
 # 2. 编译两个二进制文件：节点 qtn-core 与命令行工具 qtn-cli
@@ -157,7 +157,7 @@ QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根
 
 ### 2.4 区块、系统操作与可重放性
 
-- 每个区块携带完整用户交易，以及自上一块以来网关执行的**系统操作**（`SystemOp`：水龙头、ACME 开户与欢迎燃烧、EAB 赞助账户初始化、证书 SMT-CT 记录、证书归属、身份绑定、吊销、`keyChange`），二者都由 **V7 状态根**承诺。网关不会再绕过区块直接修改账本。
+- 每个区块携带完整用户交易，以及自上一块以来网关执行的**系统操作**（`SystemOp`：水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、证书 SMT-CT 记录、证书归属、身份绑定、吊销、`keyChange`、验证者罚没），二者都由 **V7 状态根**承诺。网关不会再绕过区块直接修改账本。
 - `GET /chain/blocks` 的 `system_op_kinds` 字段列出每块包含的系统操作类型；`GET /chain/block/{h}` 在区块仍保留于内存时（最近 128 块）返回完整区块体。
 - `QuantumTrustChain::replay_block` 可从父状态逐块重新执行并要求结果完全一致；系统操作仍由运营方授权（非用户签名），且重放方需要相同的创世配置。
 

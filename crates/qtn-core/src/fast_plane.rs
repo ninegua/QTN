@@ -600,6 +600,7 @@ fn prf_mask_qc(
     seed: &[u8; 32],
     set_hash: &[u8; 32],
     session: &ConsensusSession,
+    round1_commit_digest: &Hash256,
     coord: u32,
 ) -> Poly64 {
     let mut h = Shake256::default();
@@ -609,6 +610,8 @@ fn prf_mask_qc(
     h.update(seed);
     h.update(&session.height.to_be_bytes());
     h.update(&session.view_round.to_be_bytes());
+    h.update(&session.state_root);
+    h.update(round1_commit_digest);
     h.update(&coord.to_le_bytes());
     let mut xof = h.finalize_xof();
     let mut coeffs = Vec::with_capacity(256);
@@ -869,8 +872,8 @@ impl FastConsensusPlane {
     }
 
     /// Round 2: certifies exactly the statement `round1` was preprocessed for (consumes it).
-    /// Pairwise masks are derived per `(purpose, signer_set, height, view)`, so distinct
-    /// statements never reuse masks.
+    /// Pairwise masks are derived per `(purpose, signer_set, height, view, state_root,
+    /// round1_commit_digest)`, so distinct statements or retries never reuse masks.
     pub fn certify(&self, round1: PreprocessedConsensusRound1) -> ConsensusBlockSignature {
         let session = round1.session;
         let pk_digest = self.pk.digest();
@@ -901,7 +904,13 @@ impl FastConsensusPlane {
                     }
                     let seed = &val.peer_seeds[&peer];
                     for coord in 0..L_C {
-                        let p = prf_mask_qc(seed, &set_hash, &session, coord as u32);
+                        let p = prf_mask_qc(
+                            seed,
+                            &set_hash,
+                            &session,
+                            &round1.round1_commit_digest,
+                            coord as u32,
+                        );
                         if id < peer {
                             mask[coord] = mask[coord].add(&p);
                         } else {

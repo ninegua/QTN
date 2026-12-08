@@ -83,31 +83,57 @@ fn split_pro_rata(weights: &[(AccountId, u64)], amount: u64) -> (Vec<(AccountId,
 }
 
 impl StakingRewardLedger {
-    /// Distributes this block's pool amounts (plus carries) over the CURRENT stake weights.
+    /// Distributes this block's pool amounts (plus bounded carry release) over `weight_accounts`
+    /// (pass the **pre-block** account map so same-block `BondStake` transactions cannot snipe
+    /// elapsed idle-slot emissions).
+    ///
+    /// Small integer rounding remainders are always released immediately; large carries built up
+    /// while nobody was staked are dripped at most `1x` the current block's pool inflow per block
+    /// so a lone `1 uQTN` staker cannot sweep 100% of historical empty-pool rewards in one block.
     pub fn distribute_block(
         &mut self,
-        accounts: &BTreeMap<AccountId, AccountState>,
+        weight_accounts: &BTreeMap<AccountId, AccountState>,
         validator_amount: u64,
         signer_amount: u64,
     ) -> Result<(), String> {
-        let v_amount = validator_amount
-            .checked_add(self.validator_carry_uqtn)
-            .ok_or("validator reward carry overflow")?;
-        let s_amount = signer_amount
-            .checked_add(self.signer_carry_uqtn)
-            .ok_or("signer reward carry overflow")?;
-        let v_weights: Vec<(AccountId, u64)> = accounts
+        let v_weights: Vec<(AccountId, u64)> = weight_accounts
             .values()
             .map(|a| (a.account_id, validator_weight(a)))
             .filter(|(_, w)| *w > 0)
             .collect();
-        let s_weights: Vec<(AccountId, u64)> = accounts
+        let s_weights: Vec<(AccountId, u64)> = weight_accounts
             .values()
             .map(|a| (a.account_id, signer_weight(a)))
             .filter(|(_, w)| *w > 0)
             .collect();
+        let v_release_cap = validator_amount.max(v_weights.len() as u64);
+        let s_release_cap = signer_amount.max(s_weights.len() as u64);
+        let v_carry_in = if v_weights.is_empty() {
+            0
+        } else {
+            self.validator_carry_uqtn.min(v_release_cap)
+        };
+        let s_carry_in = if s_weights.is_empty() {
+            0
+        } else {
+            self.signer_carry_uqtn.min(s_release_cap)
+        };
+        let v_retained = self.validator_carry_uqtn - v_carry_in;
+        let s_retained = self.signer_carry_uqtn - s_carry_in;
+        let v_amount = validator_amount
+            .checked_add(v_carry_in)
+            .ok_or("validator reward carry overflow")?;
+        let s_amount = signer_amount
+            .checked_add(s_carry_in)
+            .ok_or("signer reward carry overflow")?;
         let (v_shares, v_rem) = split_pro_rata(&v_weights, v_amount);
         let (s_shares, s_rem) = split_pro_rata(&s_weights, s_amount);
+        let new_v_carry = v_retained
+            .checked_add(v_rem)
+            .ok_or("validator reward carry overflow")?;
+        let new_s_carry = s_retained
+            .checked_add(s_rem)
+            .ok_or("signer reward carry overflow")?;
         for (id, share) in v_shares {
             let e = self.pending.entry(id).or_default();
             e.validator_uqtn = e
@@ -122,16 +148,26 @@ impl StakingRewardLedger {
                 .checked_add(share)
                 .ok_or("signer reward overflow")?;
         }
-        self.validator_carry_uqtn = v_rem;
-        self.signer_carry_uqtn = s_rem;
+        self.validator_carry_uqtn = new_v_carry;
+        self.signer_carry_uqtn = new_s_carry;
         Ok(())
     }
 
-    /// `(sum of pending validator rewards, sum of pending signer rewards)`.
-    pub fn pending_totals(&self) -> (u64, u64) {
-        self.pending.values().fold((0u64, 0u64), |(v, s), b| {
-            (v.saturating_add(b.validator_uqtn), s.saturating_add(b.signer_uqtn))
+    /// Checked `(sum of pending validator rewards, sum of pending signer rewards)`.
+    /// Returns `None` on `u64` overflow so snapshot validation can never be bypassed by saturation.
+    pub fn checked_pending_totals(&self) -> Option<(u64, u64)> {
+        self.pending.values().try_fold((0u64, 0u64), |(v, s), b| {
+            Some((
+                v.checked_add(b.validator_uqtn)?,
+                s.checked_add(b.signer_uqtn)?,
+            ))
         })
+    }
+
+    /// `(sum of pending validator rewards, sum of pending signer rewards)` (saturating convenience
+    /// wrapper for observability endpoints; consensus validation must use [`Self::checked_pending_totals`]).
+    pub fn pending_totals(&self) -> (u64, u64) {
+        self.checked_pending_totals().unwrap_or((u64::MAX, u64::MAX))
     }
 }
 

@@ -60,10 +60,11 @@ use crate::merkle::{merkle_proof, MerkleProof};
 use crate::rewards::{StakingRewardBalance, StakingRewardLedger};
 use crate::system_ops::{compute_system_ops_root, GatewayFeeRecord, SystemOp};
 pub use crate::block::{
-    compute_accounts_root, verify_finalized_block, FinalizedBlockSummary, FinalizedPublicBlock,
-    ServiceStakedPosSeal, StateRootInputs,
+    compute_accounts_root, verify_finalized_block, BlockAccountingInputs, FinalizedBlockSummary,
+    FinalizedPublicBlock, ServiceStakedPosSeal, StateRootInputs,
 };
 use crate::block::{account_leaves, block_tx_digests, hash_digest_list, replay_mismatch};
+use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{is_safe_dns_name, NetworkedP2pCluster, GATEWAY_VETKD_SESSION_NAMESPACE};
 use crate::pki_chain::{
@@ -804,6 +805,8 @@ impl AccountState {
         for (cid, cred) in &self.credentials {
             sha3::Digest::update(&mut h, (cid.len() as u32).to_be_bytes());
             sha3::Digest::update(&mut h, cid.as_bytes());
+            sha3::Digest::update(&mut h, (cred.cred_id.len() as u32).to_be_bytes());
+            sha3::Digest::update(&mut h, cred.cred_id.as_bytes());
             sha3::Digest::update(&mut h, (cred.alg as i32).to_be_bytes());
             sha3::Digest::update(&mut h, (cred.public_key_bytes.len() as u32).to_be_bytes());
             sha3::Digest::update(&mut h, &cred.public_key_bytes);
@@ -1163,7 +1166,7 @@ impl SignedPasskeyTx {
                 sha3::Digest::update(&mut h, [0x04]);
             }
             SystemPrimitivePayload::ClaimStakingRewards => {
-                sha3::Digest::update(&mut h, [0x0E]);
+                sha3::Digest::update(&mut h, [0x14]);
             }
             SystemPrimitivePayload::CallAppVaultDerive {
                 identity_suffix,
@@ -1610,6 +1613,17 @@ impl QueuedThresholdSyscall {
         }
     }
 
+    pub fn enqueued_height(&self) -> u64 {
+        match self {
+            Self::VetKdDerive {
+                enqueued_height, ..
+            }
+            | Self::ThresholdX509Sign {
+                enqueued_height, ..
+            } => *enqueued_height,
+        }
+    }
+
     pub fn caller_account(&self) -> AccountId {
         match self {
             Self::VetKdDerive { caller_account, .. }
@@ -1690,6 +1704,20 @@ impl ThresholdSyscallReceipt {
         }
     }
 
+    pub fn completed_height(&self) -> u64 {
+        match self {
+            Self::VetKdDerived {
+                completed_height, ..
+            }
+            | Self::X509CertificateIssued {
+                completed_height, ..
+            }
+            | Self::SyscallFailed {
+                completed_height, ..
+            } => *completed_height,
+        }
+    }
+
     pub(crate) fn digest(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
         match self {
@@ -1705,11 +1733,14 @@ impl ThresholdSyscallReceipt {
                 sha3::Digest::update(&mut h, completed_height.to_be_bytes());
                 hash_str(&mut h, enforced_scope);
                 hash_str(&mut h, identity);
+                sha3::Digest::update(&mut h, (aggregated_share.c1_sum.len() as u64).to_be_bytes());
                 for p in &aggregated_share.c1_sum {
+                    sha3::Digest::update(&mut h, (p.0.len() as u64).to_be_bytes());
                     for &c in &p.0 {
                         sha3::Digest::update(&mut h, c.to_le_bytes());
                     }
                 }
+                sha3::Digest::update(&mut h, (aggregated_share.c2_sum.0.len() as u64).to_be_bytes());
                 for &c in &aggregated_share.c2_sum.0 {
                     sha3::Digest::update(&mut h, c.to_le_bytes());
                 }
@@ -1860,6 +1891,10 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 27)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_system_ops: Vec<SystemOp>,
+    /// Consumed on-chain `dACME` attestation digests (`digest -> expires_at_height`).
+    #[cbor(key = 28)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub used_dacme_attestations: Vec<(ByteArray<32>, u64)>,
 }
 
 /// Revokes (`superseded(4)`) the record `identity_uri` currently points at, if it is a still
@@ -2152,6 +2187,9 @@ pub struct QuantumTrustChain {
     /// On-chain identity registry (`identity_uri -> owner + current SMT-CT record`), shared by
     /// `RegisterMtcCert`, `/pki/iccsa/*`, ACME `dns:` bindings and Track B URI SANs.
     pub identity_registry: IdentityRegistry,
+    /// Single-use replay-protection set of consumed on-chain `dACME` attestation digests
+    /// (`digest -> expires_at_height`, pruned automatically once `expires_at_height < height`).
+    pub used_dacme_attestations: BTreeMap<Hash256, u64>,
     pub smt_ct: SparseMerklePkiTree,
     pub fast_consensus: FastConsensusPlane,
     /// L1 PoS multi-vantage dACME validator ML-DSA-65 identity public keys.
@@ -2261,6 +2299,7 @@ impl QuantumTrustChain {
             delegations: BTreeMap::new(),
             cert_owners: BTreeMap::new(),
             identity_registry: BTreeMap::new(),
+            used_dacme_attestations: BTreeMap::new(),
             smt_ct,
             fast_consensus,
             dacme_attestor_pks,
@@ -2491,7 +2530,10 @@ impl QuantumTrustChain {
             .ok_or("supply conservation error")?;
         let insurance_cap =
             ((pre_overflow_supply as u128 * INSURANCE_POOL_CAP_BPS as u128) / 10_000u128) as u64;
-        let cur_ins = staged_accounts[&self.insurance_pool_account].liquid_uqtn;
+        let cur_ins = staged_accounts
+            .get(&self.insurance_pool_account)
+            .ok_or("insurance pool account missing")?
+            .liquid_uqtn;
         let headroom = insurance_cap.saturating_sub(cur_ins);
         let insurance_pool_uqtn = raw_insurance_uqtn.min(headroom);
         let insurance_overflow_burned_uqtn = raw_insurance_uqtn - insurance_pool_uqtn;
@@ -2505,24 +2547,30 @@ impl QuantumTrustChain {
             .liquid_uqtn
             .checked_add(validator_pool_uqtn)
             .ok_or("validator reward overflow")?;
-        let signer_acct = staged_accounts.get_mut(&self.signer_pool_account).unwrap();
+        let signer_acct = staged_accounts
+            .get_mut(&self.signer_pool_account)
+            .ok_or("signer pool account missing")?;
         signer_acct.liquid_uqtn = signer_acct
             .liquid_uqtn
             .checked_add(signer_pool_uqtn)
             .ok_or("signer reward overflow")?;
-        let archive_acct = staged_accounts.get_mut(&self.archive_pool_account).unwrap();
+        let archive_acct = staged_accounts
+            .get_mut(&self.archive_pool_account)
+            .ok_or("archive pool account missing")?;
         archive_acct.liquid_uqtn = archive_acct
             .liquid_uqtn
             .checked_add(archive_pool_uqtn)
             .ok_or("archive reward overflow")?;
-        let treasury_acct = staged_accounts.get_mut(&self.treasury_pool_account).unwrap();
+        let treasury_acct = staged_accounts
+            .get_mut(&self.treasury_pool_account)
+            .ok_or("treasury pool account missing")?;
         treasury_acct.liquid_uqtn = treasury_acct
             .liquid_uqtn
             .checked_add(treasury_pool_uqtn)
             .ok_or("treasury reward overflow")?;
         let ins_acct = staged_accounts
             .get_mut(&self.insurance_pool_account)
-            .unwrap();
+            .ok_or("insurance pool account missing")?;
         ins_acct.liquid_uqtn = ins_acct
             .liquid_uqtn
             .checked_add(insurance_pool_uqtn)
@@ -2538,7 +2586,9 @@ impl QuantumTrustChain {
             .cumulative_burned_uqtn
             .checked_add(total_block_burned_uqtn)
             .ok_or("cumulative burn overflow")?;
-        staged_rewards.distribute_block(staged_accounts, validator_pool_uqtn, signer_pool_uqtn)?;
+        // Distribute using pre-block stake weights (`&self.accounts`) so same-block `BondStake`
+        // cannot snipe elapsed idle-slot emissions and same-block unbonders keep accrued share.
+        staged_rewards.distribute_block(&self.accounts, validator_pool_uqtn, signer_pool_uqtn)?;
         Ok(PoolSettlement {
             base_emission,
             burn_recycled_uqtn,
@@ -2566,6 +2616,12 @@ impl QuantumTrustChain {
     ) -> Result<u64, String> {
         if gas_amount == 0 {
             return Err("INVALID_GAS_AMOUNT: gas_amount must be > 0".into());
+        }
+        if payer.is_system_reserved() {
+            return Err(
+                "ACCOUNT_ID_SYSTEM_RESERVED: cannot burn QTN from a system reserved pool account"
+                    .into(),
+            );
         }
         if recipient.is_system_reserved() {
             return Err(
@@ -2820,6 +2876,28 @@ impl QuantumTrustChain {
                 .collect::<Vec<_>>(),
         );
         let st = &i.settlement;
+        let pos_seal = ServiceStakedPosSeal {
+            proposer_account: i.proposer_account,
+            epoch: i.new_height / EPOCH_BLOCKS,
+            view_round: 0,
+            total_active_stake_uqtn: self.total_active_stake_uqtn(),
+            base_emission_uqtn: st.base_emission,
+        };
+        let accounting_root = FinalizedPublicBlock::compute_accounting_root(&BlockAccountingInputs {
+            pos_seal: &pos_seal,
+            tx_count: tx_digests.len(),
+            gas_minted: i.gas_minted,
+            gas_consumed: i.gas_consumed,
+            gas_mint_burned_uqtn: i.gas_mint_burned_uqtn,
+            insurance_overflow_burned_uqtn: st.insurance_overflow_burned_uqtn,
+            burned_uqtn: st.burned_uqtn,
+            burn_recycled_uqtn: st.burn_recycled_uqtn,
+            validator_pool_uqtn: st.validator_pool_uqtn,
+            signer_pool_uqtn: st.signer_pool_uqtn,
+            archive_pool_uqtn: st.archive_pool_uqtn,
+            treasury_pool_uqtn: st.treasury_pool_uqtn,
+            insurance_pool_uqtn: st.insurance_pool_uqtn,
+        });
         let block_state_root = FinalizedPublicBlock::compute_state_root(&StateRootInputs {
             chain_id: &self.chain_id,
             height: i.new_height,
@@ -2840,6 +2918,7 @@ impl QuantumTrustChain {
             emission_slots: i.emission_slots,
             system_ops_root: &system_ops_root,
             block_entropy: &i.block_entropy,
+            accounting_root: &accounting_root,
         });
         let fast_plane_finality_sig = match replay {
             Some(recorded) => {
@@ -2868,13 +2947,6 @@ impl QuantumTrustChain {
                 );
                 self.fast_consensus.certify(r1)
             }
-        };
-        let pos_seal = ServiceStakedPosSeal {
-            proposer_account: i.proposer_account,
-            epoch: i.new_height / EPOCH_BLOCKS,
-            view_round: 0,
-            total_active_stake_uqtn: self.total_active_stake_uqtn(),
-            base_emission_uqtn: st.base_emission,
         };
         self.height = i.new_height;
         self.last_block_timestamp_ms = i.timestamp_unix_ms;
@@ -2960,11 +3032,22 @@ impl QuantumTrustChain {
             sha3::Digest::update(&mut h, reg.registered_height.to_be_bytes());
             sha3::Digest::update(&mut h, reg.updated_height.to_be_bytes());
         }
-        hash_bytes(&mut h, &cbor2::to_canonical_vec(&self.gas_rate).unwrap_or_default());
-        hash_bytes(&mut h, &cbor2::to_canonical_vec(&self.emission_ema).unwrap_or_default());
-        hash_bytes(&mut h, &cbor2::to_canonical_vec(&self.staking_rewards).unwrap_or_default());
+        hash_bytes(&mut h, &cbor2::to_canonical_vec(&self.gas_rate).expect("gas_rate CBOR"));
+        hash_bytes(&mut h, &cbor2::to_canonical_vec(&self.emission_ema).expect("emission_ema CBOR"));
+        hash_bytes(&mut h, &cbor2::to_canonical_vec(&self.staking_rewards).expect("staking_rewards CBOR"));
         sha3::Digest::update(&mut h, self.next_call_id.to_be_bytes());
         sha3::Digest::update(&mut h, self.clock.genesis_unix_ms().to_be_bytes());
+        sha3::Digest::update(&mut h, self.cumulative_slashed_uqtn.to_be_bytes());
+        sha3::Digest::update(&mut h, (self.smt_ct.revocation_dates.len() as u64).to_be_bytes());
+        for (key, date) in &self.smt_ct.revocation_dates {
+            sha3::Digest::update(&mut h, key);
+            hash_str(&mut h, date);
+        }
+        sha3::Digest::update(&mut h, (self.used_dacme_attestations.len() as u64).to_be_bytes());
+        for (digest, exp) in &self.used_dacme_attestations {
+            sha3::Digest::update(&mut h, digest);
+            sha3::Digest::update(&mut h, exp.to_be_bytes());
+        }
         sha3::Digest::finalize(h).into()
     }
 
@@ -3006,6 +3089,12 @@ impl QuantumTrustChain {
         enable_pq_lock: bool,
         revoke_cred_id: Option<&str>,
     ) -> Result<String, String> {
+        if account.is_system_reserved() {
+            return Err(
+                "ACCOUNT_ID_SYSTEM_RESERVED: cannot attach or rotate credentials on a system account"
+                    .into(),
+            );
+        }
         let mut next = self
             .accounts
             .get(&account)
@@ -3021,6 +3110,11 @@ impl QuantumTrustChain {
                 if (next.pq_lock || enable_pq_lock) && alg != CosePasskeyAlg::MlDsa65PostQuantum {
                     return Err("QUANTUM_RATCHET_REJECTED: pq_lock requires an ML-DSA-65 key".into());
                 }
+                if let Some(old) = revoke_cred_id {
+                    if old != cid {
+                        next.credentials.remove(old);
+                    }
+                }
                 cid
             }
             None => {
@@ -3035,6 +3129,13 @@ impl QuantumTrustChain {
                     alg,
                     public_key_bytes: ByteBuf::from(public_key_bytes),
                 };
+                // Remove `revoke_cred_id` on the staged copy BEFORE checking `MAX_PASSKEY_CREDENTIALS`
+                // so a 1-for-1 key rotation still succeeds when the account already holds 16 keys.
+                if let Some(old) = revoke_cred_id {
+                    if old != cid {
+                        next.credentials.remove(old);
+                    }
+                }
                 validate_credential_addition(&next, &cred, enable_pq_lock)?;
                 next.credentials.insert(cid.clone(), cred);
                 cid
@@ -3043,39 +3144,70 @@ impl QuantumTrustChain {
         if enable_pq_lock {
             next.pq_lock = true;
         }
-        if let Some(old) = revoke_cred_id {
-            if old != cid {
-                next.credentials.remove(old);
-            }
-        }
         next.key_epoch = next.key_epoch.checked_add(1).ok_or("key_epoch overflow")?;
         check_credential_invariants(&next)?;
         self.accounts.insert(account, next);
         Ok(cid)
     }
 
-    /// Validator IDs holding a valid, CAA-authorized, challenge-verified `dACME` attestation for
-    /// `domain` bound to `spki_sha256` (signatures checked against `dacme_attestor_pks`).
+    /// Valid, fresh, account-bound, unused `dACME` attestations for `(domain, spki_sha256, requester)`
+    /// at `at_height`: returns `(validator_ids, consumed (digest, expires_at_height) pairs)`.
+    fn collect_valid_dacme_attestations(
+        &self,
+        used: &BTreeMap<Hash256, u64>,
+        domain: &str,
+        spki_sha256: &Hash256,
+        requester: AccountId,
+        at_height: u64,
+        attestations: &[DAcmeReplicaAttestation],
+    ) -> (BTreeSet<NodeId>, Vec<(Hash256, u64)>) {
+        let mut ids = BTreeSet::new();
+        let mut consumed = Vec::new();
+        for att in attestations {
+            if att.domain.to_lowercase() != domain
+                || !att.caa_authorized
+                || !att.challenge_verified
+                || *att.spki_sha256 != *spki_sha256
+                || att.requester_account != Some(requester)
+                || !att.is_fresh_at(at_height)
+            {
+                continue;
+            }
+            let d = att.digest();
+            if used.contains_key(&d) {
+                continue;
+            }
+            if self
+                .dacme_attestor_pks
+                .get(&att.validator_id)
+                .is_some_and(|pk| att.verify(pk))
+                && ids.insert(att.validator_id)
+            {
+                consumed.push((d, att.expires_at_height));
+            }
+        }
+        (ids, consumed)
+    }
+
+    /// Validator IDs holding a valid, fresh, account-bound, unused, CAA-authorized,
+    /// challenge-verified `dACME` attestation for `domain` bound to `(spki_sha256, requester)`.
     pub fn dacme_attestors_for(
         &self,
         domain: &str,
         spki_sha256: &Hash256,
+        requester: AccountId,
+        at_height: u64,
         attestations: &[DAcmeReplicaAttestation],
     ) -> BTreeSet<NodeId> {
-        attestations
-            .iter()
-            .filter(|att| {
-                att.domain.to_lowercase() == domain
-                    && att.caa_authorized
-                    && att.challenge_verified
-                    && *att.spki_sha256 == *spki_sha256
-                    && self
-                        .dacme_attestor_pks
-                        .get(&att.validator_id)
-                        .is_some_and(|pk| att.verify(pk))
-            })
-            .map(|att| att.validator_id)
-            .collect()
+        self.collect_valid_dacme_attestations(
+            &self.used_dacme_attestations,
+            domain,
+            spki_sha256,
+            requester,
+            at_height,
+            attestations,
+        )
+        .0
     }
 
     /// Read-only affordability check for a gateway operation (`payer` prepaid `Gas`, or an EAB
@@ -3092,6 +3224,11 @@ impl QuantumTrustChain {
         }
         match sponsor {
             Some((sponsor_acct, sid)) => {
+                if sponsor_acct.is_system_reserved() {
+                    return Err(
+                        "ACCOUNT_ID_SYSTEM_RESERVED: sponsor account cannot be a system pool".into(),
+                    );
+                }
                 let sa = self
                     .accounts
                     .get(&sponsor_acct)
@@ -3113,6 +3250,11 @@ impl QuantumTrustChain {
                 Ok(())
             }
             None => {
+                if payer_account.is_system_reserved() {
+                    return Err(
+                        "ACCOUNT_ID_SYSTEM_RESERVED: payer account cannot be a system pool".into(),
+                    );
+                }
                 let pa = self
                     .accounts
                     .get(&payer_account)
@@ -3235,6 +3377,33 @@ impl QuantumTrustChain {
         out
     }
 
+    /// Applies a batch of gateway system operations atomically (rolling back ALL mutations and
+    /// journal entries on any error) WITHOUT sealing a dedicated block. Used by zero-Gas account
+    /// operations during same-slot bursts so unauthenticated traffic cannot advance `height` into
+    /// `BLOCK_RATE_LIMITED`; the journaled operations are sealed verbatim into the next block.
+    pub fn apply_system_ops_atomic(&mut self, ops: Vec<SystemOp>) -> Result<(), String> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let undo = LedgerUndo::capture(self);
+        for sys_op in ops {
+            if let Err(e) = self.apply_system_op(sys_op) {
+                undo.restore(self);
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when sealing a block now does not run ahead of the current wall-clock slot
+    /// (always `true` in manual-clock mode; in wall-clock mode, `slot(now) > self.height`).
+    pub fn can_seal_without_run_ahead(&self) -> bool {
+        match self.clock.slot_at(unix_now_ms()) {
+            None => true,
+            Some(slot) => slot > self.height,
+        }
+    }
+
     /// Settles a gateway fee in its own block (live: `replay = None`; replay: inputs from the
     /// recorded block).
     fn execute_fee_block(
@@ -3281,6 +3450,11 @@ impl QuantumTrustChain {
 
         let (gas_minted, gas_mint_burned_uqtn, sponsored, sponsor_id, billed_acct) =
             if let Some((sponsor_acct_id, sid)) = sponsor {
+                if sponsor_acct_id.is_system_reserved() {
+                    return Err(
+                        "ACCOUNT_ID_SYSTEM_RESERVED: sponsor account cannot be a system pool".into(),
+                    );
+                }
                 let sa = staged_accounts
                     .get_mut(&sponsor_acct_id)
                     .ok_or("unknown EAB sponsor account")?;
@@ -3334,6 +3508,11 @@ impl QuantumTrustChain {
                 }
                 (shortfall, burn_uqtn, true, Some(sid), sponsor_acct_id)
             } else {
+                if payer_account.is_system_reserved() && gas_cost > 0 {
+                    return Err(
+                        "ACCOUNT_ID_SYSTEM_RESERVED: payer account cannot be a system pool".into(),
+                    );
+                }
                 let pa = staged_accounts
                     .get_mut(&payer_account)
                     .ok_or("unknown payer account (fund via faucet, burn QTN for Gas, or attach EAB sponsor)")?;
@@ -3384,6 +3563,7 @@ impl QuantumTrustChain {
         self.total_liquid_and_locked_supply_uqtn = settlement.new_total_supply;
         self.cumulative_burned_uqtn = settlement.new_cum_burned;
         self.staking_rewards = staged_rewards;
+        self.used_dacme_attestations.retain(|_, exp| *exp >= new_height);
 
         let note = fee.note.clone();
         let blk = self.seal_block(
@@ -3471,6 +3651,11 @@ impl QuantumTrustChain {
             last_block_timestamp_ms: self.last_block_timestamp_ms,
             staking_rewards: self.staking_rewards.clone(),
             pending_system_ops: self.pending_system_ops.clone(),
+            used_dacme_attestations: self
+                .used_dacme_attestations
+                .iter()
+                .map(|(d, exp)| (ByteArray::new(*d), *exp))
+                .collect(),
         }
     }
 
@@ -3492,6 +3677,35 @@ impl QuantumTrustChain {
         for (_, r) in &snap.reserve_rate_votes {
             if *r < MIN_GAS_MINT_RATE_UQTN || *r > MAX_GAS_MINT_RATE_UQTN {
                 return Err("corrupt snapshot: reserve_rate_vote out of bounds".into());
+            }
+        }
+        let mut seen_accounts = BTreeSet::new();
+        for a in &snap.accounts {
+            if !seen_accounts.insert(a.account_id) {
+                return Err(format!(
+                    "corrupt snapshot: duplicate AccountId {}",
+                    a.account_id
+                ));
+            }
+            if a.credentials.iter().any(|(cid, cred)| cid != &cred.cred_id) {
+                return Err(format!(
+                    "corrupt snapshot: account {} has mismatched credential map key / cred_id",
+                    a.account_id
+                ));
+            }
+        }
+        for pool_id in [
+            self.validator_pool_account,
+            self.signer_pool_account,
+            self.archive_pool_account,
+            self.treasury_pool_account,
+            self.insurance_pool_account,
+        ] {
+            if !seen_accounts.contains(&pool_id) {
+                return Err(format!(
+                    "corrupt snapshot: missing required system pool account {}",
+                    pool_id
+                ));
             }
         }
         let summed_gas = snap
@@ -3516,7 +3730,10 @@ impl QuantumTrustChain {
         }
         // Reward pools must hold exactly the pending rewards plus the undistributed carry
         // (validated BEFORE any field is overwritten, so a corrupt snapshot leaves `self` intact).
-        let (pending_v, pending_s) = snap.staking_rewards.pending_totals();
+        let (pending_v, pending_s) = snap
+            .staking_rewards
+            .checked_pending_totals()
+            .ok_or("corrupt snapshot: pending staking reward sum overflow")?;
         let pool_balance = |id: AccountId| {
             snap.accounts
                 .iter()
@@ -3568,6 +3785,11 @@ impl QuantumTrustChain {
             .map(|(s, o)| (s.into_vec(), o))
             .collect();
         self.identity_registry = snap.identity_registry.into_iter().collect();
+        self.used_dacme_attestations = snap
+            .used_dacme_attestations
+            .into_iter()
+            .map(|(d, exp)| (d.into_array(), exp))
+            .collect();
         self.clock = ChainClock::from_genesis_ms(snap.clock_genesis_unix_ms);
         self.last_block_timestamp_ms = snap.last_block_timestamp_ms;
         self.staking_rewards = snap.staking_rewards;
@@ -3576,26 +3798,57 @@ impl QuantumTrustChain {
         self.next_call_id = snap.next_call_id;
         self.next_bundle_id = self.next_bundle_id.max(snap.next_bundle_id);
         self.last_block_header_hash = snap.last_block_header_hash.into_array();
+        // Drop any stale in-memory full blocks so subsequent `prev_block_hash` links cleanly to
+        // `self.last_block_header_hash` rather than an unrelated pre-restore chain head.
+        self.finalized_chain.clear();
         self.block_summaries = snap.block_summaries;
         self.completed_receipts = snap.completed_receipts.into_iter().collect();
         self.pending_syscalls = snap.pending_syscalls;
         Ok(())
     }
 
-    /// Slashes a misbehaving validator/signer account: 50% burned, 50% credited to the PKI Insurance Pool.
+    /// Slashes a misbehaving validator/signer account (50% burned, 50% to the PKI Insurance Pool)
+    /// and journals [`SystemOp::SlashValidator`] so the next block seals and replays it.
+    /// Draws from `locked_bond_uqtn` first and spills into `unbonding_uqtn` so pending unbonds
+    /// cannot evade slashing.
     pub fn slash_validator(
         &mut self,
         validator_account: AccountId,
         slash_uqtn: u64,
     ) -> Result<(u64, u64), String> {
+        let burned = slash_uqtn / 2;
+        let to_insurance = slash_uqtn - burned;
+        self.apply_system_op(SystemOp::SlashValidator {
+            account: validator_account,
+            slash_uqtn,
+        })?;
+        Ok((burned, to_insurance))
+    }
+
+    pub(crate) fn slash_validator_inner(
+        &mut self,
+        validator_account: AccountId,
+        slash_uqtn: u64,
+    ) -> Result<(u64, u64), String> {
+        if validator_account.is_system_reserved() {
+            return Err("ACCOUNT_ID_SYSTEM_RESERVED: cannot slash a system pool account".into());
+        }
         // Compute every new value with checked arithmetic first, then apply atomically.
-        let new_bond = self
+        let acct = self
             .accounts
             .get(&validator_account)
-            .ok_or("unknown validator account")?
+            .ok_or("unknown validator account")?;
+        let slashable = acct
             .locked_bond_uqtn
-            .checked_sub(slash_uqtn)
-            .ok_or("slash amount exceeds validator bonded stake")?;
+            .checked_add(acct.unbonding_uqtn)
+            .ok_or("slashable stake overflow")?;
+        if slash_uqtn > slashable {
+            return Err("slash amount exceeds validator bonded and unbonding stake".into());
+        }
+        let from_bond = acct.locked_bond_uqtn.min(slash_uqtn);
+        let from_unbonding = slash_uqtn - from_bond;
+        let new_bond = acct.locked_bond_uqtn - from_bond;
+        let new_unbonding = acct.unbonding_uqtn - from_unbonding;
         let burned = slash_uqtn / 2;
         let to_insurance = slash_uqtn - burned;
         let new_insurance = self
@@ -3619,6 +3872,7 @@ impl QuantumTrustChain {
             .ok_or("cumulative slash overflow")?;
         if let Some(a) = self.accounts.get_mut(&validator_account) {
             a.locked_bond_uqtn = new_bond;
+            a.unbonding_uqtn = new_unbonding;
         }
         if let Some(a) = self.accounts.get_mut(&self.insurance_pool_account) {
             a.liquid_uqtn = new_insurance;
@@ -3760,6 +4014,8 @@ impl QuantumTrustChain {
         let mut staged_smt = self.smt_ct.clone();
         let mut staged_cert_owners = self.cert_owners.clone();
         let mut staged_identities = self.identity_registry.clone();
+        let mut staged_used_dacme = self.used_dacme_attestations.clone();
+        staged_used_dacme.retain(|_, exp| *exp >= new_height);
         let mut staged_next_call_id = self.next_call_id;
         let mut staged_rewards = self.staking_rewards.clone();
         // Block time: stamped into revocation dates (never taken from transaction payloads).
@@ -4123,21 +4379,29 @@ impl QuantumTrustChain {
                         <Sha256 as sha2::Digest>::digest(encode_spki_ml_dsa_65(subject_pk)).into();
                     let mut common_set: Option<BTreeSet<NodeId>> = None;
                     let mut norm_sans = Vec::with_capacity(dns_sans.len());
+                    let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
                     for raw_dom in dns_sans {
                         let dom = raw_dom.to_lowercase();
                         if !is_safe_dns_name(&dom) {
                             return Err(format!("invalid DNS SAN '{}'", raw_dom));
                         }
-                        let valid_ids =
-                            self.dacme_attestors_for(&dom, &spki_sha256, dacme_attestations);
+                        let (valid_ids, used_pairs) = self.collect_valid_dacme_attestations(
+                            &staged_used_dacme,
+                            &dom,
+                            &spki_sha256,
+                            tx.sender,
+                            new_height,
+                            dacme_attestations,
+                        );
                         if valid_ids.len() < self.ica_transcript.threshold {
                             return Err(format!(
-                                "DACME_QUORUM_REQUIRED: domain '{}' has only {}/{} signed validator attestations",
+                                "DACME_QUORUM_REQUIRED: domain '{}' has only {}/{} fresh account-bound signed validator attestations",
                                 dom,
                                 valid_ids.len(),
                                 self.ica_transcript.threshold
                             ));
                         }
+                        consumed_for_tx.extend(used_pairs);
                         common_set = Some(match common_set {
                             None => valid_ids,
                             Some(prev) => prev.intersection(&valid_ids).copied().collect(),
@@ -4150,6 +4414,9 @@ impl QuantumTrustChain {
                     let overlap = common_set.unwrap_or_default();
                     if overlap.len() < self.ica_transcript.threshold {
                         return Err("DACME_QUORUM_REQUIRED: insufficient overlapping validator set".into());
+                    }
+                    for (d, exp) in consumed_for_tx {
+                        staged_used_dacme.insert(d, exp);
                     }
                     validated_x509_quorum = overlap
                         .into_iter()
@@ -4183,19 +4450,30 @@ impl QuantumTrustChain {
                         ));
                     }
                     let threshold = self.ica_transcript.threshold;
+                    let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
                     authorize_identity_claim(&staged_identities, identity_uri, tx.sender, |host| {
-                        let n = self
-                            .dacme_attestors_for(host, spki_sha256, dacme_attestations)
-                            .len();
-                        if n >= threshold {
+                        let (ids, used_pairs) = self.collect_valid_dacme_attestations(
+                            &staged_used_dacme,
+                            host,
+                            spki_sha256,
+                            tx.sender,
+                            new_height,
+                            dacme_attestations,
+                        );
+                        if ids.len() >= threshold {
+                            consumed_for_tx.extend(used_pairs);
                             Ok(())
                         } else {
                             Err(format!(
-                                "DACME_QUORUM_REQUIRED: {}/{} signed validator attestations",
-                                n, threshold
+                                "DACME_QUORUM_REQUIRED: {}/{} fresh account-bound signed validator attestations",
+                                ids.len(),
+                                threshold
                             ))
                         }
                     })?;
+                    for (d, exp) in consumed_for_tx {
+                        staged_used_dacme.insert(d, exp);
+                    }
                 }
             }
 
@@ -4573,19 +4851,24 @@ impl QuantumTrustChain {
                         smt_key,
                         new_height,
                     );
-                    staged_smt.upsert_record(
-                        smt_key,
-                        CtCertRecord {
-                            serial_bytes: ByteBuf::from(serial_be.clone()),
-                            subject_dn: identity_uri,
-                            spki_sha256,
-                            logged_at_height: new_height,
-                            updated_at_height: new_height,
-                            expires_at_height: new_height + validity_blocks,
-                            status: CertLifecycleStatus::Active,
-                        },
-                        new_height,
-                    );
+                    let expires_at_height = new_height
+                        .checked_add(validity_blocks)
+                        .ok_or("certificate expiry height overflow")?;
+                    staged_smt
+                        .try_upsert_record(
+                            smt_key,
+                            CtCertRecord {
+                                serial_bytes: ByteBuf::from(serial_be.clone()),
+                                subject_dn: identity_uri,
+                                spki_sha256,
+                                logged_at_height: new_height,
+                                updated_at_height: new_height,
+                                expires_at_height,
+                                status: CertLifecycleStatus::Active,
+                            },
+                            new_height,
+                        )
+                        .map_err(String::from)?;
                     staged_cert_owners.insert(serial_be, tx.sender);
                 }
                 SystemPrimitivePayload::RevokeCert {
@@ -4632,19 +4915,24 @@ impl QuantumTrustChain {
                             common_name.to_lowercase()
                         },
                     };
-                    staged_smt.upsert_record(
-                        smt_key,
-                        CtCertRecord {
-                            serial_bytes: ByteBuf::from(serial_be.clone()),
-                            subject_dn: subj_dn.display_dn(),
-                            spki_sha256: ByteArray::new(spki_sha256),
-                            logged_at_height: new_height,
-                            updated_at_height: new_height,
-                            expires_at_height: new_height + validity_blocks,
-                            status: CertLifecycleStatus::Active,
-                        },
-                        new_height,
-                    );
+                    let expires_at_height = new_height
+                        .checked_add(validity_blocks)
+                        .ok_or("certificate expiry height overflow")?;
+                    staged_smt
+                        .try_upsert_record(
+                            smt_key,
+                            CtCertRecord {
+                                serial_bytes: ByteBuf::from(serial_be.clone()),
+                                subject_dn: subj_dn.display_dn(),
+                                spki_sha256: ByteArray::new(spki_sha256),
+                                logged_at_height: new_height,
+                                updated_at_height: new_height,
+                                expires_at_height,
+                                status: CertLifecycleStatus::Active,
+                            },
+                            new_height,
+                        )
+                        .map_err(String::from)?;
                     staged_cert_owners.insert(serial_be.clone(), tx.sender);
                     let smt_proof = staged_smt.generate_proof(&smt_key);
                     let (_, _, not_before_utc, not_after_utc) =
@@ -4700,13 +4988,66 @@ impl QuantumTrustChain {
         // `receipts_root`) must answer exactly the queued calls, in order.
         let recorded_receipts = replay.map(|b| &b.delivered_receipts);
         if let Some(rec) = recorded_receipts {
-            if rec.len() != ready_syscalls.len()
-                || rec.iter().zip(&ready_syscalls).any(|(r, c)| r.call_id() != c.call_id())
-            {
+            if rec.len() != ready_syscalls.len() {
+                let expected_len = ready_syscalls.len();
                 self.pending_syscalls = ready_syscalls;
                 return Err(format!(
-                    "REPLAY_DIVERGED: block #{} receipts do not answer the queued syscalls",
-                    new_height
+                    "REPLAY_DIVERGED: block #{} receipt count {} != queued syscalls {}",
+                    new_height,
+                    rec.len(),
+                    expected_len
+                ));
+            }
+            let mut bad_call_id = None;
+            for (r, c) in rec.iter().zip(&ready_syscalls) {
+                let valid_match = r.call_id() == c.call_id()
+                    && r.completed_height() == new_height
+                    && match (r, c) {
+                        (
+                            ThresholdSyscallReceipt::SyscallFailed { caller_account, .. },
+                            call,
+                        ) => *caller_account == call.caller_account(),
+                        (
+                            ThresholdSyscallReceipt::VetKdDerived {
+                                enforced_scope: rs,
+                                identity: ri,
+                                ..
+                            },
+                            QueuedThresholdSyscall::VetKdDerive {
+                                enforced_scope: cs,
+                                identity: ci,
+                                ..
+                            },
+                        ) => rs == cs && ri == ci,
+                        (
+                            ThresholdSyscallReceipt::X509CertificateIssued {
+                                serial_hex,
+                                cert_der,
+                                ..
+                            },
+                            QueuedThresholdSyscall::ThresholdX509Sign { serial_be, .. },
+                        ) => {
+                            *serial_hex == hex::encode(serial_be)
+                                && verify_and_extract_x509_cert_serial_and_pk(
+                                    cert_der,
+                                    &self.ica_transcript.pk_bytes,
+                                )
+                                .is_ok_and(|(extracted_serial, _)| {
+                                    extracted_serial == serial_be.as_slice()
+                                })
+                        }
+                        _ => false,
+                    };
+                if !valid_match {
+                    bad_call_id = Some(c.call_id());
+                    break;
+                }
+            }
+            if let Some(cid) = bad_call_id {
+                self.pending_syscalls = ready_syscalls;
+                return Err(format!(
+                    "REPLAY_DIVERGED: block #{} receipt for call_id={} does not match queued syscall or fails signature verification",
+                    new_height, cid
                 ));
             }
         }
@@ -4779,8 +5120,28 @@ impl QuantumTrustChain {
                                 staged_total_gas_supply = sup;
                                 block_gas_refunded = br;
                                 refunded = refund;
+                                // Avoid letting refunded syscalls artificially inflate same-window
+                                // congestion demand at zero net Gas cost.
+                                if call.enqueued_height() / GAS_RATE_WINDOW_BLOCKS
+                                    == new_height / GAS_RATE_WINDOW_BLOCKS
+                                {
+                                    staged_gas_rate.window_gas_consumed = staged_gas_rate
+                                        .window_gas_consumed
+                                        .saturating_sub(refund);
+                                }
                             }
                         }
+                    }
+                    // Do not leave a ghost `Active` SMT-CT record when a `ThresholdX509Sign`
+                    // syscall fails in Stage 2 (mark `cessationOfOperation(5)` if still Active).
+                    if let QueuedThresholdSyscall::ThresholdX509Sign { serial_be, .. } = call {
+                        let smt_key = cert_smt_key(&self.ica_ski, serial_be);
+                        let _ = staged_smt.revoke_certificate_at(
+                            &smt_key,
+                            5,
+                            &block_time_utc,
+                            new_height,
+                        );
                     }
                     delivered_receipts.push(ThresholdSyscallReceipt::SyscallFailed {
                         call_id: call.call_id(),
@@ -4828,6 +5189,7 @@ impl QuantumTrustChain {
         self.smt_ct = staged_smt;
         self.cert_owners = staged_cert_owners;
         self.identity_registry = staged_identities;
+        self.used_dacme_attestations = staged_used_dacme;
         self.next_call_id = staged_next_call_id;
         self.gas_rate = staged_gas_rate;
         self.emission_ema = staged_ema;
@@ -4890,6 +5252,9 @@ impl QuantumTrustChain {
                     blk.height, self.height
                 ));
             }
+            self.clock
+                .check_height(self.height, blk.height, blk.timestamp_unix_ms)
+                .map_err(|e| format!("REPLAY_LINKAGE: {}", e))?;
             return Ok((blk.height, blk.timestamp_unix_ms, blk.block_entropy));
         }
         let now_ms = unix_now_ms();
@@ -4990,7 +5355,7 @@ struct LedgerUndo {
     identity_registry: IdentityRegistry,
     gas_rate: GasRateState,
     emission_ema: EmissionEmaState,
-    totals: [u64; 6],
+    totals: [u64; 7],
     journal_len: usize,
 }
 
@@ -5006,6 +5371,7 @@ impl LedgerUndo {
             totals: [
                 c.total_liquid_and_locked_supply_uqtn,
                 c.cumulative_burned_uqtn,
+                c.cumulative_slashed_uqtn,
                 c.total_gas_supply,
                 c.cumulative_gas_minted,
                 c.cumulative_gas_consumed,
@@ -5025,6 +5391,7 @@ impl LedgerUndo {
         [
             c.total_liquid_and_locked_supply_uqtn,
             c.cumulative_burned_uqtn,
+            c.cumulative_slashed_uqtn,
             c.total_gas_supply,
             c.cumulative_gas_minted,
             c.cumulative_gas_consumed,

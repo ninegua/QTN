@@ -9,6 +9,7 @@
 //! - Commits `expires_at_height` inside every `CtCertRecord` leaf.
 //! - Preserves each revoked certificate's original RFC 5280 `revocationDate` on CRL regeneration.
 
+use crate::account_id::AccountId;
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::dkg::{run_distributed_keygen, PqKeyTranscript, ReplicaState};
 use crate::mtc_cqrp::DEFAULT_LEAF_VALIDITY_BLOCKS;
@@ -46,6 +47,10 @@ pub const DEFAULT_PUBLIC_ICA_URL: &str = "https://pki.quantumtrust.network/ica.p
 
 const DACME_ATT_CTX: &[u8] = b"qtn-dacme-chain-attest-v3";
 
+/// Maximum validity window of a `dACME` validator attestation (`14,400` 2 s slots = 8 hours,
+/// aligned with the CA/B BR §3.2.2.8 CAA reuse limit).
+pub const DACME_ATTESTATION_MAX_TTL_BLOCKS: u64 = 14_400;
+
 /// Multi-vantage `dACME` domain validation attestation signed by validator `validator_id`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct DAcmeReplicaAttestation {
@@ -61,21 +66,102 @@ pub struct DAcmeReplicaAttestation {
     pub spki_sha256: ByteArray<32>,
     #[cbor(key = 6)]
     pub signature: ByteBuf,
+    /// Chain height at which the validator observed fresh domain control.
+    #[cbor(key = 7)]
+    #[serde(default)]
+    pub issued_at_height: u64,
+    /// Last chain height at which this attestation may be redeemed on-chain.
+    #[cbor(key = 8)]
+    #[serde(default)]
+    pub expires_at_height: u64,
+    /// On-chain account authorized to redeem this attestation (mandatory on `QuantumTrustChain`).
+    #[cbor(key = 9)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester_account: Option<AccountId>,
+    /// Unique per-request nonce preventing identical attestation digests across renewals.
+    #[cbor(key = 10)]
+    #[serde(default)]
+    pub nonce: u64,
 }
 
 impl DAcmeReplicaAttestation {
     pub fn canonical_message(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(96);
-        buf.extend_from_slice(b"QTN-DACME-CHAIN-V3|");
+        let mut buf = Vec::with_capacity(144);
+        buf.extend_from_slice(b"QTN-DACME-CHAIN-V4|");
         buf.extend_from_slice(&self.validator_id.to_be_bytes());
         buf.extend_from_slice(&(self.domain.len() as u32).to_be_bytes());
         buf.extend_from_slice(self.domain.as_bytes());
         buf.push(u8::from(self.caa_authorized));
         buf.push(u8::from(self.challenge_verified));
         buf.extend_from_slice(&*self.spki_sha256);
+        buf.extend_from_slice(&self.issued_at_height.to_be_bytes());
+        buf.extend_from_slice(&self.expires_at_height.to_be_bytes());
+        match self.requester_account {
+            Some(acct) => {
+                buf.push(1);
+                buf.extend_from_slice(acct.as_bytes());
+            }
+            None => buf.push(0),
+        }
+        buf.extend_from_slice(&self.nonce.to_be_bytes());
         buf
     }
 
+    /// Unique replay-protection digest (`SHA3-256("QTN-DACME-DIGEST-V4|" || canonical_message)`).
+    pub fn digest(&self) -> Hash256 {
+        let mut h = <sha3::Sha3_256 as sha3::Digest>::new();
+        sha3::Digest::update(&mut h, b"QTN-DACME-DIGEST-V4|");
+        sha3::Digest::update(&mut h, self.canonical_message());
+        sha3::Digest::finalize(h).into()
+    }
+
+    /// Returns `true` if the attestation's `[issued_at_height, expires_at_height]` window covers
+    /// `at_height` and stays within [`DACME_ATTESTATION_MAX_TTL_BLOCKS`].
+    pub fn is_fresh_at(&self, at_height: u64) -> bool {
+        self.issued_at_height <= at_height
+            && at_height <= self.expires_at_height
+            && self.expires_at_height.saturating_sub(self.issued_at_height)
+                <= DACME_ATTESTATION_MAX_TTL_BLOCKS
+    }
+
+    /// Signs a fresh, account-bound, single-use `dACME` attestation for on-chain redemption.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_bound(
+        validator_id: NodeId,
+        domain: String,
+        caa_authorized: bool,
+        challenge_verified: bool,
+        spki_sha256: Hash256,
+        requester_account: AccountId,
+        issued_at_height: u64,
+        expires_at_height: u64,
+        nonce: u64,
+        validator_sk: &ml_dsa_65::PrivateKey,
+    ) -> Self {
+        let mut att = Self {
+            validator_id,
+            domain: domain.to_lowercase(),
+            caa_authorized,
+            challenge_verified,
+            spki_sha256: ByteArray::new(spki_sha256),
+            signature: ByteBuf::new(),
+            issued_at_height,
+            expires_at_height,
+            requester_account: Some(requester_account),
+            nonce,
+        };
+        let msg = att.canonical_message();
+        att.signature = ByteBuf::from(
+            validator_sk
+                .try_sign(&msg, DACME_ATT_CTX)
+                .expect("ML-DSA-65 dACME sign")
+                .to_vec(),
+        );
+        att
+    }
+
+    /// Signs an account-unbound attestation for standalone `QuantumTrustPkiBlockchain` checks
+    /// (`QuantumTrustChain` requires [`Self::sign_bound`] with an explicit requester account).
     pub fn sign_new(
         validator_id: NodeId,
         domain: String,
@@ -91,6 +177,10 @@ impl DAcmeReplicaAttestation {
             challenge_verified,
             spki_sha256: ByteArray::new(spki_sha256),
             signature: ByteBuf::new(),
+            issued_at_height: 0,
+            expires_at_height: DACME_ATTESTATION_MAX_TTL_BLOCKS,
+            requester_account: None,
+            nonce: 0,
         };
         let msg = att.canonical_message();
         att.signature = ByteBuf::from(
@@ -587,6 +677,7 @@ impl QuantumTrustPkiBlockchain {
                         && att.caa_authorized
                         && att.challenge_verified
                         && att.spki_sha256 == spki_sha256
+                        && att.is_fresh_at(self.height.saturating_add(1))
                         && self
                             .ica_apac
                             .validator_auth_pks
@@ -732,6 +823,9 @@ impl QuantumTrustPkiBlockchain {
 
         let mut revoked_entries = Vec::new();
         for (key, rec) in &self.smt_ct.records {
+            if *key != cert_smt_key(&self.ica_apac.ski, &rec.serial_bytes) {
+                continue;
+            }
             if let CertLifecycleStatus::Revoked { reason_code: rc } = rec.status {
                 let orig_date = self
                     .smt_ct

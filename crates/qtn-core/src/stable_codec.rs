@@ -1329,6 +1329,10 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 27)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_system_ops: Vec<SystemOp>,
+    /// Consumed on-chain `dACME` attestation digests (`digest -> expires_at_height`, pruned on expiry).
+    #[cbor(key = 28)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub used_dacme_attestations: BTreeMap<ByteArray<32>, u64>,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1379,6 +1383,7 @@ impl StableCodec for ChainLedgerSnapshot {
             last_block_timestamp_ms: self.last_block_timestamp_ms,
             staking_rewards: self.staking_rewards.clone(),
             pending_system_ops: self.pending_system_ops.clone(),
+            used_dacme_attestations: self.used_dacme_attestations.iter().cloned().collect(),
         })
     }
 
@@ -1427,6 +1432,7 @@ impl StableCodec for ChainLedgerSnapshot {
             last_block_timestamp_ms: repr.last_block_timestamp_ms,
             staking_rewards: repr.staking_rewards,
             pending_system_ops: repr.pending_system_ops,
+            used_dacme_attestations: repr.used_dacme_attestations.into_iter().collect(),
         })
     }
 }
@@ -1598,6 +1604,14 @@ pub struct GatewaySnapshotRepr {
     pub cert_ari_meta: Vec<CertAriMetaRepr>,
     #[cbor(key = 19)]
     pub chain_snapshot: ChainLedgerSnapshotRepr,
+    /// Last issued CRL number (RFC 5280 §5.2.3 strict monotonicity across restarts/clock steps).
+    #[cbor(key = 20)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub last_crl_number: u64,
+    /// `thisUpdate` (UNIX s) of `latest_crl_der`, avoiding redundant re-signs across restarts.
+    #[cbor(key = 21)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub crl_this_update_unix: u64,
 }
 
 fn encode_chall_kind(kind: &str) -> Result<u8, String> {
@@ -1750,6 +1764,8 @@ impl StableCodec for GatewayPersistentSnapshot {
             cert_id_to_account: self.cert_id_to_account.iter().cloned().collect(),
             cert_ari_meta,
             chain_snapshot: self.chain_snapshot.to_repr()?,
+            last_crl_number: self.last_crl_number,
+            crl_this_update_unix: self.crl_this_update_unix,
         })
     }
 
@@ -1877,6 +1893,8 @@ impl StableCodec for GatewayPersistentSnapshot {
             cert_id_to_account: repr.cert_id_to_account.into_iter().collect(),
             cert_ari_meta,
             chain_snapshot: ChainLedgerSnapshot::from_repr(repr.chain_snapshot)?,
+            last_crl_number: repr.last_crl_number,
+            crl_this_update_unix: repr.crl_this_update_unix,
         })
     }
 }

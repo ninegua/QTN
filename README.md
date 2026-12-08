@@ -66,7 +66,7 @@ qtn/
 │   │       ├── merkle.rs               # V7 accounts Merkle tree & inclusion proofs
 │   │       ├── light_client.rs         # Account-proof verifier (leaf -> root -> finality signature)
 │   │       ├── identity.rs             # On-chain identity registry rules (DNS / account / opaque URIs)
-│   │       ├── lib.rs                  # Library exports & 45 crypto/security/tokenomics/replay tests
+│   │       ├── lib.rs                  # Library exports & unit tests (48 workspace tests)
 │   │       └── main.rs                 # v0.5.0 simulation, artifact exporter & configurable node daemon
 │   └── qtn-cli/                        # Standalone CLI crate (`qtn-cli` binary)
 │       ├── Cargo.toml
@@ -89,7 +89,7 @@ qtn/
 ## Quick Start & Verification
 
 ```bash
-# 1. Run all 45 unit, security regression, replay, fuzz, DNS-01 & persistence tests
+# 1. Run all 48 unit, security regression, replay, fuzz, DNS-01 & persistence tests
 cargo test --release --workspace --all-targets
 
 # 2. Build both workspace binaries (`qtn-core` node & `qtn-cli` user CLI)

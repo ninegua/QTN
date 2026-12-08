@@ -331,6 +331,25 @@ impl SparseMerklePkiTree {
         cur_hash
     }
 
+    /// Inserts or updates a record while refusing to overwrite an already-revoked entry back to
+    /// `Active` (revocation is strictly monotonic once committed).
+    pub fn try_upsert_record(
+        &mut self,
+        key: Hash256,
+        record: CtCertRecord,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
+        if matches!(
+            self.records.get(&key).map(|r| &r.status),
+            Some(CertLifecycleStatus::Revoked { .. })
+        ) {
+            return Err("SMT_RECORD_ALREADY_REVOKED: cannot overwrite a revoked certificate record");
+        }
+        Ok(self.upsert_record(key, record, new_height))
+    }
+
+    /// Revokes a subscriber certificate record using only CA/B BR §7.2.2 subscriber reason codes
+    /// (`{0, 1, 3, 4, 5, 9}`).
     pub fn revoke_certificate_at(
         &mut self,
         key: &Hash256,
@@ -341,6 +360,32 @@ impl SparseMerklePkiTree {
         if !crate::x509::SUBSCRIBER_REVOCATION_REASONS.contains(&reason_code) {
             return Err("INVALID_REVOCATION_REASON: allowed reasonCodes are 0, 1, 3, 4, 5, 9");
         }
+        self.revoke_record_unchecked_reason(key, reason_code, revocation_utc, new_height)
+    }
+
+    /// Revokes a CA certificate record, permitting RFC 5280 CA reason codes including
+    /// `cACompromise(2)` and `aACompromise(10)` in addition to subscriber reasons.
+    pub fn revoke_ca_certificate_at(
+        &mut self,
+        key: &Hash256,
+        reason_code: u8,
+        revocation_utc: &str,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
+        const CA_REVOCATION_REASONS: [u8; 8] = [0, 1, 2, 3, 4, 5, 9, 10];
+        if !CA_REVOCATION_REASONS.contains(&reason_code) {
+            return Err("INVALID_CA_REVOCATION_REASON: allowed CA reasonCodes are 0, 1, 2, 3, 4, 5, 9, 10");
+        }
+        self.revoke_record_unchecked_reason(key, reason_code, revocation_utc, new_height)
+    }
+
+    fn revoke_record_unchecked_reason(
+        &mut self,
+        key: &Hash256,
+        reason_code: u8,
+        revocation_utc: &str,
+        new_height: u64,
+    ) -> Result<Hash256, &'static str> {
         if crate::time_util::parse_x509_time(revocation_utc).is_none() {
             return Err("INVALID_REVOCATION_TIME: expected an RFC 5280 UTCTime/GeneralizedTime");
         }

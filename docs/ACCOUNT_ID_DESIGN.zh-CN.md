@@ -219,7 +219,7 @@ flowchart LR
     ID["AccountId\n16B / u128 / 22 字符 Base64URL"]
     L1["AccountState（链上唯一事实来源）\ncredentials + pq_lock + key_epoch + tx_nonce\n余额 / 质押 / 解押 / gas (minted+received) / 守护者"]
     ACME["AcmeAccountMeta（网关协议视图）\nactive_cred_id / thumbprint\ncontacts（链下 PII） / status / sponsor_id"]
-    OWN["全系统归属索引（value = AccountId）\nchain.cert_owners · cert_id_to_account\niccsa_uri_owners · orders · authzs"]
+    OWN["全系统归属索引（value = AccountId）\nchain.cert_owners · chain.identity_registry\ncert_id_to_account · orders · authzs"]
 
     ID --> L1
     ID --> ACME
@@ -256,7 +256,7 @@ flowchart LR
   - `GET /chain/account/{22-b64url}`
   - `POST /acme/acct/{22-b64url}` 与 `POST /acme/acct/{22-b64url}/orders`
   - ACME `kid`：`{base_url}/acme/acct/{22-b64url}`
-- **证书与 URI 归属**：`chain.cert_owners`（`serial_be -> AccountId`）、`cert_id_to_account`、`iccsa_uri_owners`、`AcmeOrder.account_id` 与 `AcmeAuthz.account_id` 全部直接存储 `AccountId`。
+- **证书与 URI 归属**：`chain.cert_owners`（`serial_be -> AccountId`）、`chain.identity_registry`（`identity_uri -> IdentityRegistration`）、`cert_id_to_account`、`AcmeOrder.account_id` 与 `AcmeAuthz.account_id` 全部直接存储 `AccountId`。
 - **`PQ-vetKD` 身份绑定**：链上 `CallAppVaultDerive` 与网关 `POST /pki/vetkd/derive` 统一绑定完整 128-bit 标识：`"{22-char-b64url}:{identity_suffix}"`。
 - **Web2 EAB Sponsor**：Sponsor 为标准注册用户账户（`AccountId > u32::MAX`），通过 `kid -> AccountId` 映射（可显式配置，或在 Devnet 创世时由 `derive_account_id(ML-DSA-65, pk, 0)` 生成）。
 

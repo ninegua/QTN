@@ -2,7 +2,8 @@
 //! bit-packing, high/low bit decomposition, full-rank matrix expansion, and
 //! constant-time / zeroize utility helpers.
 
-use rand::{RngExt, SeedableRng};
+use rand::rngs::SysRng;
+use rand::{SeedableRng, TryRng};
 use rand_chacha::ChaCha20Rng;
 use shake::{ExtendableOutput, Shake128, Shake256, Update, XofReader};
 use zeroize::Zeroize;
@@ -24,10 +25,18 @@ pub const SIG_BYTES: usize = 3309;
 pub const W1_BYTES: usize = 768; // 6 * 128 bytes (4 bits per coeff)
 pub const CTILDE_BYTES: usize = 48;
 
+/// Reads 32 bytes directly from the OS kernel CSPRNG (`SysRng` / `getrandom`), bypassing
+/// user-space `ThreadRng` buffers so fork / VM snapshot clones cannot reuse buffered entropy.
+fn fill_os_entropy(dst: &mut [u8; 32]) {
+    SysRng
+        .try_fill_bytes(dst)
+        .expect("OS CSPRNG (SysRng) failure");
+}
+
 /// Seeds a fresh `ChaCha20Rng` from the operating system CSPRNG (`getrandom`).
 pub fn os_seeded_rng() -> ChaCha20Rng {
     let mut seed = [0u8; 32];
-    rand::rng().fill(&mut seed);
+    fill_os_entropy(&mut seed);
     let rng = ChaCha20Rng::from_seed(seed);
     seed.zeroize();
     rng
@@ -77,7 +86,7 @@ pub fn hedged_rng(label: &str, secret: &[u8]) -> ChaCha20Rng {
     use std::sync::atomic::Ordering;
     use std::time::{SystemTime, UNIX_EPOCH};
     let mut os_entropy = [0u8; 32];
-    rand::rng().fill(&mut os_entropy);
+    fill_os_entropy(&mut os_entropy);
     let counter = HEDGED_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)

@@ -90,6 +90,9 @@ pub fn verify_account_proof_json(
             ));
         }
     }
+    if account.credentials.iter().any(|(cid, cred)| cid != &cred.cred_id) {
+        return Err("ACCOUNT_PROOF_INVALID: credential map key does not match cred_id".into());
+    }
     let state_hash = account.canonical_hash();
     if !ct_eq_bytes(&state_hash, &hash_field(bundle, "accountStateHashHex")?) {
         return Err("ACCOUNT_PROOF_INVALID: account CBOR does not hash to accountStateHashHex".into());
@@ -115,9 +118,10 @@ pub fn verify_account_proof_json(
         hash_field(blk, "pendingSyscallsRootHex")?,
         hash_field(blk, "receiptsRootHex")?,
     );
-    let (system_ops_root, block_entropy) = (
+    let (system_ops_root, block_entropy, accounting_root) = (
         hash_field(blk, "systemOpsRootHex")?,
         hash_field(blk, "blockEntropyHex")?,
+        hash_field(blk, "accountingRootHex")?,
     );
     let state_root = FinalizedPublicBlock::compute_state_root(&StateRootInputs {
         chain_id: &chain_id,
@@ -139,6 +143,7 @@ pub fn verify_account_proof_json(
         emission_slots: u64_field(blk, "emissionSlots")?,
         system_ops_root: &system_ops_root,
         block_entropy: &block_entropy,
+        accounting_root: &accounting_root,
     });
     if !ct_eq_bytes(&state_root, &hash_field(blk, "blockStateRootHex")?) {
         return Err("ACCOUNT_PROOF_INVALID: block fields do not recompute blockStateRootHex".into());

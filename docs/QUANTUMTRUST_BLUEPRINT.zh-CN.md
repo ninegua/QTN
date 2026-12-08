@@ -176,7 +176,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 | 子系统 | 环与模数 | 维数 `N` | 密钥 / 噪声分布 | Dealer 数 | 经典 / 量子安全估算 | 实现状态与边界说明 |
 | :--- | :--- | :---: | :--- | :---: | :--- | :--- |
 | **门限 `ML-DSA-65`**（`dkg`/`stash`/`signer`） | `q = 8,380,417`（23-bit NTT） | `K=6, L=5`（`1280`） | 精确 `U[-4, 4]`（`σ = 2.58`） | `f + 1`（`5` 或 `6`） | **~182b / ~165b** MLWE（FIPS 204 L3） | `6 × 6` 满秩盲化（无左核泄露）；原始 `w` 不离开预处理边界；nonce 对冲派生。DKG 与截断由**进程内可信发牌方**完成（§3.1）。 |
-| **快速 BFT 平面**（`fast_plane.rs`） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K=L=10`（`2560`） | 精确 `U[-4, 4]`，噪声淹没界 `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | 较 v0.2.1（~41b 经典）大幅加固；Round-1 承诺集绑定与 `(purpose, height, view_round, signer_set)` 域隔离。单 nonce 结构、无 FROST binding factor：对 ROS/Wagner 攻击的抵抗性未经证明，部分签名无法单独验证。 |
+| **快速 BFT 平面**（`fast_plane.rs`） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K=L=10`（`2560`） | 精确 `U[-4, 4]`，噪声淹没界 `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | 较 v0.2.1（~41b 经典）大幅加固；Round-1 承诺集绑定与 `(purpose, height, view_round, signer_set, state_root, round1_commit_digest)` 成对掩码域隔离。单 nonce 结构、无 FROST binding factor：对 ROS/Wagner 攻击的抵抗性未经证明，部分签名无法单独验证。 |
 | **ZK 绑定 `PQ-vetKD`**（`pq_vetkd.rs`） | `Q_C = 2^52 - 4095`（52-bit NTT） | `K_IBE = 10`（`2560`） | 主密钥 `U[-4,4]`，密文 `U[-3,3]`，噪声淹没界 `2^45` | `f + 1 = 5` | **~144b / ~130b** MLWE · `257-bit` 标签（`128.5b` 生日） | **实验性。** 副本端强制校验 Fiat-Shamir 证明，但该证明是“松弛”的（验证界 `2^20`，诚实见证 `‖r‖∞ ≤ 3`）：每把密钥派生次数上限 `2^20`，正式的噪声淹没/查询次数分析仍待完成。注：当前为密文绑定型门限 KEM；可复用身份私钥需第二阶段 MP12 陷门采样（Amber/BCHK+，ePrint 2026/021）。 |
 | **Passkey 认证（`cose2`）** | `COSE -7`（`ES256` P-256）+ `COSE -49`（`ML-DSA-65`，**RFC 9964**） | — | OS CSPRNG | — | 真实 NIST P-256（经典）+ FIPS 204 L3（后量子） | `pq_lock` 开启后永久禁止 `COSE -7` 执行**一切**状态修改交易。ML-DSA 签名使用上下文 `webauthn-cose-49-mldsa65-rfc9964`（与通用 COSE ML-DSA 验证器的互通性待确认）；暂不接受 WebAuthn 断言（§2.3）。 |
 
@@ -201,10 +201,10 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 
 ### 4.1 区块、轻客户端与确定性重放（`V7`）
 
-- **状态根**（`QTN-BLOCK-STATE-ROOT-V7|`）：链 ID、高度、出块时间、父哈希、SMT-CT 根、账户根、辅助根、交易 / 待执行系统调用 / 回执根、总供应量、累计销毁、Gas 总量、铸造与保留汇率、退还 Gas、排放槽位数、系统操作根与出块熵。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots` 等于高度差、退还量等于 `SyscallFailed` 回执之和，以及交易 / 系统操作根与区块体一致。
-- **账户树**：以 `(AccountId, 账户规范哈希)` 为叶子的二叉 SHA3-256 Merkle 树（`QTN-ACCT-LEAF-V7|`、`QTN-ACCT-NODE-V7|`），提供 `O(log n)` 包含证明。**辅助根**（`QTN-AUX-ROOT-V7|`）：委托、保留汇率投票、证书归属、身份注册表、Gas 控制器 / EMA / 奖励账本的规范 CBOR、系统调用计数器与时钟创世时间。
+- **状态根**（`QTN-BLOCK-STATE-ROOT-V7|`）：链 ID、高度、出块时间、父哈希、SMT-CT 根、账户根、辅助根、交易 / 待执行系统调用 / 回执根、总供应量、累计销毁、Gas 总量、铸造与保留汇率、退还 Gas、排放槽位数、系统操作根、出块熵与单块账务根（`QTN-BLOCK-ACCOUNTING-V7|`，承诺 `pos_seal`、`tx_count`、单块铸造/消耗 Gas、销毁明细与五池分配）。轻客户端还会检查高度严格递增、时间戳单调、`emission_slots = clamp(高度差, 1, 1_800)`（1 小时上限）、退还量等于 `SyscallFailed` 回执之和，以及交易 / 系统操作根与区块体一致。
+- **账户树**：以 `(AccountId, 账户规范哈希)` 为叶子的二叉 SHA3-256 Merkle 树（`QTN-ACCT-LEAF-V7|`、`QTN-ACCT-NODE-V7|`），提供 `O(log n)` 包含证明。**辅助根**（`QTN-AUX-ROOT-V7|`）：委托、保留汇率投票、证书归属、身份注册表、Gas 控制器 / EMA / 奖励账本的规范 CBOR、系统调用计数器、时钟创世时间、累计罚没额、SMT-CT 吊销时间戳与已消费 `dACME` 证明摘要。
 - **轻客户端**：`GET /chain/account/{id}/proof` 返回账户 CBOR、Merkle 路径、最新区块头字段及其 `BlockFinality` 签名；`qtn-cli verify account-proof --consensus-pk-digest <hex>` 依次校验叶子 → 账户根 → 状态根 → 签名。未钉住共识公钥摘要时属于首次使用信任（TOFU）。
-- **不再有块外状态变更**：非用户签名的网关动作——devnet 水龙头、ACME 开户与欢迎燃烧、EAB 赞助账户初始化、SMT-CT 记录、证书归属、身份绑定、吊销、ACME `keyChange`——都是带类型的 `SystemOp`，先记入日志再写入下一个区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
+- **不再有块外状态变更**：非用户签名的网关动作——devnet 水龙头、ACME 开户与欢迎销毁、EAB 赞助账户初始化、SMT-CT 记录、证书归属、身份绑定、吊销、ACME `keyChange` 与验证者罚没——都是带类型的 `SystemOp`，先记入日志再写入下一个区块（`system_ops_root`）；网关手续费与其操作在同一区块中原子结算。
 - **重放**：区块携带完整交易、系统操作、网关手续费与出块熵；`QuantumTrustChain::replay_block` 以记录的高度、时间戳、熵与系统调用回执从父状态重新执行区块，并要求结果与记录完全一致。限制：重放方需要相同的创世配置（CA 身份、证明者公钥）；完整区块体只保留最近 128 个（摘要保留 65,536 个），尚无区块体导出/归档格式；系统操作由运营方授权，而非用户签名。
 
 ---

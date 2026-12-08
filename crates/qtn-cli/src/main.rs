@@ -447,6 +447,27 @@ fn get_opt(args: &[String], flag: &str) -> Option<String> {
     None
 }
 
+/// Strict variant of [`get_opt`]: fails when `flag` is given at the end of `argv` without a
+/// value, so security flags such as `--consensus-pk-digest` can never silently downgrade to `None`.
+fn get_opt_checked(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    let eq_prefix = format!("{}=", flag);
+    for i in 0..args.len() {
+        if let Some(val) = args[i].strip_prefix(&eq_prefix) {
+            if val.is_empty() {
+                return Err(format!("flag '{}' requires a non-empty value", flag));
+            }
+            return Ok(Some(val.to_string()));
+        }
+        if args[i] == flag {
+            return match args.get(i + 1) {
+                Some(next) => Ok(Some(next.clone())),
+                None => Err(format!("flag '{}' requires a value", flag)),
+            };
+        }
+    }
+    Ok(None)
+}
+
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
@@ -1335,8 +1356,10 @@ fn run() -> Result<(), String> {
                             serde_json::from_slice(&r.body).map_err(|e| e.to_string())?
                         }
                     };
-                    let expected = get_opt(&args, "--id").map(|i| parse_account_id(&i)).transpose()?;
-                    let pin: Option<[u8; 32]> = get_opt(&args, "--consensus-pk-digest")
+                    let expected = get_opt_checked(&args, "--id")?
+                        .map(|i| parse_account_id(&i))
+                        .transpose()?;
+                    let pin: Option<[u8; 32]> = get_opt_checked(&args, "--consensus-pk-digest")?
                         .map(|h| {
                             hex::decode(h.trim())
                                 .ok()

@@ -219,7 +219,7 @@ flowchart LR
     ID["AccountId\n16B / u128 / 22-char Base64URL"]
     L1["AccountState (On-Chain Source of Truth)\ncredentials + pq_lock + key_epoch + tx_nonce\nbalances / stake / unbonding / gas (minted+received) / guardian"]
     ACME["AcmeAccountMeta (Gateway Protocol View)\nactive_cred_id / thumbprint\ncontacts (off-chain PII) / status / sponsor_id"]
-    OWN["Ownership Indexes (value = AccountId)\nchain.cert_owners · cert_id_to_account\niccsa_uri_owners · orders · authzs"]
+    OWN["Ownership Indexes (value = AccountId)\nchain.cert_owners · chain.identity_registry\ncert_id_to_account · orders · authzs"]
 
     ID --> L1
     ID --> ACME
@@ -256,7 +256,7 @@ Because ACME JWS verification reads `credentials[active_cred_id]` and `pq_lock` 
   - `GET /chain/account/{22-b64url}`
   - `POST /acme/acct/{22-b64url}` and `POST /acme/acct/{22-b64url}/orders`
   - ACME `kid`: `{base_url}/acme/acct/{22-b64url}`
-- **Certificate & URI ownership**: `chain.cert_owners` (`serial_be -> AccountId`), `cert_id_to_account`, `iccsa_uri_owners`, `AcmeOrder.account_id`, and `AcmeAuthz.account_id` all store `AccountId` directly.
+- **Certificate & URI ownership**: `chain.cert_owners` (`serial_be -> AccountId`), `chain.identity_registry` (`identity_uri -> IdentityRegistration`), `cert_id_to_account`, `AcmeOrder.account_id`, and `AcmeAuthz.account_id` all store `AccountId` directly.
 - **`PQ-vetKD` identity binding**: Both on-chain `CallAppVaultDerive` and gateway `POST /pki/vetkd/derive` bind the full 128-bit `AccountId`: `"{22-char-b64url}:{identity_suffix}"`.
 - **Web2 EAB Sponsors**: Sponsors are standard registered user accounts (`AccountId > u32::MAX`) mapped from EAB `kid -> AccountId` (configured explicitly or derived via `derive_account_id(ML-DSA-65, pk, 0)` on devnet genesis).
 
