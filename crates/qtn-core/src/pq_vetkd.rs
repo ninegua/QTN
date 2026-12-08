@@ -144,6 +144,15 @@ pub struct PqTransportPublicKey {
     pub b_tpk: Vec<WirePoly64>,
 }
 
+impl PqTransportPublicKey {
+    /// Structural validation: exactly `K_IBE` polynomials of 256 canonical `[0, Q_C)` coefficients.
+    /// Every replica runs the same parser before deriving, so the chain MUST reject anything this
+    /// rejects before queueing a derivation (otherwise a malformed `tpk` fails post-finality).
+    pub fn validate(&self) -> Result<(), String> {
+        wire_vec_to_array(&self.b_tpk, "tpk.b_tpk").map(|_| ())
+    }
+}
+
 pub struct PqTransportSecretKey {
     pub s_tpk: [Poly64; K_IBE],
 }

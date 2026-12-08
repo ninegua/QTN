@@ -33,6 +33,72 @@ pub fn os_seeded_rng() -> ChaCha20Rng {
     rng
 }
 
+fn absorb_len_prefixed(h: &mut Shake256, bytes: &[u8]) {
+    h.update(&(bytes.len() as u64).to_be_bytes());
+    h.update(bytes);
+}
+
+/// Derives an independent, domain-separated 32-byte sub-seed from a long-term master seed:
+/// `SHAKE256("QTN-GENESIS-SUBSEED-V1|" || len(label) || label || master)`.
+///
+/// Every deterministic genesis key component (Root/ICA DKG, mirror witnesses, fast-plane BFT keys,
+/// `PQ-vetKD` DKG, coordinator identity, sponsor keys, MAC keys) consumes its OWN sub-seed, so the
+/// key material of one component never depends on how many RNG words another component consumed
+/// (e.g. rejection-sampling retries inside a signing ceremony).
+pub fn derive_subseed(master: &[u8; 32], label: &str) -> [u8; 32] {
+    let mut h = Shake256::default();
+    h.update(b"QTN-GENESIS-SUBSEED-V1|");
+    absorb_len_prefixed(&mut h, label.as_bytes());
+    h.update(master);
+    let mut out = [0u8; 32];
+    h.finalize_xof().read(&mut out);
+    out
+}
+
+/// Deterministic `ChaCha20Rng` seeded from [`derive_subseed`] (for key generation ONLY — never
+/// use a deterministic stream for signing nonces; see [`hedged_rng`]).
+pub fn subseed_rng(master: &[u8; 32], label: &str) -> ChaCha20Rng {
+    let mut seed = derive_subseed(master, label);
+    let rng = ChaCha20Rng::from_seed(seed);
+    seed.zeroize();
+    rng
+}
+
+static HEDGED_RNG_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Hedged nonce RNG for every signing / pre-signature ceremony:
+/// `SHAKE256("QTN-HEDGED-NONCE-RNG-V1|" || label || secret || 32 B fresh OS entropy ||
+/// process-wide counter || wall-clock nanos || pid)`.
+///
+/// Mixing fresh OS randomness guarantees that replaying a deterministic genesis seed (e.g. a
+/// restart with `devnet_keys.cbor` but without `state.cbor`) can NEVER reproduce a previously used
+/// nonce, while the long-term `secret` keeps nonces unpredictable even if the OS RNG is weak.
+pub fn hedged_rng(label: &str, secret: &[u8]) -> ChaCha20Rng {
+    use std::sync::atomic::Ordering;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let mut os_entropy = [0u8; 32];
+    rand::rng().fill(&mut os_entropy);
+    let counter = HEDGED_RNG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut h = Shake256::default();
+    h.update(b"QTN-HEDGED-NONCE-RNG-V1|");
+    absorb_len_prefixed(&mut h, label.as_bytes());
+    absorb_len_prefixed(&mut h, secret);
+    h.update(&os_entropy);
+    h.update(&counter.to_be_bytes());
+    h.update(&nanos.to_be_bytes());
+    h.update(&std::process::id().to_be_bytes());
+    let mut seed = [0u8; 32];
+    h.finalize_xof().read(&mut seed);
+    os_entropy.zeroize();
+    let rng = ChaCha20Rng::from_seed(seed);
+    seed.zeroize();
+    rng
+}
+
 /// Constant-time byte-slice equality comparison.
 #[inline]
 pub fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {

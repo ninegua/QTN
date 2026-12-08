@@ -51,6 +51,11 @@ use std::thread;
 use std::time::Duration;
 use zeroize::Zeroize;
 
+/// Gateway-originated `PQ-vetKD` session IDs live in the upper half of the `u64` space
+/// (`GATEWAY_VETKD_SESSION_NAMESPACE | n`), on-chain syscall `call_id`s in the lower half, so the
+/// replicas' shared session tombstone set can never see a cross-origin collision.
+pub const GATEWAY_VETKD_SESSION_NAMESPACE: u64 = 1u64 << 63;
+
 const RPC_AUTH_CTX: &[u8] = b"qtn-p2p-rpc-auth-v3";
 const VETKD_SHARE_SIG_CTX: &[u8] = b"qtn-vetkd-share-auth-v3";
 const MAX_RPC_FRAME_BYTES: usize = 32 * 1024 * 1024;

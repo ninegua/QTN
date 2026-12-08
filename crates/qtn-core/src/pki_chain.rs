@@ -9,11 +9,12 @@
 //! - Commits `expires_at_height` inside every `CtCertRecord` leaf.
 //! - Preserves each revoked certificate's original RFC 5280 `revocationDate` on CRL regeneration.
 
+use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::dkg::{run_distributed_keygen, PqKeyTranscript, ReplicaState};
 use crate::mtc_cqrp::DEFAULT_LEAF_VALIDITY_BLOCKS;
-use crate::ring::{PK_BYTES, SIG_BYTES};
-use crate::shamir::NodeId;
-use crate::signer::{aggregate_bundle_and_finalize, replica_create_sig_share_bundle};
+use crate::ring::{hedged_rng, subseed_rng, PK_BYTES, SIG_BYTES};
+use crate::shamir::{validate_signer_set, NodeId};
+use crate::signer::{aggregate_bundle_and_finalize, replica_create_sig_share_bundle, ThresholdSignError};
 use crate::smt_ct::{
     cert_smt_key, CertLifecycleStatus, CompressedSmtProof, CtCertRecord, Hash256,
     SparseMerklePkiTree,
@@ -35,6 +36,7 @@ use serde::{Deserialize, Serialize};
 use serde_bytes::{ByteArray, ByteBuf};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use zeroize::Zeroize;
 
 pub const DEFAULT_PUBLIC_CRL_URL: &str = "https://pki.quantumtrust.network/crl.pem";
 pub const DEFAULT_PUBLIC_ICA_URL: &str = "https://pki.quantumtrust.network/ica.pem";
@@ -132,6 +134,18 @@ pub struct IssuedPkiCertificate {
     pub winning_bundle_slot: usize,
 }
 
+/// Width (number of parallel nonce slots) of every pre-signature bundle.
+pub const PRESIG_BUNDLE_WIDTH: usize = 18;
+/// Upper bound on pre-signature bundles consumed by ONE signing request before giving up.
+/// With `B = 18` slots the per-bundle all-reject probability is `~1.4%`, so exhausting 32
+/// bundles (`~10^-59`) only happens under a fault/attack — never loop forever while holding locks.
+pub const MAX_THRESHOLD_SIGN_ATTEMPTS: usize = 32;
+
+/// In-process trusted-dealer threshold CA committee (devnet Root CA and simulations).
+///
+/// > **Trust model**: this struct holds EVERY replica share plus the dealer-side nonce generator in
+/// > a single process. It demonstrates the threshold signing math only; it does NOT provide
+/// > threshold security against compromise of the hosting process.
 pub struct ThresholdCaCommittee {
     pub name: String,
     pub transcript: PqKeyTranscript,
@@ -141,6 +155,17 @@ pub struct ThresholdCaCommittee {
     pub stash: PqPreSignatureStash,
     pub dn: DistinguishedName,
     pub ski: [u8; 20],
+    /// Long-term secret mixed into every hedged nonce stream ([`hedged_rng`]).
+    nonce_secret: [u8; 32],
+}
+
+impl Drop for ThresholdCaCommittee {
+    fn drop(&mut self) {
+        self.nonce_secret.zeroize();
+        for sk in self.validator_auth_sks.values_mut() {
+            sk.zeroize();
+        }
+    }
 }
 
 impl ThresholdCaCommittee {
@@ -161,9 +186,12 @@ impl ThresholdCaCommittee {
             let mut seed = [0u8; 32];
             rng.fill(&mut seed);
             let (pk, sk) = ml_dsa_65::KG::keygen_from_seed(&seed);
+            seed.zeroize();
             validator_auth_pks.insert(id, pk.into_bytes());
             validator_auth_sks.insert(id, sk.into_bytes());
         }
+        let mut nonce_secret = [0u8; 32];
+        rng.fill(&mut nonce_secret);
 
         Self {
             name: name.to_string(),
@@ -174,6 +202,7 @@ impl ThresholdCaCommittee {
             stash,
             dn,
             ski,
+            nonce_secret,
         }
     }
 
@@ -196,27 +225,40 @@ impl ThresholdCaCommittee {
         )
     }
 
-    /// Executes a threshold `ML-DSA-65` signature over `tbs_der` with RFC 9881 mandatory `ctx = b""`.
-    pub fn threshold_sign_x509_tbs<R: Rng>(
+    /// Executes an in-process threshold `ML-DSA-65` signature over `msg` with context `ctx`.
+    ///
+    /// - Pre-signature nonces are ALWAYS drawn from a fresh [`hedged_rng`] (OS entropy mixed with
+    ///   the committee secret) — never from a caller-supplied or deterministic stream.
+    /// - Retries on FIPS 204 rejection are bounded by [`MAX_THRESHOLD_SIGN_ATTEMPTS`].
+    /// - Any identifiable-abort / input error aborts immediately (never retried).
+    pub fn threshold_sign(
         &mut self,
         signer_set: &[NodeId],
-        tbs_der: &[u8],
-        rng: &mut R,
-    ) -> ([u8; SIG_BYTES], usize) {
+        msg: &[u8],
+        ctx: &[u8],
+    ) -> Result<([u8; SIG_BYTES], usize), String> {
+        validate_signer_set(signer_set, self.transcript.threshold)?;
+        if let Some(missing) = signer_set.iter().find(|id| !self.replicas.contains_key(id)) {
+            return Err(format!("signer {} is not a member of committee {}", missing, self.name));
+        }
         let min_dealers = (self.transcript.num_parties - self.transcript.threshold) + 1;
-        loop {
+        let mut nonce_rng = hedged_rng(&format!("{}/presig-nonce", self.name), &self.nonce_secret);
+        for _ in 0..MAX_THRESHOLD_SIGN_ATTEMPTS {
             if self.stash.is_empty() {
                 self.stash.replenish_bundle(
                     &self.transcript,
                     &self.replicas,
-                    18,
+                    PRESIG_BUNDLE_WIDTH,
                     NonceSamplingMode::MpcUniformDealerSum {
                         num_dealers: min_dealers,
                     },
-                    rng,
+                    &mut nonce_rng,
                 );
             }
-            let (pub_b, nonces_b) = self.stash.consume_bundle().unwrap();
+            let (pub_b, nonces_b) = self
+                .stash
+                .consume_bundle()
+                .ok_or("pre-signature stash unexpectedly empty")?;
             let shares: Vec<_> = signer_set
                 .iter()
                 .map(|&id| {
@@ -226,26 +268,49 @@ impl ThresholdCaCommittee {
                         &pub_b,
                         &nonces_b[&id],
                         signer_set,
-                        tbs_der,
-                        b"", // RFC 9881 §3: X.509 ML-DSA context MUST be empty
+                        msg,
+                        ctx,
                     )
                 })
                 .collect();
-
-            if let Ok(done) = aggregate_bundle_and_finalize(
+            match aggregate_bundle_and_finalize(
                 &self.transcript,
                 &pub_b,
                 signer_set,
                 &shares,
                 None,
                 Some(&self.replicas),
-                tbs_der,
-                b"",
+                msg,
+                ctx,
             ) {
-                return (done.signature, done.winning_slot);
+                Ok(done) => return Ok((done.signature, done.winning_slot)),
+                Err(ThresholdSignError::AllSlotsRejected { .. }) => continue,
+                Err(e) => return Err(format!("THRESHOLD_SIGN_ABORTED ({}): {:?}", self.name, e)),
             }
         }
+        Err(format!(
+            "THRESHOLD_SIGN_EXHAUSTED ({}): no accepted slot after {} pre-signature bundles",
+            self.name, MAX_THRESHOLD_SIGN_ATTEMPTS
+        ))
     }
+
+    /// Threshold `ML-DSA-65` signature over an X.509 `TBSCertificate`/`TBSCertList`
+    /// (RFC 9881 mandatory empty context `ctx = b""`).
+    pub fn threshold_sign_x509_tbs(
+        &mut self,
+        signer_set: &[NodeId],
+        tbs_der: &[u8],
+    ) -> Result<([u8; SIG_BYTES], usize), String> {
+        self.threshold_sign(signer_set, tbs_der, b"")
+    }
+}
+
+/// Root and Issuing CA certificates produced by the one-time genesis signing ceremony.
+/// Persisted next to the genesis seed (`devnet_keys.cbor`) so restarts NEVER re-run the ceremony.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GenesisCertificates {
+    pub root_cert_der: Vec<u8>,
+    pub ica_cert_der: Vec<u8>,
 }
 
 /// Dual-root governance track distinguishing public WebPKI compliance from sovereign native PKI.
@@ -261,41 +326,78 @@ pub struct QuantumTrustPkiBlockchain {
     pub height: u64,
     pub smt_ct: SparseMerklePkiTree,
     pub blocks: Vec<PkiBlockHeader>,
-    pub root_ca: ThresholdCaCommittee,
-    pub ica_apac: ThresholdCaCommittee,
+    /// Heap-allocated (large lattice transcripts) to keep stack usage small.
+    pub root_ca: Box<ThresholdCaCommittee>,
+    pub ica_apac: Box<ThresholdCaCommittee>,
     pub root_cert_der: Vec<u8>,
     pub ica_cert_der: Vec<u8>,
 }
 
 impl QuantumTrustPkiBlockchain {
-    /// Genesis ceremony:
-    /// - Block #1: `11-of-16` Threshold Root CA self-signs Root X.509v3 Certificate & logs in CT tree.
-    /// - Block #2: `11-of-16` Threshold Root CA signs `9-of-13` Issuing CA Certificate & logs in CT tree.
+    /// Fresh genesis ceremony with a random master seed (simulations & unit tests).
     pub fn genesis<R: Rng>(rng: &mut R) -> Self {
-        let mut smt_ct = SparseMerklePkiTree::new();
-        let mut blocks = Vec::new();
+        let mut seed = [0u8; 32];
+        rng.fill(&mut seed);
+        let out = Self::genesis_from_seed(&seed, None).expect("fresh genesis ceremony");
+        seed.zeroize();
+        out
+    }
 
-        let root_dn = DistinguishedName {
-            country: "SG".to_string(),
-            organization: "QuantumTrust Authority".to_string(),
-            common_name: "QuantumTrust Root G1".to_string(),
-        };
-        let ica_dn = DistinguishedName {
-            country: "SG".to_string(),
-            organization: "QuantumTrust Authority".to_string(),
-            common_name: "QuantumTrust Issuing CA G1".to_string(),
-        };
+    fn genesis_dns() -> (DistinguishedName, DistinguishedName) {
+        (
+            DistinguishedName {
+                country: "SG".to_string(),
+                organization: "QuantumTrust Authority".to_string(),
+                common_name: "QuantumTrust Root G1".to_string(),
+            },
+            DistinguishedName {
+                country: "SG".to_string(),
+                organization: "QuantumTrust Authority".to_string(),
+                common_name: "QuantumTrust Issuing CA G1".to_string(),
+            },
+        )
+    }
 
-        let mut root_ca = ThresholdCaCommittee::bootstrap("root-ca-g1", 11, 16, root_dn, rng);
-        let ica_apac = ThresholdCaCommittee::bootstrap("ica-apac-g1", 9, 13, ica_dn, rng);
+    /// Deterministically re-derives the `11-of-16` Root and `9-of-13` Issuing CA committees from
+    /// independent sub-seeds of `master_seed`, then either:
+    /// - **restores** `persisted` Root/ICA certificates (verifying both signatures and that their
+    ///   SPKIs match the re-derived committee keys) WITHOUT running any signing ceremony, or
+    /// - **runs** the one-time genesis signing ceremony with hedged (OS-entropy) nonces & serials.
+    pub fn genesis_from_seed(
+        master_seed: &[u8; 32],
+        persisted: Option<&GenesisCertificates>,
+    ) -> Result<Self, String> {
+        let (root_dn, ica_dn) = Self::genesis_dns();
+        let root_ca = Box::new(ThresholdCaCommittee::bootstrap(
+            "root-ca-g1",
+            11,
+            16,
+            root_dn,
+            &mut subseed_rng(master_seed, "pki/root-ca-g1"),
+        ));
+        let ica_apac = Box::new(ThresholdCaCommittee::bootstrap(
+            "ica-apac-g1",
+            9,
+            13,
+            ica_dn,
+            &mut subseed_rng(master_seed, "pki/ica-apac-g1"),
+        ));
+        match persisted {
+            Some(certs) => Self::restore_genesis(root_ca, ica_apac, certs),
+            None => Self::sign_genesis(root_ca, ica_apac),
+        }
+    }
 
-        // --- Block #1: Root CA Genesis Certificate (10-year root) ---
-        let root_serial = generate_random_serial_16(rng);
+    fn genesis_records(
+        root_ca: &ThresholdCaCommittee,
+        ica_apac: &ThresholdCaCommittee,
+        root_serial: &[u8],
+        ica_serial: &[u8],
+    ) -> (CtCertRecord, Hash256, CtCertRecord, Hash256) {
         let root_spki_hash: Hash256 =
             Sha256::digest(encode_spki_ml_dsa_65(&root_ca.transcript.pk_bytes)).into();
-        let root_smt_key = cert_smt_key(&root_ca.ski, &root_serial);
         let root_rec = CtCertRecord {
-            serial_bytes: ByteBuf::from(root_serial.clone()),
+            serial_bytes: ByteBuf::from(root_serial.to_vec()),
             subject_dn: root_ca.dn.display_dn(),
             spki_sha256: ByteArray::new(root_spki_hash),
             logged_at_height: 1,
@@ -303,14 +405,52 @@ impl QuantumTrustPkiBlockchain {
             expires_at_height: 1 + 10 * 365 * 43_200,
             status: CertLifecycleStatus::Active,
         };
+        let ica_spki_hash: Hash256 =
+            Sha256::digest(encode_spki_ml_dsa_65(&ica_apac.transcript.pk_bytes)).into();
+        let ica_rec = CtCertRecord {
+            serial_bytes: ByteBuf::from(ica_serial.to_vec()),
+            subject_dn: ica_apac.dn.display_dn(),
+            spki_sha256: ByteArray::new(ica_spki_hash),
+            logged_at_height: 2,
+            updated_at_height: 2,
+            expires_at_height: 2 + 5 * 365 * 43_200,
+            status: CertLifecycleStatus::Active,
+        };
+        (
+            root_rec,
+            cert_smt_key(&root_ca.ski, root_serial),
+            ica_rec,
+            cert_smt_key(&root_ca.ski, ica_serial),
+        )
+    }
+
+    fn header(height: u64, root: Hash256, active: usize) -> PkiBlockHeader {
+        PkiBlockHeader {
+            height,
+            smt_ct_state_root: ByteArray::new(root),
+            active_certs: active,
+            revoked_certs: 0,
+        }
+    }
+
+    /// Genesis ceremony:
+    /// - Block #1: `11-of-16` Threshold Root CA self-signs Root X.509v3 Certificate & logs in CT tree.
+    /// - Block #2: `11-of-16` Threshold Root CA signs `9-of-13` Issuing CA Certificate & logs in CT tree.
+    fn sign_genesis(
+        mut root_ca: Box<ThresholdCaCommittee>,
+        ica_apac: Box<ThresholdCaCommittee>,
+    ) -> Result<Self, String> {
+        let mut smt_ct = SparseMerklePkiTree::new();
+        let mut serial_rng = hedged_rng("pki/genesis-serials", &[]);
+        let root_serial = generate_random_serial_16(&mut serial_rng);
+        let ica_serial = generate_random_serial_16(&mut serial_rng);
+        let (root_rec, root_smt_key, ica_rec, ica_smt_key) =
+            Self::genesis_records(&root_ca, &ica_apac, &root_serial, &ica_serial);
+
+        // --- Block #1: Root CA Genesis Certificate (10-year root) ---
         let root_state_1 = smt_ct.upsert_record(root_smt_key, root_rec, 1);
         let root_proof = smt_ct.generate_proof(&root_smt_key);
-        blocks.push(PkiBlockHeader {
-            height: 1,
-            smt_ct_state_root: ByteArray::new(root_state_1),
-            active_certs: 1,
-            revoked_certs: 0,
-        });
+        let mut blocks = vec![Self::header(1, root_state_1, 1)];
 
         let ca_not_before = x509_offset_days_utc(-1);
         let root_not_after = x509_offset_days_utc(10 * 365);
@@ -332,32 +472,14 @@ impl QuantumTrustPkiBlockchain {
             ca_issuers_url: None,
             smt_ct_proof_bytes: Some(root_proof.to_bytes()),
         });
-        let root_quorum: Vec<NodeId> = (1..=11).collect();
-        let (root_sig, _) = root_ca.threshold_sign_x509_tbs(&root_quorum, &root_tbs, rng);
+        let root_quorum: Vec<NodeId> = (1..=root_ca.transcript.threshold as u32).collect();
+        let (root_sig, _) = root_ca.threshold_sign_x509_tbs(&root_quorum, &root_tbs)?;
         let root_cert_der = assemble_x509_certificate_der(&root_tbs, &root_sig);
 
         // --- Block #2: Root CA Signs Intermediate CA Certificate (5-year ICA) ---
-        let ica_serial = generate_random_serial_16(rng);
-        let ica_spki_hash: Hash256 =
-            Sha256::digest(encode_spki_ml_dsa_65(&ica_apac.transcript.pk_bytes)).into();
-        let ica_smt_key = cert_smt_key(&root_ca.ski, &ica_serial);
-        let ica_rec = CtCertRecord {
-            serial_bytes: ByteBuf::from(ica_serial.clone()),
-            subject_dn: ica_apac.dn.display_dn(),
-            spki_sha256: ByteArray::new(ica_spki_hash),
-            logged_at_height: 2,
-            updated_at_height: 2,
-            expires_at_height: 2 + 5 * 365 * 43_200,
-            status: CertLifecycleStatus::Active,
-        };
         let root_state_2 = smt_ct.upsert_record(ica_smt_key, ica_rec, 2);
         let ica_proof = smt_ct.generate_proof(&ica_smt_key);
-        blocks.push(PkiBlockHeader {
-            height: 2,
-            smt_ct_state_root: ByteArray::new(root_state_2),
-            active_certs: 2,
-            revoked_certs: 0,
-        });
+        blocks.push(Self::header(2, root_state_2, 2));
 
         let ica_tbs = build_tbs_certificate_der(&TbsCertParams {
             serial_be: ica_serial,
@@ -375,10 +497,10 @@ impl QuantumTrustPkiBlockchain {
             ca_issuers_url: None,
             smt_ct_proof_bytes: Some(ica_proof.to_bytes()),
         });
-        let (ica_sig, _) = root_ca.threshold_sign_x509_tbs(&root_quorum, &ica_tbs, rng);
+        let (ica_sig, _) = root_ca.threshold_sign_x509_tbs(&root_quorum, &ica_tbs)?;
         let ica_cert_der = assemble_x509_certificate_der(&ica_tbs, &ica_sig);
 
-        Self {
+        Ok(Self {
             height: 2,
             smt_ct,
             blocks,
@@ -386,6 +508,48 @@ impl QuantumTrustPkiBlockchain {
             ica_apac,
             root_cert_der,
             ica_cert_der,
+        })
+    }
+
+    /// Restores the genesis PKI state from persisted certificates without signing anything.
+    fn restore_genesis(
+        root_ca: Box<ThresholdCaCommittee>,
+        ica_apac: Box<ThresholdCaCommittee>,
+        certs: &GenesisCertificates,
+    ) -> Result<Self, String> {
+        let root_pk = root_ca.transcript.pk_bytes;
+        let (root_serial, root_subject_pk) =
+            verify_and_extract_x509_cert_serial_and_pk(&certs.root_cert_der, &root_pk)
+                .map_err(|e| format!("persisted Root CA certificate rejected: {}", e))?;
+        if root_subject_pk != root_pk {
+            return Err("persisted Root CA certificate does not match the re-derived Root key".into());
+        }
+        let (ica_serial, ica_subject_pk) =
+            verify_and_extract_x509_cert_serial_and_pk(&certs.ica_cert_der, &root_pk)
+                .map_err(|e| format!("persisted Issuing CA certificate rejected: {}", e))?;
+        if ica_subject_pk != ica_apac.transcript.pk_bytes {
+            return Err("persisted Issuing CA certificate does not match the re-derived ICA key".into());
+        }
+        let (root_rec, root_smt_key, ica_rec, ica_smt_key) =
+            Self::genesis_records(&root_ca, &ica_apac, &root_serial, &ica_serial);
+        let mut smt_ct = SparseMerklePkiTree::new();
+        let r1 = smt_ct.upsert_record(root_smt_key, root_rec, 1);
+        let r2 = smt_ct.upsert_record(ica_smt_key, ica_rec, 2);
+        Ok(Self {
+            height: 2,
+            smt_ct,
+            blocks: vec![Self::header(1, r1, 1), Self::header(2, r2, 2)],
+            root_ca,
+            ica_apac,
+            root_cert_der: certs.root_cert_der.clone(),
+            ica_cert_der: certs.ica_cert_der.clone(),
+        })
+    }
+
+    pub fn genesis_certificates(&self) -> GenesisCertificates {
+        GenesisCertificates {
+            root_cert_der: self.root_cert_der.clone(),
+            ica_cert_der: self.ica_cert_der.clone(),
         }
     }
 
@@ -401,9 +565,9 @@ impl QuantumTrustPkiBlockchain {
         dns_sans: Vec<String>,
         dacme_attestations: &[DAcmeReplicaAttestation],
         rng: &mut R,
-    ) -> Result<IssuedPkiCertificate, &'static str> {
+    ) -> Result<IssuedPkiCertificate, String> {
         if dns_sans.is_empty() {
-            return Err("at least 1 DNS SAN required");
+            return Err("at least 1 DNS SAN required".into());
         }
         let spki_der = encode_spki_ml_dsa_65(&subject_pk);
         let spki_sha256: Hash256 = Sha256::digest(&spki_der).into();
@@ -431,7 +595,8 @@ impl QuantumTrustPkiBlockchain {
 
             if valid_for_dom.len() < self.ica_apac.transcript.threshold {
                 return Err(
-                    "insufficient cryptographically signed dACME attestations for one or more SANs",
+                    "insufficient cryptographically signed dACME attestations for one or more SANs"
+                        .into(),
                 );
             }
             common_validators = Some(match common_validators {
@@ -443,19 +608,19 @@ impl QuantumTrustPkiBlockchain {
 
         let signer_candidates = common_validators.unwrap_or_default();
         if signer_candidates.len() < self.ica_apac.transcript.threshold {
-            return Err("insufficient overlapping dACME validator quorum across all DNS SANs");
+            return Err("insufficient overlapping dACME validator quorum across all DNS SANs".into());
         }
 
         // Enforce CN ∈ dns_sans (if non-empty)
         if !subject_dn.common_name.is_empty()
             && !normalized_sans.contains(&subject_dn.common_name.to_lowercase())
         {
-            return Err("subject CN must match one of the dACME-validated DNS SANs");
+            return Err("subject CN must match one of the dACME-validated DNS SANs".into());
         }
 
         let serial_be = serial_be_opt.unwrap_or_else(|| generate_random_serial_16(rng));
         if serial_be.len() < 8 {
-            return Err("CA/B BR §7.1 requires serial numbers with >= 64 bits (>= 8 bytes)");
+            return Err("CA/B BR §7.1 requires serial numbers with >= 64 bits (>= 8 bytes)".into());
         }
 
         // 2. Commit Precertificate Record to Sparse Merkle CT State Tree with committed expiry
@@ -515,7 +680,7 @@ impl QuantumTrustPkiBlockchain {
             .collect();
         let (sig, winning_slot) = self
             .ica_apac
-            .threshold_sign_x509_tbs(&signer_set, &tbs_der, rng);
+            .threshold_sign_x509_tbs(&signer_set, &tbs_der)?;
         let cert_der = assemble_x509_certificate_der(&tbs_der, &sig);
 
         Ok(IssuedPkiCertificate {
@@ -532,13 +697,12 @@ impl QuantumTrustPkiBlockchain {
 
     /// Revokes a certificate in the Sparse Merkle State Tree and signs an RFC 5280 X.509v2 CRL,
     /// preserving every previously revoked certificate's original `revocationDate`.
-    pub fn revoke_and_issue_crl<R: Rng>(
+    pub fn revoke_and_issue_crl(
         &mut self,
         serial_be: &[u8],
         reason_code: u8,
         revocation_utc: &str,
-        rng: &mut R,
-    ) -> Result<(CompressedSmtProof, Vec<u8>), &'static str> {
+    ) -> Result<(CompressedSmtProof, Vec<u8>), String> {
         self.height += 1;
         let smt_key = cert_smt_key(&self.ica_apac.ski, serial_be);
         let state_root = self.smt_ct.revoke_certificate_at(
@@ -592,7 +756,7 @@ impl QuantumTrustPkiBlockchain {
         let signer_set: Vec<NodeId> = (1..=self.ica_apac.transcript.threshold as u32).collect();
         let (crl_sig, _) = self
             .ica_apac
-            .threshold_sign_x509_tbs(&signer_set, &tbs_crl, rng);
+            .threshold_sign_x509_tbs(&signer_set, &tbs_crl)?;
         let crl_der = assemble_x509_crl_der(&tbs_crl, &crl_sig);
 
         Ok((rev_proof, crl_der))

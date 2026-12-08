@@ -158,6 +158,14 @@ pub struct DevnetKeystoreRepr {
     pub warning: String,
     #[cbor(key = 3)]
     pub genesis_seed: Bytes32,
+    /// Genesis Root CA certificate DER (omitted until the one-time ceremony ran).
+    #[cbor(key = 4)]
+    #[serde(default, skip_serializing_if = "is_empty_bytes")]
+    pub root_cert_der: ByteBuf,
+    /// Genesis Issuing CA certificate DER (omitted until the one-time ceremony ran).
+    #[cbor(key = 5)]
+    #[serde(default, skip_serializing_if = "is_empty_bytes")]
+    pub ica_cert_der: ByteBuf,
 }
 
 impl Drop for DevnetKeystoreRepr {
@@ -174,6 +182,8 @@ impl StableCodec for DevnetKeystoreFile {
             schema_version: self.schema_version,
             warning: self.warning.clone(),
             genesis_seed: self.genesis_seed,
+            root_cert_der: self.root_cert_der.clone(),
+            ica_cert_der: self.ica_cert_der.clone(),
         })
     }
 
@@ -182,6 +192,8 @@ impl StableCodec for DevnetKeystoreFile {
             schema_version: repr.schema_version,
             warning: repr.warning.clone(),
             genesis_seed: repr.genesis_seed,
+            root_cert_der: repr.root_cert_der.clone(),
+            ica_cert_der: repr.ica_cert_der.clone(),
         })
     }
 }
@@ -881,6 +893,9 @@ pub struct QueuedThresholdSyscallRepr {
     #[cbor(key = 11)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tbs_der: Option<ByteBuf>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub paid_gas: u64,
 }
 
 impl StableCodec for QueuedThresholdSyscall {
@@ -896,6 +911,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 identity,
                 ciphertext,
                 tpk,
+                paid_gas,
             } => Ok(QueuedThresholdSyscallRepr {
                 kind: 1,
                 call_id: *call_id,
@@ -908,6 +924,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 signer_quorum: Vec::new(),
                 serial_be: None,
                 tbs_der: None,
+                paid_gas: *paid_gas,
             }),
             Self::ThresholdX509Sign {
                 call_id,
@@ -916,6 +933,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 signer_quorum,
                 serial_be,
                 tbs_der,
+                paid_gas,
             } => Ok(QueuedThresholdSyscallRepr {
                 kind: 2,
                 call_id: *call_id,
@@ -928,6 +946,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 signer_quorum: signer_quorum.clone(),
                 serial_be: Some(serial_be.clone()),
                 tbs_der: Some(tbs_der.clone()),
+                paid_gas: *paid_gas,
             }),
         }
     }
@@ -944,6 +963,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 identity: repr.identity.ok_or("VetKdDerive missing identity")?,
                 ciphertext: repr.ciphertext.ok_or("VetKdDerive missing ciphertext")?,
                 tpk: repr.tpk.ok_or("VetKdDerive missing tpk")?,
+                paid_gas: repr.paid_gas,
             }),
             2 => Ok(Self::ThresholdX509Sign {
                 call_id: repr.call_id,
@@ -952,6 +972,7 @@ impl StableCodec for QueuedThresholdSyscall {
                 signer_quorum: repr.signer_quorum,
                 serial_be: repr.serial_be.ok_or("ThresholdX509Sign missing serial_be")?,
                 tbs_der: repr.tbs_der.ok_or("ThresholdX509Sign missing tbs_der")?,
+                paid_gas: repr.paid_gas,
             }),
             other => Err(format!("unknown QueuedThresholdSyscall kind {}", other)),
         }
@@ -985,6 +1006,15 @@ pub struct ThresholdSyscallReceiptRepr {
     #[cbor(key = 9)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winning_slot: Option<u64>,
+    #[cbor(key = 10)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller_account: Option<AccountId>,
+    #[cbor(key = 11)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[cbor(key = 12)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub refunded_gas: u64,
 }
 
 impl StableCodec for ThresholdSyscallReceipt {
@@ -1008,6 +1038,9 @@ impl StableCodec for ThresholdSyscallReceipt {
                 serial_bytes: None,
                 cert_der: None,
                 winning_slot: None,
+                caller_account: None,
+                error: None,
+                refunded_gas: 0,
             }),
             Self::X509CertificateIssued {
                 call_id,
@@ -1025,6 +1058,29 @@ impl StableCodec for ThresholdSyscallReceipt {
                 serial_bytes: Some(decode_hex_buf(serial_hex, "receipt.serial_hex")?),
                 cert_der: Some(cert_der.clone()),
                 winning_slot: Some(*winning_slot as u64),
+                caller_account: None,
+                error: None,
+                refunded_gas: 0,
+            }),
+            Self::SyscallFailed {
+                call_id,
+                completed_height,
+                caller_account,
+                error,
+                refunded_gas,
+            } => Ok(ThresholdSyscallReceiptRepr {
+                kind: 3,
+                call_id: *call_id,
+                completed_height: *completed_height,
+                enforced_scope: None,
+                identity: None,
+                aggregated_share: None,
+                serial_bytes: None,
+                cert_der: None,
+                winning_slot: None,
+                caller_account: Some(*caller_account),
+                error: Some(error.clone()),
+                refunded_gas: *refunded_gas,
             }),
         }
     }
@@ -1058,6 +1114,15 @@ impl StableCodec for ThresholdSyscallReceipt {
                         .ok_or("X509CertificateIssued missing winning_slot")?,
                     "winning_slot",
                 )?,
+            }),
+            3 => Ok(Self::SyscallFailed {
+                call_id: repr.call_id,
+                completed_height: repr.completed_height,
+                caller_account: repr
+                    .caller_account
+                    .ok_or("SyscallFailed missing caller_account")?,
+                error: repr.error.ok_or("SyscallFailed missing error")?,
+                refunded_gas: repr.refunded_gas,
             }),
             other => Err(format!("unknown ThresholdSyscallReceipt kind {}", other)),
         }
@@ -1203,6 +1268,9 @@ pub struct ChainLedgerSnapshotRepr {
     #[cbor(key = 21)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reserve_rate_votes: BTreeMap<AccountId, u64>,
+    #[cbor(key = 22)]
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub cumulative_gas_refunded: u64,
 }
 
 impl StableCodec for ChainLedgerSnapshot {
@@ -1247,6 +1315,7 @@ impl StableCodec for ChainLedgerSnapshot {
             gas_rate: self.gas_rate.to_repr()?,
             emission_ema: self.emission_ema.to_repr()?,
             reserve_rate_votes: self.reserve_rate_votes.iter().cloned().collect(),
+            cumulative_gas_refunded: self.cumulative_gas_refunded,
         })
     }
 
@@ -1289,6 +1358,7 @@ impl StableCodec for ChainLedgerSnapshot {
             gas_rate: GasRateState::from_repr(repr.gas_rate)?,
             emission_ema: EmissionEmaState::from_repr(repr.emission_ema)?,
             reserve_rate_votes: repr.reserve_rate_votes.into_iter().collect(),
+            cumulative_gas_refunded: repr.cumulative_gas_refunded,
         })
     }
 }

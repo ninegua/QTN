@@ -90,7 +90,7 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
 
     let rev_utc = x509_now_utc();
     let (_, crl_der) = pki
-        .revoke_and_issue_crl(&leaf_revoked.serial_be, 1, &rev_utc, &mut rng)
+        .revoke_and_issue_crl(&leaf_revoked.serial_be, 1, &rev_utc)
         .unwrap();
 
     // Issue Chrome 2027 CQRP MTC Signed Window Tree Head (`11-of-16` Root Quorum)
@@ -102,8 +102,8 @@ fn export_quantumtrust_webpki_and_mtc_artifacts() {
         1,
         pki.height,
         &pki.smt_ct,
-        &mut rng,
-    );
+    )
+    .expect("threshold MTC tree head");
     let mut witness_pks = BTreeMap::new();
     for wid in ["mirror-eu-1.example", "mirror-us-1.example"] {
         let (wpk, wsk) = keygen_ml_dsa_65(&mut rng);
@@ -520,19 +520,24 @@ fn print_usage() {
 USAGE:
   qtn-core                              Run local PoS-BFT simulation & export certs_out/*
   qtn-core --serve [OPTIONS]            Start unified ACME v2 + Chain RPC + 13-node P2P cluster
-  qtn-core --serve <PORT> <HTTP01_PORT> Shorthand loopback devnet startup
+  qtn-core --serve <PORT> <HTTP01_PORT> Shorthand: bind 127.0.0.1:<PORT> (combine with --dev)
   qtn-core --help | -h                  Show this help message
 
-SERVE OPTIONS:
+SERVE OPTIONS (secure defaults: public-DNS HTTP-01 + SSRF guard, no faucet, no grants, no EAB keys):
   --bind <IP:PORT>              HTTP listen address (default: 127.0.0.1:18880)
   --public-url <URL>            External base URL behind TLS reverse proxy (e.g. https://acme.example)
-  --http01-port <PORT>          Loopback HTTP-01 challenge port (default: 18881)
-  --public-http01               Resolve real public DNS port 80 & block private/loopback IPs (SSRF guard)
   --dns-resolver <IP:PORT>      Enable RFC 8555 dns-01 TXT challenges via UDP resolver (e.g. 1.1.1.1:53)
   --data-dir <PATH>             Enable atomic CBOR persistence (state.cbor, devnet_keys.cbor, wal/*.wal)
-  --strict-billing              Disable devnet ACME welcome grant (require faucet/tx funding or EAB)
-  --no-faucet                   Disable POST /chain/faucet endpoint
-  --sponsor-eab <KID:SECRET>    Register an extra RFC 8555 EAB HMAC-SHA256 sponsor (repeatable)
+  --sponsor-eab <KID:SECRET>    Register an RFC 8555 EAB HMAC-SHA256 sponsor (repeatable)
+
+LOCAL DEVELOPMENT ONLY (never on a network-reachable node):
+  --dev                         = --loopback-http01 --enable-faucet --auto-fund --devnet-sponsor
+  --loopback-http01             Validate HTTP-01 against 127.0.0.1:<http01-port> for ANY domain
+  --http01-port <PORT>          Loopback HTTP-01 challenge port (default: 18881)
+  --enable-faucet               Enable the unauthenticated POST /chain/faucet endpoint
+  --auto-fund                   ACME welcome grant (50 QTN + 1,000 Gas per new non-EAB account)
+  --devnet-sponsor              Register the publicly known `devnet-sponsor-1` EAB secret
+  (legacy no-ops kept for compatibility: --public-http01, --strict-billing, --no-faucet)
 
 TIP: Use `qtn-cli --help` to manage Passkey keys, stake, submit CBOR/COSE txs, verify MTC & run vetKD."#
     );
@@ -574,10 +579,12 @@ fn parse_serve_config(args: &[String]) -> Result<GatewayConfig, String> {
                 let s = args.get(i).ok_or("--http01-port requires <PORT>")?;
                 cfg.default_http01_port = s.parse().map_err(|_| format!("bad port '{}'", s))?;
             }
-            "--public-http01" => {
-                cfg.allow_loopback_http01 = false;
-                cfg.default_http01_port = 80;
-            }
+            "--public-http01" => cfg.allow_loopback_http01 = false,
+            "--dev" => cfg.enable_devnet_conveniences(),
+            "--loopback-http01" => cfg.allow_loopback_http01 = true,
+            "--enable-faucet" => cfg.devnet_faucet_enabled = true,
+            "--auto-fund" => cfg.auto_fund_devnet_acme = true,
+            "--devnet-sponsor" => cfg.enable_devnet_sponsor(),
             "--dns-resolver" => {
                 i += 1;
                 cfg.dns_resolver =
@@ -643,10 +650,24 @@ fn main() {
             "public DNS port 80 (private-IP SSRF blocked)".to_string()
         };
         let billing_mode = if cfg.auto_fund_devnet_acme {
-            "devnet-welcome-grant (real Quota/QTN burn active)"
+            "devnet-welcome-grant (real Gas/QTN burn active)"
         } else {
             "strict (requires funded account or EAB sponsor)"
         };
+        let insecure = cfg.insecure_dev_features();
+        if !insecure.is_empty() {
+            eprintln!("[qtn-core] WARNING: insecure local-development features enabled:");
+            for f in &insecure {
+                eprintln!("[qtn-core]   - {}", f);
+            }
+            if cfg.is_network_exposed() {
+                eprintln!(
+                    "[qtn-core] WARNING: this node is network-exposed (bind {} / public URL {:?}); \
+                     anyone who can reach it can abuse the features above!",
+                    cfg.bind_addr, cfg.public_base_url
+                );
+            }
+        }
         let (bound_addr, shared_state, _shutdown) = match start_gateway_with_config(cfg) {
             Ok(v) => v,
             Err(e) => {

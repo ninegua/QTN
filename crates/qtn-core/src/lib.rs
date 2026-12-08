@@ -24,8 +24,8 @@ mod tests {
     use crate::chain_kernel::{
         block_base_emission_uqtn, compute_kernel_vetkd_scope, compute_stake_weighted_median_rate,
         derive_account_id, sign_account_registration_pop, sign_passkey_tx, verify_finalized_block,
-        AccountId, CosePasskeyAlg, EmissionEmaState, GasRateState, PasskeyCredential,
-        QuantumTrustChain, SystemPrimitivePayload, ThresholdSyscallReceipt,
+        AccountId, CosePasskeyAlg, EmissionEmaState, FaucetAccountOpening, GasRateState,
+        PasskeyCredential, QuantumTrustChain, SystemPrimitivePayload, ThresholdSyscallReceipt,
         ACCOUNT_STAKE_BOND_UQTN, BASE_BLOCK_REWARD_UQTN, BURN_RECYCLE_BPS, DEFAULT_CHAIN_ID,
         DEFAULT_TARGET_GAS_PER_WINDOW, EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS,
         GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY, GAS_COST_MTC_SHORTLIVED, GAS_COST_REVOCATION,
@@ -87,6 +87,48 @@ mod tests {
                 return (pk_sec1, sk);
             }
         }
+    }
+
+    /// Builds a faucet account opening with a real `COSE_Sign1` Proof-of-Possession.
+    fn test_faucet_opening_with_nonce(
+        chain_id: &str,
+        account_id: AccountId,
+        derivation_nonce: u128,
+        cred_id: &str,
+        pk_bytes: &[u8; PK_BYTES],
+        sk: &ml_dsa_65::PrivateKey,
+        pq_lock: bool,
+    ) -> FaucetAccountOpening {
+        let pop = sign_account_registration_pop(
+            chain_id,
+            account_id,
+            derivation_nonce,
+            cred_id,
+            pq_lock,
+            Some(sk),
+            None,
+        );
+        FaucetAccountOpening {
+            credential: PasskeyCredential {
+                cred_id: cred_id.into(),
+                alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                public_key_bytes: pk_bytes.to_vec().into(),
+            },
+            derivation_nonce,
+            pq_lock,
+            pop_cose_sign1: pop,
+        }
+    }
+
+    fn test_faucet_opening(
+        chain_id: &str,
+        account_id: AccountId,
+        cred_id: &str,
+        pk_bytes: &[u8; PK_BYTES],
+        sk: &ml_dsa_65::PrivateKey,
+        pq_lock: bool,
+    ) -> FaucetAccountOpening {
+        test_faucet_opening_with_nonce(chain_id, account_id, 0, cred_id, pk_bytes, sk, pq_lock)
     }
 
     #[inline(never)]
@@ -1265,38 +1307,16 @@ mod tests {
         let (v_pk, v_sk) = keygen_ml_dsa_65(&mut rng);
         let v_pk_b = v_pk.into_bytes();
         let voter = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &v_pk_b, 0);
+        let v_open = test_faucet_opening(&chain.chain_id, voter, "v-pq", &v_pk_b, &v_sk, true);
         chain
-            .faucet_credit_devnet(
-                voter,
-                Some(PasskeyCredential {
-                    cred_id: "v-pq".into(),
-                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: v_pk_b.to_vec().into(),
-                }),
-                0,
-                true,
-                100 * MICRO_QTN,
-                10 * MICRO_QTN,
-                200,
-            )
+            .faucet_credit_devnet(voter, Some(v_open), 100 * MICRO_QTN, 10 * MICRO_QTN, 200)
             .unwrap();
         let (z_pk, z_sk) = keygen_ml_dsa_65(&mut rng);
         let z_pk_b = z_pk.into_bytes();
         let zero_stake = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &z_pk_b, 0);
+        let z_open = test_faucet_opening(&chain.chain_id, zero_stake, "z-pq", &z_pk_b, &z_sk, true);
         chain
-            .faucet_credit_devnet(
-                zero_stake,
-                Some(PasskeyCredential {
-                    cred_id: "z-pq".into(),
-                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                    public_key_bytes: z_pk_b.to_vec().into(),
-                }),
-                0,
-                true,
-                0,
-                1 * MICRO_QTN,
-                10,
-            )
+            .faucet_credit_devnet(zero_stake, Some(z_open), 0, 1 * MICRO_QTN, 10)
             .unwrap();
         // Zero-stake account cannot vote
         let tx_z_vote = sign_passkey_tx(
@@ -1631,8 +1651,8 @@ mod tests {
             1,
             chain.height,
             &chain.smt_ct,
-            &mut rng,
-        );
+        )
+        .unwrap();
         // Honest prototype reporting: unattested in software mode
         assert!(!tree_head.fips_140_3_l3_hsm_attested);
 
@@ -1700,8 +1720,8 @@ mod tests {
             1,
             issued.expires_at_height + 1,
             &chain.smt_ct,
-            &mut rng,
-        );
+        )
+        .unwrap();
         assert!(bundle
             .verify_for_chrome_cqrs(
                 &chain.root_ca.transcript.pk_bytes,
@@ -2122,7 +2142,7 @@ mod tests {
         dir.push(format!("qtn-core-persist-test-{}", unique));
 
         let mut rng = ChaCha20Rng::seed_from_u64(55_555);
-        let (u_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let (u_pk, u_sk) = keygen_ml_dsa_65(&mut rng);
         let u_pk_bytes = u_pk.into_bytes();
         let u_nonce: u128 = 98765432101234567890;
         let u_acct = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &u_pk_bytes, u_nonce);
@@ -2137,20 +2157,17 @@ mod tests {
             let (_, st_arc, shutdown) = start_gateway_with_config(cfg).unwrap();
             {
                 let mut st = st_arc.lock().unwrap();
+                let u_open = test_faucet_opening_with_nonce(
+                    &st.chain.chain_id,
+                    u_acct,
+                    u_nonce,
+                    "u-pq",
+                    &u_pk_bytes,
+                    &u_sk,
+                    true,
+                );
                 st.chain
-                    .faucet_credit_devnet(
-                        u_acct,
-                        Some(PasskeyCredential {
-                            cred_id: "u-pq".into(),
-                            alg: CosePasskeyAlg::MlDsa65PostQuantum,
-                            public_key_bytes: u_pk_bytes.to_vec().into(),
-                        }),
-                        u_nonce,
-                        true,
-                        40 * MICRO_QTN,
-                        25 * MICRO_QTN,
-                        50,
-                    )
+                    .faucet_credit_devnet(u_acct, Some(u_open), 40 * MICRO_QTN, 25 * MICRO_QTN, 50)
                     .unwrap();
                 st.chain.set_l2_signer_status(u_acct, true).unwrap();
                 st.chain.reserve_rate_votes.insert(u_acct, 12_500);
@@ -2179,6 +2196,23 @@ mod tests {
         assert!(dir.join("devnet_keys.cbor").exists());
         assert!(dir.join("state.cbor").exists());
         assert!(dir.join("wal").join("replica-1.wal").exists());
+        // The keystore records the ONE-TIME genesis ceremony output (restarts never re-sign).
+        {
+            let ks = crate::storage::load_compact_cbor_if_exists::<crate::storage::DevnetKeystoreFile>(
+                &dir.join("devnet_keys.cbor"),
+            )
+            .unwrap()
+            .unwrap();
+            let certs = ks.genesis_certificates().expect("genesis certs persisted");
+            assert_eq!(certs.root_cert_der, root_der_1);
+            assert_eq!(certs.ica_cert_der, ica_der_1);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.join("devnet_keys.cbor")).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
 
         // Cold restart pointing at the exact same `--data-dir`!
         {
@@ -2216,6 +2250,215 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_faucet_pop_gate_blocks_account_takeover() {
+        let mut rng = ChaCha20Rng::seed_from_u64(31_337);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let chain_id = chain.chain_id.clone();
+        let (v_pk, v_sk) = keygen_ml_dsa_65(&mut rng);
+        let v_pk_bytes = v_pk.into_bytes();
+        let victim = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &v_pk_bytes, 0);
+        let (a_pk, a_sk) = keygen_ml_dsa_65(&mut rng);
+        let a_pk_bytes = a_pk.into_bytes();
+
+        // 1. A NEW account can not be opened without a credential + PoP.
+        assert!(chain
+            .faucet_credit_devnet(victim, None, 0, MICRO_QTN, 0)
+            .unwrap_err()
+            .contains("FAUCET_POP_REQUIRED"));
+        // 2. The attacker's key does not derive the victim's AccountId.
+        let wrong_key = test_faucet_opening(&chain_id, victim, "evil", &a_pk_bytes, &a_sk, true);
+        assert!(chain.faucet_credit_devnet(victim, Some(wrong_key), 0, MICRO_QTN, 0).is_err());
+        // 3. The victim's public key with a PoP signed by somebody else is rejected.
+        let mut forged = test_faucet_opening(&chain_id, victim, "v-pq", &v_pk_bytes, &v_sk, true);
+        forged.pop_cose_sign1 =
+            sign_account_registration_pop(&chain_id, victim, 0, "v-pq", true, Some(&a_sk), None);
+        assert!(chain.faucet_credit_devnet(victim, Some(forged), 0, MICRO_QTN, 0).is_err());
+        // 4. A PoP minted for another chain id can not be replayed here.
+        let foreign = test_faucet_opening("qtn-other-devnet", victim, "v-pq", &v_pk_bytes, &v_sk, true);
+        assert!(chain.faucet_credit_devnet(victim, Some(foreign), 0, MICRO_QTN, 0).is_err());
+        assert!(!chain.accounts.contains_key(&victim));
+
+        // 5. The legitimate owner opens the account.
+        let ok = test_faucet_opening(&chain_id, victim, "v-pq", &v_pk_bytes, &v_sk, true);
+        chain.faucet_credit_devnet(victim, Some(ok), 0, MICRO_QTN, 5).unwrap();
+
+        // 6. Faucet calls against an EXISTING account only top up balances: any attached
+        //    opening is ignored, so keys can never be injected into somebody else's account.
+        let a_id = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &a_pk_bytes, 0);
+        let takeover = test_faucet_opening(&chain_id, a_id, "evil", &a_pk_bytes, &a_sk, false);
+        let acct = chain
+            .faucet_credit_devnet(victim, Some(takeover), 0, MICRO_QTN, 0)
+            .unwrap();
+        assert_eq!(acct.credentials.len(), 1);
+        assert!(acct.credentials.contains_key("v-pq"));
+        assert!(acct.pq_lock);
+        assert_eq!(acct.liquid_uqtn, 2 * MICRO_QTN);
+        assert_eq!(acct.minted_gas, 5);
+    }
+
+    #[test]
+    fn test_syscall_stage1_validation_and_stage2_failure_isolation_refund() {
+        use crate::chain_kernel::{QueuedThresholdSyscall, GAS_COST_PQ_VETKD};
+        let mut rng = ChaCha20Rng::seed_from_u64(4_242);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let val_acct = AccountId::GATEWAY_PROPOSER;
+        let (pk, sk) = keygen_ml_dsa_65(&mut rng);
+        let pk_bytes = pk.into_bytes();
+        let caller = derive_account_id(CosePasskeyAlg::MlDsa65PostQuantum, &pk_bytes, 0);
+        chain
+            .register_derived_account(
+                caller,
+                PasskeyCredential {
+                    cred_id: "vault-pq".into(),
+                    alg: CosePasskeyAlg::MlDsa65PostQuantum,
+                    public_key_bytes: pk_bytes.to_vec().into(),
+                },
+                0,
+                true,
+                25 * MICRO_QTN,
+                MICRO_QTN + 60 * INITIAL_GAS_MINT_RATE_UQTN,
+            )
+            .unwrap();
+        chain
+            .mint_gas_by_burning_qtn(caller, caller, 60, 60 * INITIAL_GAS_MINT_RATE_UQTN)
+            .unwrap();
+        let scope = compute_kernel_vetkd_scope("dmsg-vault");
+        let identity = format!("{}:inbox/1", caller);
+        let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &scope, &identity, b"vault secret", &mut rng);
+        let (tpk, _tsk) = generate_transport_keypair(&mut rng);
+        let height0 = chain.height;
+        let gas0 = chain.accounts[&caller].total_gas();
+        let vault_tx = |suffix: &str, tpk| {
+            sign_passkey_tx(
+                caller,
+                "vault-pq",
+                1,
+                SystemPrimitivePayload::CallAppVaultDerive {
+                    identity_suffix: suffix.into(),
+                    ciphertext: ct.clone(),
+                    tpk,
+                },
+                Some(&sk),
+                None,
+            )
+        };
+
+        // (a) STAGE 1 rejects a malformed transport key BEFORE charging Gas or queueing work.
+        let mut bad_tpk = tpk.clone();
+        bad_tpk.b_tpk.pop();
+        assert!(chain
+            .produce_and_finalize_block(val_acct, vec![vault_tx("inbox/1", bad_tpk)])
+            .unwrap_err()
+            .contains("INVALID_TRANSPORT_PUBLIC_KEY"));
+        // (b) Empty / non-charset / oversized identity suffixes are rejected.
+        for bad in ["", "inbox 1", "inbox\n1", &"x".repeat(129)] {
+            assert!(chain
+                .produce_and_finalize_block(val_acct, vec![vault_tx(bad, tpk.clone())])
+                .unwrap_err()
+                .contains("INVALID_VETKD_IDENTITY"));
+        }
+        assert_eq!(chain.height, height0);
+        assert!(chain.pending_syscalls.is_empty());
+        assert_eq!(chain.accounts[&caller].total_gas(), gas0);
+
+        // (c) A valid call is charged and queued for post-finality execution.
+        chain
+            .produce_and_finalize_block(val_acct, vec![vault_tx("inbox/1", tpk)])
+            .unwrap();
+        assert_eq!(chain.pending_syscalls.len(), 1);
+        assert_eq!(chain.pending_syscalls[0].paid_gas(), GAS_COST_PQ_VETKD);
+        assert_eq!(chain.pending_syscalls[0].caller_account(), caller);
+        let call_id = chain.pending_syscalls[0].call_id();
+        assert!(gas0 - chain.accounts[&caller].total_gas() >= GAS_COST_PQ_VETKD);
+
+        // (d) Simulate a post-finality replica failure: corrupt the queued request so every
+        //     replica rejects it. The block must still finalize, emit exactly one
+        //     `SyscallFailed` receipt and refund the prepaid Gas into consume-only `received_gas`.
+        if let QueuedThresholdSyscall::VetKdDerive { tpk, .. } = &mut chain.pending_syscalls[0] {
+            tpk.b_tpk.truncate(1);
+        }
+        let recv_before = chain.accounts[&caller].received_gas;
+        let minted_before = chain.accounts[&caller].minted_gas;
+        let supply_before = chain.total_gas_supply;
+        let blk = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
+        assert_eq!(blk.delivered_receipts.len(), 1);
+        let ThresholdSyscallReceipt::SyscallFailed {
+            call_id: failed_id,
+            caller_account,
+            refunded_gas,
+            error,
+            ..
+        } = &blk.delivered_receipts[0]
+        else {
+            panic!("expected SyscallFailed, got {:?}", blk.delivered_receipts[0]);
+        };
+        assert_eq!(*failed_id, call_id);
+        assert_eq!(*caller_account, caller);
+        assert_eq!(*refunded_gas, GAS_COST_PQ_VETKD);
+        assert!(!error.is_empty() && error.len() <= 256);
+        assert_eq!(chain.accounts[&caller].received_gas, recv_before + GAS_COST_PQ_VETKD);
+        assert_eq!(chain.accounts[&caller].minted_gas, minted_before);
+        assert_eq!(chain.total_gas_supply, supply_before + GAS_COST_PQ_VETKD);
+        assert_eq!(chain.cumulative_gas_refunded, GAS_COST_PQ_VETKD);
+        assert!(matches!(
+            chain.completed_receipts.get(&call_id),
+            Some(ThresholdSyscallReceipt::SyscallFailed { .. })
+        ));
+        let gas_sum: u64 = chain
+            .accounts
+            .values()
+            .map(|a| a.minted_gas + a.received_gas)
+            .sum();
+        assert_eq!(gas_sum, chain.total_gas_supply);
+
+        // (e) The chain keeps producing blocks; the failed call is never retried.
+        assert!(chain.pending_syscalls.is_empty());
+        let next = chain.produce_and_finalize_block(val_acct, vec![]).unwrap();
+        assert!(next.delivered_receipts.is_empty());
+    }
+
+    #[test]
+    fn test_seeded_genesis_restores_certs_and_hedges_threshold_nonces() {
+        let seed = [7u8; 32];
+        let first = QuantumTrustPkiBlockchain::genesis_from_seed(&seed, None).unwrap();
+        let certs = first.genesis_certificates();
+        // Same seed => same committee keys, yet the signing ceremony itself is hedged.
+        let second = QuantumTrustPkiBlockchain::genesis_from_seed(&seed, None).unwrap();
+        assert_eq!(first.root_ca.transcript.pk_bytes, second.root_ca.transcript.pk_bytes);
+        assert_eq!(first.ica_apac.transcript.pk_bytes, second.ica_apac.transcript.pk_bytes);
+        assert_ne!(certs.root_cert_der, second.genesis_certificates().root_cert_der);
+        drop(second);
+        drop(first);
+
+        // Restart path: persisted certificates are verified and reused verbatim.
+        let mut pki = QuantumTrustPkiBlockchain::genesis_from_seed(&seed, Some(&certs)).unwrap();
+        assert_eq!(pki.genesis_certificates(), certs);
+        // Certificates that do not match the seed-derived keys, or were tampered with, are refused.
+        assert!(QuantumTrustPkiBlockchain::genesis_from_seed(&[8u8; 32], Some(&certs)).is_err());
+        let mut tampered = certs.clone();
+        let n = tampered.ica_cert_der.len();
+        tampered.ica_cert_der[n - 5] ^= 0x01;
+        assert!(QuantumTrustPkiBlockchain::genesis_from_seed(&seed, Some(&tampered)).is_err());
+
+        // Hedged nonces: signing the same message twice never reuses a pre-signature nonce.
+        let quorum: Vec<NodeId> = (1..=11).collect();
+        let (s1, _) = pki.root_ca.threshold_sign(&quorum, b"same message", b"ctx").unwrap();
+        let (s2, _) = pki.root_ca.threshold_sign(&quorum, b"same message", b"ctx").unwrap();
+        assert_ne!(s1, s2);
+        let root_pk = ml_dsa_65::PublicKey::try_from_bytes(pki.root_ca.transcript.pk_bytes).unwrap();
+        assert!(root_pk.verify(b"same message", &s1, b"ctx"));
+        assert!(root_pk.verify(b"same message", &s2, b"ctx"));
+        // Undersized, duplicated or foreign signer sets are rejected up-front.
+        assert!(pki.root_ca.threshold_sign(&quorum[..10], b"m", b"").is_err());
+        let mut dup = quorum.clone();
+        dup[10] = 1;
+        assert!(pki.root_ca.threshold_sign(&dup, b"m", b"").is_err());
+        let mut foreign = quorum.clone();
+        foreign[10] = 99;
+        assert!(pki.root_ca.threshold_sign(&foreign, b"m", b"").is_err());
     }
 
     #[test]
@@ -2584,6 +2827,8 @@ mod tests {
             schema_version: STORAGE_SCHEMA_VERSION,
             warning: "devnet-only".into(),
             genesis_seed: ByteArray::new([0xABu8; 32]),
+            root_cert_der: ByteBuf::new(),
+            ica_cert_der: ByteBuf::new(),
         };
         let ks_cbor = to_canonical_compact_vec(&ks).unwrap();
         let ks_val: CborValue = cbor2::from_slice(&ks_cbor).unwrap();
@@ -2613,8 +2858,8 @@ mod tests {
                 1,
                 pki.height,
                 &pki.smt_ct,
-                rng,
-            );
+            )
+            .unwrap();
             for wid in ["mirror-eu-1.example", "mirror-us-1.example"] {
                 let (_, wsk) = keygen_ml_dsa_65(rng);
                 head.add_mirror_cosignature(wid, &wsk).unwrap();
@@ -2782,6 +3027,7 @@ mod tests {
             identity: "id-1".into(),
             ciphertext: ct.clone(),
             tpk: tpk.clone(),
+            paid_gas: 50,
         });
         chain.pending_syscalls.push(QueuedThresholdSyscall::ThresholdX509Sign {
             call_id: 78,
@@ -2790,6 +3036,7 @@ mod tests {
             signer_quorum: vec![1, 2, 3, 4, 5, 6, 7, 8, 9],
             serial_be: ByteBuf::from(vec![0x12, 0x34, 0x56, 0x78]),
             tbs_der: ByteBuf::from(vec![0x30, 0x82, 0x01, 0x02]),
+            paid_gas: 120,
         });
         chain.completed_receipts.insert(
             75,
@@ -2940,6 +3187,9 @@ mod tests {
             serial_bytes: None,
             cert_der: None,
             winning_slot: None,
+            caller_account: None,
+            error: None,
+            refunded_gas: 0,
         };
         assert!(ThresholdSyscallReceipt::from_repr(bad_receipt).is_err());
 
@@ -2955,6 +3205,7 @@ mod tests {
             signer_quorum: vec![],
             serial_be: None,
             tbs_der: None,
+            paid_gas: 0,
         };
         assert!(QueuedThresholdSyscall::from_repr(bad_syscall).is_err());
 

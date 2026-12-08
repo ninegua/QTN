@@ -55,7 +55,7 @@ pub use crate::account_id::{
 use crate::dkg::PqKeyTranscript;
 use crate::fast_plane::{ConsensusBlockSignature, ConsensusPublicKey, FastConsensusPlane};
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
-use crate::p2p_node::{is_safe_dns_name, NetworkedP2pCluster};
+use crate::p2p_node::{is_safe_dns_name, NetworkedP2pCluster, GATEWAY_VETKD_SESSION_NAMESPACE};
 use crate::pki_chain::{
     DAcmeReplicaAttestation, RootTrack, DEFAULT_PUBLIC_CRL_URL, DEFAULT_PUBLIC_ICA_URL,
 };
@@ -65,7 +65,7 @@ use crate::pq_vetkd::{
 };
 use crate::ring::{os_seeded_rng, PK_BYTES, SIG_BYTES};
 use crate::shamir::NodeId;
-use crate::signer::aggregate_bundle_and_finalize;
+use crate::signer::{aggregate_bundle_and_finalize, ThresholdSignError};
 use crate::smt_ct::{
     cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256, SmtTreeSnapshot, SparseMerklePkiTree,
 };
@@ -1492,6 +1492,10 @@ pub enum QueuedThresholdSyscall {
         ciphertext: PqVetKdCiphertext,
         #[cbor(key = 7)]
         tpk: PqTransportPublicKey,
+        /// `Gas` prepaid in the enqueueing block (refunded on post-finality failure).
+        #[cbor(key = 11)]
+        #[serde(default)]
+        paid_gas: u64,
     },
     ThresholdX509Sign {
         #[cbor(key = 1)]
@@ -1506,6 +1510,10 @@ pub enum QueuedThresholdSyscall {
         serial_be: ByteBuf,
         #[cbor(key = 10)]
         tbs_der: ByteBuf,
+        /// `Gas` prepaid in the enqueueing block (refunded on post-finality failure).
+        #[cbor(key = 11)]
+        #[serde(default)]
+        paid_gas: u64,
     },
 }
 
@@ -1521,6 +1529,7 @@ impl QueuedThresholdSyscall {
                 identity,
                 ciphertext,
                 tpk,
+                paid_gas,
             } => {
                 sha3::Digest::update(&mut h, [0xA1]);
                 sha3::Digest::update(&mut h, call_id.to_be_bytes());
@@ -1529,6 +1538,7 @@ impl QueuedThresholdSyscall {
                 hash_str(&mut h, enforced_scope);
                 hash_str(&mut h, identity);
                 hash_vetkd_ct_and_tpk(&mut h, ciphertext, tpk);
+                sha3::Digest::update(&mut h, paid_gas.to_be_bytes());
             }
             Self::ThresholdX509Sign {
                 call_id,
@@ -1537,19 +1547,41 @@ impl QueuedThresholdSyscall {
                 signer_quorum,
                 serial_be,
                 tbs_der,
+                paid_gas,
             } => {
                 sha3::Digest::update(&mut h, [0xA2]);
                 sha3::Digest::update(&mut h, call_id.to_be_bytes());
                 sha3::Digest::update(&mut h, enqueued_height.to_be_bytes());
                 sha3::Digest::update(&mut h, caller_account);
+                sha3::Digest::update(&mut h, (signer_quorum.len() as u32).to_be_bytes());
                 for &id in signer_quorum {
                     sha3::Digest::update(&mut h, id.to_be_bytes());
                 }
                 hash_bytes(&mut h, serial_be);
                 hash_bytes(&mut h, tbs_der);
+                sha3::Digest::update(&mut h, paid_gas.to_be_bytes());
             }
         }
         sha3::Digest::finalize(h).into()
+    }
+
+    pub fn call_id(&self) -> u64 {
+        match self {
+            Self::VetKdDerive { call_id, .. } | Self::ThresholdX509Sign { call_id, .. } => *call_id,
+        }
+    }
+
+    pub fn caller_account(&self) -> AccountId {
+        match self {
+            Self::VetKdDerive { caller_account, .. }
+            | Self::ThresholdX509Sign { caller_account, .. } => *caller_account,
+        }
+    }
+
+    pub fn paid_gas(&self) -> u64 {
+        match self {
+            Self::VetKdDerive { paid_gas, .. } | Self::ThresholdX509Sign { paid_gas, .. } => *paid_gas,
+        }
     }
 }
 
@@ -1579,9 +1611,46 @@ pub enum ThresholdSyscallReceipt {
         #[cbor(key = 8)]
         winning_slot: usize,
     },
+    /// A post-finality syscall that could not be executed (replica rejection, exhausted
+    /// pre-signatures, malformed input, ...). The caller's prepaid `Gas` is refunded into its
+    /// consume-only `received_gas` and block production continues (failure isolation).
+    SyscallFailed {
+        #[cbor(key = 1)]
+        call_id: u64,
+        #[cbor(key = 2)]
+        completed_height: u64,
+        #[cbor(key = 9)]
+        caller_account: AccountId,
+        #[cbor(key = 10)]
+        error: String,
+        #[cbor(key = 11)]
+        refunded_gas: u64,
+    },
+}
+
+/// Maximum stored length of a `SyscallFailed::error` message.
+pub const MAX_SYSCALL_ERROR_BYTES: usize = 256;
+
+fn truncate_error(e: &str) -> String {
+    if e.len() <= MAX_SYSCALL_ERROR_BYTES {
+        return e.to_string();
+    }
+    let mut cut = MAX_SYSCALL_ERROR_BYTES;
+    while !e.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    e[..cut].to_string()
 }
 
 impl ThresholdSyscallReceipt {
+    pub fn call_id(&self) -> u64 {
+        match self {
+            Self::VetKdDerived { call_id, .. }
+            | Self::X509CertificateIssued { call_id, .. }
+            | Self::SyscallFailed { call_id, .. } => *call_id,
+        }
+    }
+
     fn digest(&self) -> Hash256 {
         let mut h = <Sha3_256 as sha3::Digest>::new();
         match self {
@@ -1619,6 +1688,20 @@ impl ThresholdSyscallReceipt {
                 hash_str(&mut h, serial_hex);
                 hash_bytes(&mut h, cert_der);
                 sha3::Digest::update(&mut h, (*winning_slot as u64).to_be_bytes());
+            }
+            Self::SyscallFailed {
+                call_id,
+                completed_height,
+                caller_account,
+                error,
+                refunded_gas,
+            } => {
+                sha3::Digest::update(&mut h, [0xB3]);
+                sha3::Digest::update(&mut h, call_id.to_be_bytes());
+                sha3::Digest::update(&mut h, completed_height.to_be_bytes());
+                sha3::Digest::update(&mut h, caller_account);
+                hash_str(&mut h, error);
+                sha3::Digest::update(&mut h, refunded_gas.to_be_bytes());
             }
         }
         sha3::Digest::finalize(h).into()
@@ -1699,6 +1782,16 @@ pub struct FinalizedBlockSummary {
     pub note: String,
 }
 
+/// Credential + mandatory Proof-of-Possession required to OPEN a new account via the devnet faucet.
+#[derive(Clone, Debug)]
+pub struct FaucetAccountOpening {
+    pub credential: PasskeyCredential,
+    pub derivation_nonce: u128,
+    pub pq_lock: bool,
+    /// `COSE_Sign1` PoP over `account_registration_pop_digest(...)` (same as `RegisterAccount`).
+    pub pop_cose_sign1: Vec<u8>,
+}
+
 /// Result returned when the unified HTTP ACME / PKI gateway settles a pure-BME `Gas` fee against `QuantumTrustChain`.
 #[derive(Clone, Debug, PartialEq, Eq, Cbor)]
 pub struct GatewayFeeReceipt {
@@ -1776,6 +1869,9 @@ pub struct ChainLedgerSnapshot {
     #[cbor(key = 21)]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserve_rate_votes: Vec<(AccountId, u64)>,
+    #[cbor(key = 22)]
+    #[serde(default)]
+    pub cumulative_gas_refunded: u64,
 }
 
 pub fn validate_passkey_credential(cred: &PasskeyCredential) -> Result<(), String> {
@@ -2008,6 +2104,67 @@ fn compute_accounts_root(accounts: &BTreeMap<AccountId, PasskeyAccountState>) ->
     hash_digest_list(b"QTN-ACCOUNTS-ROOT-V5|", &hashes)
 }
 
+/// Maximum length of a `PQ-vetKD` identity suffix (`CallAppVaultDerive`, `/pki/vetkd/derive`).
+pub const MAX_VETKD_IDENTITY_SUFFIX_BYTES: usize = 128;
+/// Maximum `PQ-vetKD` encrypted payload carried inside a queued syscall / HTTP request.
+pub const MAX_VETKD_PAYLOAD_BYTES: usize = 64 * 1024;
+
+/// Validates a `PQ-vetKD` identity suffix (`1..=128` bytes of `[A-Za-z0-9._:/@+-]`).
+pub fn validate_vetkd_identity_suffix(suffix: &str) -> Result<(), String> {
+    if suffix.is_empty() || suffix.len() > MAX_VETKD_IDENTITY_SUFFIX_BYTES {
+        return Err(format!(
+            "INVALID_VETKD_IDENTITY: suffix must be 1..={} bytes",
+            MAX_VETKD_IDENTITY_SUFFIX_BYTES
+        ));
+    }
+    if !suffix
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"._:/@+-".contains(&b))
+    {
+        return Err("INVALID_VETKD_IDENTITY: suffix contains forbidden characters".into());
+    }
+    Ok(())
+}
+
+/// Complete STAGE-1 validation of a `PQ-vetKD` derivation request: payload size, transport
+/// public key structure (exact `K_IBE` canonical polynomials) and the ciphertext ZK proof bound to
+/// the kernel-enforced `(scope, identity)`. Anything a replica would reject must be rejected here,
+/// BEFORE `Gas` is charged and the call is queued for post-finality execution.
+pub fn validate_vetkd_request(
+    mpk: &PqVetKdMasterPublicKey,
+    enforced_scope: &str,
+    enforced_identity: &str,
+    ciphertext: &PqVetKdCiphertext,
+    tpk: &PqTransportPublicKey,
+) -> Result<(), String> {
+    if ciphertext.encrypted_payload.len() > MAX_VETKD_PAYLOAD_BYTES {
+        return Err(format!(
+            "VETKD_PAYLOAD_TOO_LARGE: {} B > {} B",
+            ciphertext.encrypted_payload.len(),
+            MAX_VETKD_PAYLOAD_BYTES
+        ));
+    }
+    tpk.validate()
+        .map_err(|e| format!("INVALID_TRANSPORT_PUBLIC_KEY: {}", e))?;
+    verify_ciphertext_zk_proof(mpk, enforced_scope, enforced_identity, ciphertext)?;
+    Ok(())
+}
+
+/// Allocates the next on-chain syscall `call_id`. On-chain call IDs share the replicas' vetKD
+/// session tombstone space with gateway sessions, which live in the disjoint upper half
+/// (`GATEWAY_VETKD_SESSION_NAMESPACE`), so the two can never collide.
+fn allocate_call_id(next: &mut u64) -> Result<u64, String> {
+    let id = *next;
+    if id == 0 || id >= GATEWAY_VETKD_SESSION_NAMESPACE {
+        return Err("CALL_ID_SPACE_EXHAUSTED: on-chain syscall id outside the chain namespace".into());
+    }
+    *next = id + 1;
+    Ok(id)
+}
+
+/// Upper bound on pre-signature bundles consumed by one P2P threshold signing request.
+pub const MAX_P2P_SIGN_ATTEMPTS: usize = 8;
+
 pub struct QuantumTrustChain {
     pub chain_id: String,
     pub height: u64,
@@ -2020,6 +2177,8 @@ pub struct QuantumTrustChain {
     pub cumulative_gas_minted: u64,
     /// Cumulative `Gas` consumed across finalized blocks & gateway operations since genesis.
     pub cumulative_gas_consumed: u64,
+    /// Cumulative prepaid `Gas` refunded by `SyscallFailed` receipts since genesis.
+    pub cumulative_gas_refunded: u64,
     /// Dual-layer zero-oracle dynamic `QTN -> Gas` burn-rate controller (`r_reserve` + Stock-Flow).
     pub gas_rate: GasRateState,
     /// Rolling 30-day EMA tracker for demand-elastic burn recycling (`α = 25%`).
@@ -2057,6 +2216,8 @@ pub struct QuantumTrustChain {
     pub finalized_chain: Vec<FinalizedPublicBlock>,
     pub block_summaries: Vec<FinalizedBlockSummary>,
     pub last_block_header_hash: Hash256,
+    /// Total pre-signature bundles generated by this process (observability only).
+    pub presig_bundles_generated: u64,
     next_call_id: u64,
     rng: ChaCha20Rng,
 }
@@ -2123,6 +2284,7 @@ impl QuantumTrustChain {
             total_gas_supply: 0,
             cumulative_gas_minted: 0,
             cumulative_gas_consumed: 0,
+            cumulative_gas_refunded: 0,
             gas_rate: GasRateState::genesis(start_height),
             emission_ema: EmissionEmaState::genesis(start_height),
             reserve_rate_votes: BTreeMap::new(),
@@ -2150,6 +2312,7 @@ impl QuantumTrustChain {
             finalized_chain: Vec::new(),
             block_summaries: Vec::new(),
             last_block_header_hash: [0u8; 32],
+            presig_bundles_generated: 0,
             next_call_id: 1,
             rng: os_seeded_rng(),
         }
@@ -2538,17 +2701,20 @@ impl QuantumTrustChain {
         Ok(burn_uqtn)
     }
 
-    /// **Devnet Faucet helper**: registers a new account if absent (verifying `derivation_nonce`
-    /// and rejecting reserved `0..=u32::MAX` IDs), or tops up an existing non-reserved account's
-    /// `liquid_uqtn`, `locked_bond_uqtn`, and optional devnet `add_gas` (credited to `minted_gas`)
-    /// while maintaining strict supply accounting. (Mainnet `Gas` is minted exclusively via permanent `QTN` burns.)
-    #[allow(clippy::too_many_arguments)]
+    /// **Devnet Faucet helper** (unauthenticated HTTP route, disabled by default):
+    /// - An EXISTING account is only ever topped up (`liquid_uqtn`, `locked_bond_uqtn`, optional
+    ///   devnet `minted_gas`). Its credentials, `pq_lock`, guardian and nonce are NEVER touched —
+    ///   the faucet can not be used to inject keys into (i.e. take over) somebody else's account.
+    /// - A NEW account requires `opening`: a canonical credential whose `derive_account_id(...)`
+    ///   matches `account_id` AND a mandatory `COSE_Sign1` Proof-of-Possession signed by that key
+    ///   (identical to `RegisterAccount::initial_pop`).
+    ///
+    /// Reserved `0..=u32::MAX` IDs are rejected and strict supply accounting is maintained.
+    /// (Mainnet `Gas` is minted exclusively via permanent `QTN` burns.)
     pub fn faucet_credit_devnet(
         &mut self,
         account_id: AccountId,
-        initial_cred: Option<PasskeyCredential>,
-        derivation_nonce: u128,
-        pq_lock: bool,
+        opening: Option<FaucetAccountOpening>,
         add_bond_uqtn: u64,
         add_liquid_uqtn: u64,
         add_gas: u64,
@@ -2585,10 +2751,7 @@ impl QuantumTrustChain {
                 .total_liquid_and_locked_supply_uqtn
                 .checked_add(added)
                 .ok_or("total supply overflow")?;
-            if let Some(cred) = initial_cred {
-                validate_passkey_credential(&cred)?;
-                acct.credentials.entry(cred.cred_id.clone()).or_insert(cred);
-            }
+            // NOTE: `opening` (if any) is deliberately ignored for existing accounts.
             acct.locked_bond_uqtn = new_bond;
             acct.liquid_uqtn = new_liquid;
             acct.minted_gas = new_minted_gas;
@@ -2596,12 +2759,30 @@ impl QuantumTrustChain {
             self.total_gas_supply = new_total_gas;
             self.cumulative_gas_minted = new_cum_gas_minted;
         } else {
-            let cred = initial_cred.ok_or("initial_cred required when creating a new account")?;
+            let opening = opening.ok_or(
+                "FAUCET_POP_REQUIRED: opening a new account requires a credential plus a COSE_Sign1 Proof-of-Possession",
+            )?;
+            validate_passkey_credential(&opening.credential)?;
+            verify_user_account_derivation(
+                account_id,
+                opening.credential.alg,
+                &opening.credential.public_key_bytes,
+                opening.derivation_nonce,
+            )
+            .map_err(|e| e.to_string())?;
+            verify_account_registration_pop(
+                &self.chain_id,
+                account_id,
+                opening.derivation_nonce,
+                &opening.credential,
+                opening.pq_lock,
+                &opening.pop_cose_sign1,
+            )?;
             self.register_derived_account(
                 account_id,
-                cred,
-                derivation_nonce,
-                pq_lock,
+                opening.credential,
+                opening.derivation_nonce,
+                opening.pq_lock,
                 add_bond_uqtn,
                 add_liquid_uqtn,
             )?;
@@ -2646,8 +2827,118 @@ impl QuantumTrustChain {
             }
             self.public_bundle_queue.push_back(pub_b);
             generated += 1;
+            self.presig_bundles_generated = self.presig_bundles_generated.saturating_add(1);
         }
         Ok(generated)
+    }
+
+    /// Read-only affordability check for a gateway operation (`payer` prepaid `Gas`, or an EAB
+    /// sponsor's `Gas` + on-demand `QTN -> Gas` burn capacity). Run it BEFORE asking replicas to do
+    /// expensive work so unfunded callers can not consume threshold resources for free.
+    pub fn preflight_gateway_fee(
+        &self,
+        payer_account: AccountId,
+        sponsor: Option<(AccountId, String)>,
+        gas_cost: u64,
+    ) -> Result<(), String> {
+        if gas_cost == 0 {
+            return Ok(());
+        }
+        match sponsor {
+            Some((sponsor_acct, sid)) => {
+                let sa = self
+                    .accounts
+                    .get(&sponsor_acct)
+                    .ok_or("unknown EAB sponsor account")?;
+                let shortfall = gas_cost.saturating_sub(sa.total_gas());
+                if shortfall == 0 {
+                    return Ok(());
+                }
+                let rate = self.next_block_gas_mint_rate_uqtn();
+                let need = shortfall
+                    .checked_mul(rate)
+                    .ok_or("sponsor burn quote overflow")?;
+                if sa.liquid_uqtn < need {
+                    return Err(format!(
+                        "INSUFFICIENT_SPONSOR_QTN: sponsor '{}' needs {} uQTN to mint {} Gas, has {}",
+                        sid, need, shortfall, sa.liquid_uqtn
+                    ));
+                }
+                Ok(())
+            }
+            None => {
+                let pa = self
+                    .accounts
+                    .get(&payer_account)
+                    .ok_or("unknown payer account (fund via burn-gas, faucet, or attach an EAB sponsor)")?;
+                if pa.total_gas() < gas_cost {
+                    return Err(format!(
+                        "INSUFFICIENT_GAS: need {} Gas, have {} Gas",
+                        gas_cost,
+                        pa.total_gas()
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Threshold-signs `msg` (X.509 `TBSCertificate`/`TBSCertList`, RFC 9881 `ctx = b""`) over the
+    /// authenticated P2P replica cluster. Shared by block execution and the ACME gateway:
+    /// - pre-signature bundles are replenished on demand (fresh OS-entropy nonces),
+    /// - FIPS 204 rejection retries are bounded by [`MAX_P2P_SIGN_ATTEMPTS`],
+    /// - identifiable aborts (Byzantine shares) fail immediately with the culprit list.
+    pub fn p2p_threshold_sign(
+        &mut self,
+        signer_set: &[NodeId],
+        msg: &[u8],
+    ) -> Result<([u8; SIG_BYTES], usize), String> {
+        for _ in 0..MAX_P2P_SIGN_ATTEMPTS {
+            self.ensure_presig_bundles(2, 4)?;
+            let pub_b = self
+                .public_bundle_queue
+                .pop_front()
+                .ok_or("no pre-signature bundle available")?;
+            let shares = self
+                .p2p_cluster
+                .request_threshold_shares(&pub_b, signer_set, msg)?;
+            match aggregate_bundle_and_finalize(
+                &self.ica_transcript,
+                &pub_b,
+                signer_set,
+                &shares,
+                None,
+                None,
+                msg,
+                b"",
+            ) {
+                Ok(done) => return Ok((done.signature, done.winning_slot)),
+                Err(ThresholdSignError::AllSlotsRejected { .. }) => continue,
+                Err(ThresholdSignError::MaliciousShareDetected { disputed_slot, .. }) => {
+                    let openings = self.p2p_cluster.request_disputed_slot_masks(
+                        pub_b.bundle_id,
+                        disputed_slot,
+                        signer_set,
+                    );
+                    let audited = aggregate_bundle_and_finalize(
+                        &self.ica_transcript,
+                        &pub_b,
+                        signer_set,
+                        &shares,
+                        Some(&openings),
+                        None,
+                        msg,
+                        b"",
+                    );
+                    return Err(format!("BYZANTINE_THRESHOLD_SHARE: {:?}", audited));
+                }
+                Err(e) => return Err(format!("threshold signing error: {:?}", e)),
+            }
+        }
+        Err(format!(
+            "THRESHOLD_SIGN_EXHAUSTED: no accepted slot after {} pre-signature bundles",
+            MAX_P2P_SIGN_ATTEMPTS
+        ))
     }
 
     /// Settles a unified gateway service call (`ACME`, `PQ-ICCSA`, `PQ-vetKD`) under the E-RoT
@@ -2948,6 +3239,7 @@ impl QuantumTrustChain {
                 .iter()
                 .map(|(a, r)| (*a, *r))
                 .collect(),
+            cumulative_gas_refunded: self.cumulative_gas_refunded,
         }
     }
 
@@ -2995,6 +3287,7 @@ impl QuantumTrustChain {
         self.total_gas_supply = snap.total_gas_supply;
         self.cumulative_gas_minted = snap.cumulative_gas_minted;
         self.cumulative_gas_consumed = snap.cumulative_gas_consumed;
+        self.cumulative_gas_refunded = snap.cumulative_gas_refunded;
         self.gas_rate = snap.gas_rate;
         self.emission_ema = snap.emission_ema;
         self.reserve_rate_votes = snap.reserve_rate_votes.into_iter().collect();
@@ -3245,16 +3538,17 @@ impl QuantumTrustChain {
                 SystemPrimitivePayload::CallAppVaultDerive {
                     identity_suffix,
                     ciphertext,
-                    ..
+                    tpk,
                 } => {
+                    validate_vetkd_identity_suffix(identity_suffix)?;
                     let enforced_scope = compute_kernel_vetkd_scope("dmsg-vault");
                     let bound_id = format!("{}:{}", tx.sender, identity_suffix);
-                    verify_ciphertext_zk_proof(&self.vetkd_mpk, &enforced_scope, &bound_id, ciphertext)?;
+                    validate_vetkd_request(&self.vetkd_mpk, &enforced_scope, &bound_id, ciphertext, tpk)?;
                 }
                 SystemPrimitivePayload::CallTimelockDerive {
                     unlock_height,
                     ciphertext,
-                    ..
+                    tpk,
                 } => {
                     if new_height < *unlock_height {
                         return Err(format!(
@@ -3264,7 +3558,7 @@ impl QuantumTrustChain {
                     }
                     let enforced_scope = compute_kernel_vetkd_scope("timelock-seal");
                     let bound_id = format!("unlock_height:{}", unlock_height);
-                    verify_ciphertext_zk_proof(&self.vetkd_mpk, &enforced_scope, &bound_id, ciphertext)?;
+                    validate_vetkd_request(&self.vetkd_mpk, &enforced_scope, &bound_id, ciphertext, tpk)?;
                 }
                 SystemPrimitivePayload::RotateOrAddPasskey {
                     new_cred,
@@ -3857,8 +4151,7 @@ impl QuantumTrustChain {
                     ciphertext,
                     tpk,
                 } => {
-                    let call_id = staged_next_call_id;
-                    staged_next_call_id += 1;
+                    let call_id = allocate_call_id(&mut staged_next_call_id)?;
                     let enforced_scope = compute_kernel_vetkd_scope("dmsg-vault");
                     let bound_id = format!("{}:{}", tx.sender, identity_suffix);
                     newly_queued_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
@@ -3869,6 +4162,7 @@ impl QuantumTrustChain {
                         identity: bound_id,
                         ciphertext,
                         tpk,
+                        paid_gas: gas_cost,
                     });
                 }
                 SystemPrimitivePayload::CallTimelockDerive {
@@ -3876,8 +4170,7 @@ impl QuantumTrustChain {
                     ciphertext,
                     tpk,
                 } => {
-                    let call_id = staged_next_call_id;
-                    staged_next_call_id += 1;
+                    let call_id = allocate_call_id(&mut staged_next_call_id)?;
                     let enforced_scope = compute_kernel_vetkd_scope("timelock-seal");
                     let bound_id = format!("unlock_height:{}", unlock_height);
                     newly_queued_syscalls.push(QueuedThresholdSyscall::VetKdDerive {
@@ -3888,6 +4181,7 @@ impl QuantumTrustChain {
                         identity: bound_id,
                         ciphertext,
                         tpk,
+                        paid_gas: gas_cost,
                     });
                 }
                 SystemPrimitivePayload::RegisterMtcCert {
@@ -3945,8 +4239,7 @@ impl QuantumTrustChain {
                     } else {
                         DEFAULT_LEAF_VALIDITY_DAYS
                     };
-                    let call_id = staged_next_call_id;
-                    staged_next_call_id += 1;
+                    let call_id = allocate_call_id(&mut staged_next_call_id)?;
                     let serial_be = generate_random_serial_16(&mut temp_rng);
                     let spki_sha256: Hash256 =
                         <Sha256 as sha2::Digest>::digest(encode_spki_ml_dsa_65(&subject_pk)).into();
@@ -4002,6 +4295,7 @@ impl QuantumTrustChain {
                         signer_quorum: validated_x509_quorum,
                         serial_be: ByteBuf::from(serial_be),
                         tbs_der: ByteBuf::from(tbs_der),
+                        paid_gas: gas_cost,
                     });
                 }
             }
@@ -4010,12 +4304,17 @@ impl QuantumTrustChain {
         // =========================================================================
         // STAGE 2: Execute Post-Finality Threshold Syscalls queued at Block `h - 1`
         // (Only runs AFTER all candidate_txs succeeded!)
+        //
+        // FAILURE ISOLATION: every queued syscall yields exactly one receipt. A syscall that can
+        // not be executed produces `SyscallFailed` and refunds its prepaid `Gas` (into the
+        // caller's consume-only `received_gas`); it can NEVER abort block production.
         // =========================================================================
         let ready_syscalls = std::mem::take(&mut self.pending_syscalls);
         let mut delivered_receipts = Vec::with_capacity(ready_syscalls.len());
+        let mut block_gas_refunded = 0u64;
         let default_vetkd_quorum: Vec<NodeId> = (1..=self.vetkd_mpk.threshold as u32).collect();
 
-        for (idx, call) in ready_syscalls.iter().enumerate() {
+        for call in &ready_syscalls {
             let res: Result<ThresholdSyscallReceipt, String> = match call {
                 QueuedThresholdSyscall::VetKdDerive {
                     call_id,
@@ -4047,78 +4346,46 @@ impl QuantumTrustChain {
                     serial_be,
                     tbs_der,
                     ..
-                } => {
-                    let mut signed_opt = None;
-                    for _attempt in 0..4 {
-                        self.ensure_presig_bundles(1, 2)?;
-                        let Some(pub_b) = self.public_bundle_queue.pop_front() else {
-                            break;
-                        };
-                        let shares = self.p2p_cluster.request_threshold_shares(
-                            &pub_b,
-                            signer_quorum,
-                            tbs_der,
-                        )?;
-                        match aggregate_bundle_and_finalize(
-                            &self.ica_transcript,
-                            &pub_b,
-                            signer_quorum,
-                            &shares,
-                            None,
-                            None,
-                            tbs_der,
-                            b"",
-                        ) {
-                            Ok(done) => {
-                                signed_opt = Some((done.signature, done.winning_slot));
-                                break;
-                            }
-                            Err(crate::signer::ThresholdSignError::AllSlotsRejected { .. }) => {
-                                continue;
-                            }
-                            Err(crate::signer::ThresholdSignError::MaliciousShareDetected {
-                                disputed_slot,
-                                ..
-                            }) => {
-                                let openings = self.p2p_cluster.request_disputed_slot_masks(
-                                    pub_b.bundle_id,
-                                    disputed_slot,
-                                    signer_quorum,
-                                );
-                                let audited = aggregate_bundle_and_finalize(
-                                    &self.ica_transcript,
-                                    &pub_b,
-                                    signer_quorum,
-                                    &shares,
-                                    Some(&openings),
-                                    None,
-                                    tbs_der,
-                                    b"",
-                                );
-                                return Err(format!("byzantine threshold share: {:?}", audited));
-                            }
-                            Err(e) => return Err(format!("threshold sign failed: {:?}", e)),
-                        }
-                    }
-                    let (sig, win_slot) =
-                        signed_opt.ok_or("exhausted PreSignatureBundles in block execution")?;
-                    let cert_der = assemble_x509_certificate_der(tbs_der, &sig);
-                    Ok(ThresholdSyscallReceipt::X509CertificateIssued {
+                } => self.p2p_threshold_sign(signer_quorum, tbs_der).map(|(sig, win_slot)| {
+                    ThresholdSyscallReceipt::X509CertificateIssued {
                         call_id: *call_id,
                         completed_height: new_height,
                         serial_hex: hex::encode(serial_be),
-                        cert_der: ByteBuf::from(cert_der),
+                        cert_der: ByteBuf::from(assemble_x509_certificate_der(tbs_der, &sig)),
                         winning_slot: win_slot,
-                    })
-                }
+                    }
+                }),
             };
 
             match res {
                 Ok(rec) => delivered_receipts.push(rec),
                 Err(e) => {
-                    // Restore unexecuted syscalls so nothing is silently lost!
-                    self.pending_syscalls = ready_syscalls[idx..].to_vec();
-                    return Err(e);
+                    let caller = call.caller_account();
+                    let refund = call.paid_gas();
+                    let mut refunded = 0u64;
+                    if refund > 0 {
+                        if let Some(acct) = staged_accounts.get_mut(&caller) {
+                            let new_recv = acct.received_gas.checked_add(refund);
+                            let new_total = new_recv.and_then(|r| r.checked_add(acct.minted_gas));
+                            let new_supply = staged_total_gas_supply.checked_add(refund);
+                            let new_block_refund = block_gas_refunded.checked_add(refund);
+                            if let (Some(r), Some(_), Some(sup), Some(br)) =
+                                (new_recv, new_total, new_supply, new_block_refund)
+                            {
+                                acct.received_gas = r;
+                                staged_total_gas_supply = sup;
+                                block_gas_refunded = br;
+                                refunded = refund;
+                            }
+                        }
+                    }
+                    delivered_receipts.push(ThresholdSyscallReceipt::SyscallFailed {
+                        call_id: call.call_id(),
+                        completed_height: new_height,
+                        caller_account: caller,
+                        error: truncate_error(&e),
+                        refunded_gas: refunded,
+                    });
                 }
             }
         }
@@ -4138,21 +4405,30 @@ impl QuantumTrustChain {
             burned_uqtn,
             new_total_supply,
             new_cum_burned,
-        ) = self.settle_five_pools_on(
+        ) = match self.settle_five_pools_on(
             &mut staged_accounts,
             &mut staged_ema,
             proposer_account,
             new_height,
             block_gas_mint_burned_uqtn,
-        )?;
-        let new_cum_gas_minted = self
-            .cumulative_gas_minted
-            .checked_add(block_gas_minted)
-            .ok_or("cumulative gas minted overflow")?;
-        let new_cum_gas_consumed = self
-            .cumulative_gas_consumed
-            .checked_add(block_gas_consumed)
-            .ok_or("cumulative gas consumed overflow")?;
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                // Never lose queued syscalls on an (overflow-only) settlement failure.
+                self.pending_syscalls = ready_syscalls;
+                return Err(e);
+            }
+        };
+        let cum = (
+            self.cumulative_gas_minted.checked_add(block_gas_minted),
+            self.cumulative_gas_consumed.checked_add(block_gas_consumed),
+            self.cumulative_gas_refunded.checked_add(block_gas_refunded),
+        );
+        let (Some(new_cum_gas_minted), Some(new_cum_gas_consumed), Some(new_cum_gas_refunded)) = cum
+        else {
+            self.pending_syscalls = ready_syscalls;
+            return Err("cumulative gas accounting overflow".into());
+        };
 
         // Commit staged state atomically
         self.accounts = staged_accounts;
@@ -4166,15 +4442,12 @@ impl QuantumTrustChain {
         self.total_gas_supply = staged_total_gas_supply;
         self.cumulative_gas_minted = new_cum_gas_minted;
         self.cumulative_gas_consumed = new_cum_gas_consumed;
+        self.cumulative_gas_refunded = new_cum_gas_refunded;
         self.pending_syscalls = newly_queued_syscalls;
         self.total_liquid_and_locked_supply_uqtn = new_total_supply;
         self.cumulative_burned_uqtn = new_cum_burned;
         for rec in &delivered_receipts {
-            let cid = match rec {
-                ThresholdSyscallReceipt::VetKdDerived { call_id, .. }
-                | ThresholdSyscallReceipt::X509CertificateIssued { call_id, .. } => *call_id,
-            };
-            self.completed_receipts.insert(cid, rec.clone());
+            self.completed_receipts.insert(rec.call_id(), rec.clone());
         }
 
         // =========================================================================

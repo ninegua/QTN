@@ -33,8 +33,9 @@
 
 use crate::account_id::{canonicalize_public_key_bytes, parse_u128_nonce_str};
 use crate::chain_kernel::{
-    block_base_emission_uqtn, derive_account_id, AccountId, ChainLedgerSnapshot, CosePasskeyAlg,
-    GatewayFeeReceipt, PasskeyCredential, QuantumTrustChain, SignedPasskeyTx, BURN_RECYCLE_BPS,
+    block_base_emission_uqtn, derive_account_id, validate_vetkd_identity_suffix,
+    validate_vetkd_request, AccountId, ChainLedgerSnapshot, CosePasskeyAlg,
+    FaucetAccountOpening, GatewayFeeReceipt, PasskeyCredential, QuantumTrustChain, SignedPasskeyTx, BURN_RECYCLE_BPS,
     EMISSION_DECAY_STEP_BLOCKS, EPOCH_BLOCKS, GAS_COST_LIGHT_STATE, GAS_COST_MTC_ENTRY,
     GAS_COST_MTC_SHORTLIVED, GAS_COST_PQ_VETKD, GAS_COST_REVOCATION, GAS_COST_THRESHOLD_X509,
     GAS_COST_THRESHOLD_X509_SHORTLIVED, GAS_RATE_WINDOW_BLOCKS, INITIAL_BLOCK_REWARD_UQTN,
@@ -51,17 +52,17 @@ use crate::mtc_cqrp::{
 };
 use crate::p2p_node::{
     is_safe_acme_dns_identifier, spawn_replica_tcp_daemon, NetworkedP2pCluster,
-    SignedNodeAcmeAttestation,
+    SignedNodeAcmeAttestation, GATEWAY_VETKD_SESSION_NAMESPACE,
 };
 use crate::pki_chain::{PkiBlockHeader, QuantumTrustPkiBlockchain, ThresholdCaCommittee};
 use crate::pq_vetkd::{run_pq_vetkd_dkg, PqTransportPublicKey, PqVetKdCiphertext};
-use crate::ring::{ct_eq_bytes, os_seeded_rng, PK_BYTES, SIG_BYTES};
+use crate::ring::{ct_eq_bytes, derive_subseed, os_seeded_rng, subseed_rng, PK_BYTES, SIG_BYTES};
 use crate::shamir::{setup_pairwise_prf_network, NodeId};
-use crate::signer::{aggregate_bundle_and_finalize, ThresholdSignError};
 use crate::smt_ct::{cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256};
 use crate::storage::{
-    load_compact_cbor_if_exists, load_or_create_devnet_seed, replica_wal_path,
-    save_compact_cbor_atomic, state_snapshot_path, STORAGE_SCHEMA_VERSION,
+    load_compact_cbor_if_exists, load_or_create_devnet_keystore, persist_genesis_certificates,
+    replica_wal_path, save_compact_cbor_atomic, state_snapshot_path, DevnetKeystoreFile,
+    STORAGE_SCHEMA_VERSION,
 };
 use crate::time_util::{
     compute_ari_window_rfc3339, format_rfc3339_from_unix, leaf_validity_window, unix_now_secs,
@@ -79,7 +80,7 @@ use fips204::traits::{KeyGen, SerDes, Verifier as FipsVerifier};
 use p256::ecdsa::signature::Verifier as P256Verifier;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use p256::EncodedPoint;
-use rand::{RngExt, SeedableRng};
+use rand::RngExt;
 use rand_chacha::ChaCha20Rng;
 use cbor2::Cbor;
 use serde::{Deserialize, Serialize};
@@ -94,6 +95,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+use zeroize::Zeroize;
 
 const MAX_HTTP_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_HTTP_HEADERS: usize = 64;
@@ -106,28 +108,33 @@ pub const DEFAULT_DEVNET_SPONSOR_SECRET: &str = "qtn-devnet-sponsor-hmac-secret-
 pub const GATEWAY_PROPOSER_ACCOUNT: AccountId = AccountId::GATEWAY_PROPOSER;
 
 /// Configuration for launching a QuantumTrust `v0.5.0` Unified ACME v2 & Chain RPC Node.
+///
+/// [`GatewayConfig::default`] is **secure by default**: public-DNS HTTP-01 with the private-IP
+/// SSRF guard, no faucet, no ACME welcome grant and no EAB sponsor keys. Local development
+/// conveniences must be enabled explicitly ([`GatewayConfig::devnet_local`] / `--dev`).
 #[derive(Clone, Debug)]
 pub struct GatewayConfig {
     pub bind_addr: String,
     /// Optional external base URL when deployed behind an HTTPS reverse proxy (e.g. Caddy/Nginx).
     pub public_base_url: Option<String>,
+    /// Loopback HTTP-01 challenge port (only used when `allow_loopback_http01 == true`).
     pub default_http01_port: u16,
-    /// `true` for local loopback testing (`127.0.0.1:<port>`); `false` resolves real public DNS
-    /// port 80 and blocks private/loopback IP ranges (SSRF protection).
+    /// `true` ONLY for local loopback testing (`127.0.0.1:<port>`, whoever controls that local
+    /// port can pass HTTP-01 for ANY domain); `false` (default) resolves real public DNS port 80
+    /// and blocks private/loopback IP ranges (SSRF protection).
     pub allow_loopback_http01: bool,
-    /// Optional DNS resolver `ip:port` for RFC 8555 §8.4 `dns-01` TXT challenges (e.g. `1.1.1.1:53`
-    /// or a local mock UDP resolver `127.0.0.1:18853`).
+    /// Optional DNS resolver `ip:port` for RFC 8555 §8.4 `dns-01` TXT challenges and RFC 8659
+    /// CAA checks (e.g. `1.1.1.1:53` or a local mock UDP resolver `127.0.0.1:18853`).
     pub dns_resolver: Option<String>,
     /// Optional directory for persistent `state.cbor`, `devnet_keys.cbor`, and `wal/replica-*.wal`.
     pub data_dir: Option<PathBuf>,
-    /// Enables `POST /chain/faucet` on local devnets (disable on public/incentivized testnets!).
+    /// Enables the UNAUTHENTICATED `POST /chain/faucet` (local devnets only; default `false`).
     pub devnet_faucet_enabled: bool,
-    /// When `true` (default in devnet), newly created non-EAB ACME accounts receive a welcome
-    /// onboarding grant (`50 QTN` liquid + `1,000 Gas` minted by burning `QTN` at the active rate)
-    /// so Certbot/E2E exercise real pure-BME `Gas` consumption & `QTN` burns. Set `false`
-    /// (`--strict-billing`) to require manual funding via faucet/`burn-gas` or valid EAB sponsor binding.
+    /// When `true`, newly created non-EAB ACME accounts receive a welcome onboarding grant
+    /// (`50 QTN` liquid + `1,000 Gas` minted by burning `QTN` at the active rate) so Certbot/E2E
+    /// exercise real pure-BME `Gas` consumption & `QTN` burns. Default `false`.
     pub auto_fund_devnet_acme: bool,
-    /// Registered Web2 Sponsor EAB HMAC-SHA256 keys (`kid -> raw secret bytes`).
+    /// Registered Web2 Sponsor EAB HMAC-SHA256 keys (`kid -> raw secret bytes`). Default: none.
     pub sponsor_eab_keys: BTreeMap<String, Vec<u8>>,
     /// Optional explicit mapping of sponsor `kid -> AccountId` (standard registered on-chain account).
     /// When omitted on devnet genesis, a real `ML-DSA-65` keypair is generated and its `AccountId`
@@ -137,23 +144,76 @@ pub struct GatewayConfig {
 
 impl Default for GatewayConfig {
     fn default() -> Self {
-        let mut sponsors = BTreeMap::new();
-        sponsors.insert(
-            DEFAULT_DEVNET_SPONSOR_KID.to_string(),
-            DEFAULT_DEVNET_SPONSOR_SECRET.as_bytes().to_vec(),
-        );
         Self {
             bind_addr: "127.0.0.1:18880".to_string(),
             public_base_url: None,
             default_http01_port: 18881,
-            allow_loopback_http01: true,
+            allow_loopback_http01: false,
             dns_resolver: None,
             data_dir: None,
-            devnet_faucet_enabled: true,
-            auto_fund_devnet_acme: true,
-            sponsor_eab_keys: sponsors,
+            devnet_faucet_enabled: false,
+            auto_fund_devnet_acme: false,
+            sponsor_eab_keys: BTreeMap::new(),
             sponsor_account_overrides: BTreeMap::new(),
         }
+    }
+}
+
+impl GatewayConfig {
+    /// Single-host developer profile (`qtn-core --serve --dev`): loopback HTTP-01, devnet faucet,
+    /// ACME welcome grant and the well-known devnet EAB sponsor key. NEVER expose such a node.
+    pub fn devnet_local() -> Self {
+        let mut cfg = Self::default();
+        cfg.enable_devnet_conveniences();
+        cfg
+    }
+
+    /// Turns on every insecure local-development convenience (see [`Self::devnet_local`]).
+    pub fn enable_devnet_conveniences(&mut self) {
+        self.allow_loopback_http01 = true;
+        self.devnet_faucet_enabled = true;
+        self.auto_fund_devnet_acme = true;
+        self.enable_devnet_sponsor();
+    }
+
+    /// Registers the publicly known devnet EAB sponsor (`devnet-sponsor-1`).
+    pub fn enable_devnet_sponsor(&mut self) {
+        self.sponsor_eab_keys.insert(
+            DEFAULT_DEVNET_SPONSOR_KID.to_string(),
+            DEFAULT_DEVNET_SPONSOR_SECRET.as_bytes().to_vec(),
+        );
+    }
+
+    /// Lists the enabled features that are unsafe on a network-reachable node.
+    pub fn insecure_dev_features(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.allow_loopback_http01 {
+            out.push("loopback HTTP-01 (any local process can validate any domain)");
+        }
+        if self.devnet_faucet_enabled {
+            out.push("unauthenticated POST /chain/faucet");
+        }
+        if self.auto_fund_devnet_acme {
+            out.push("ACME welcome grant (free QTN + Gas per new account)");
+        }
+        if self
+            .sponsor_eab_keys
+            .get(DEFAULT_DEVNET_SPONSOR_KID)
+            .is_some_and(|k| k.as_slice() == DEFAULT_DEVNET_SPONSOR_SECRET.as_bytes())
+        {
+            out.push("publicly known devnet EAB sponsor secret");
+        }
+        out
+    }
+
+    /// `true` when the HTTP listener or the advertised base URL is reachable beyond loopback.
+    pub fn is_network_exposed(&self) -> bool {
+        let bind_loopback = self
+            .bind_addr
+            .parse::<SocketAddr>()
+            .map(|a| a.ip().is_loopback())
+            .unwrap_or(false);
+        !bind_loopback || self.public_base_url.is_some()
     }
 }
 
@@ -632,6 +692,9 @@ struct FaucetHttpRequest {
     public_key_hex: Option<String>,
     #[serde(default)]
     pq_lock: bool,
+    /// Hex `COSE_Sign1` Proof-of-Possession (mandatory when the account does not exist yet).
+    #[serde(default)]
+    pop_hex: Option<String>,
     #[serde(default)]
     add_bond_uqtn: u64,
     #[serde(default)]
@@ -702,7 +765,7 @@ pub struct AcmeGatewayState {
     pub chain: QuantumTrustChain,
     /// Devnet Root CA committee kept in-process ONLY so `latest_mtc_tree_head` rolls automatically
     /// after every issuance/revocation (production uses remote offline/HSM root window ceremonies).
-    root_ca: ThresholdCaCommittee,
+    root_ca: Box<ThresholdCaCommittee>,
     mirror_witness_sks: BTreeMap<String, [u8; ml_dsa_65::SK_LEN]>,
     pub mirror_witness_pks: BTreeMap<String, [u8; PK_BYTES]>,
     pub root_pk_bytes: [u8; PK_BYTES],
@@ -731,7 +794,6 @@ pub struct AcmeGatewayState {
     pub metrics_certs_issued: u64,
     pub metrics_certs_revoked: u64,
     pub metrics_vetkd_derived: u64,
-    pub metrics_presig_refills: u64,
     pub rng: ChaCha20Rng,
 }
 
@@ -761,73 +823,35 @@ impl AcmeGatewayState {
         signer_set: &[NodeId],
         tbs_der: &[u8],
     ) -> Result<([u8; SIG_BYTES], usize), String> {
-        for _attempt in 0..4 {
-            let refilled = self.chain.ensure_presig_bundles(2, 4)?;
-            if refilled > 0 {
-                self.metrics_presig_refills += refilled as u64;
-            }
-            let Some(pub_bundle) = self.chain.public_bundle_queue.pop_front() else {
-                break;
-            };
-            let shares = self
-                .chain
-                .p2p_cluster
-                .request_threshold_shares(&pub_bundle, signer_set, tbs_der)?;
-            match aggregate_bundle_and_finalize(
-                &self.chain.ica_transcript,
-                &pub_bundle,
-                signer_set,
-                &shares,
-                None,
-                None,
-                tbs_der,
-                b"",
-            ) {
-                Ok(done) => return Ok((done.signature, done.winning_slot)),
-                Err(ThresholdSignError::AllSlotsRejected { .. }) => continue,
-                Err(ThresholdSignError::MaliciousShareDetected { disputed_slot, .. }) => {
-                    let openings = self.chain.p2p_cluster.request_disputed_slot_masks(
-                        pub_bundle.bundle_id,
-                        disputed_slot,
-                        signer_set,
-                    );
-                    let audited = aggregate_bundle_and_finalize(
-                        &self.chain.ica_transcript,
-                        &pub_bundle,
-                        signer_set,
-                        &shares,
-                        Some(&openings),
-                        None,
-                        tbs_der,
-                        b"",
-                    );
-                    return Err(format!("byzantine threshold share detected: {:?}", audited));
-                }
-                Err(e) => return Err(format!("threshold signing error: {:?}", e)),
-            }
-        }
-        Err("threshold signing failed after pre-signature replenishment retries".into())
+        self.chain.p2p_threshold_sign(signer_set, tbs_der)
     }
 
     /// Re-signs `latest_mtc_tree_head` (`11-of-16` Root quorum + 2 independent mirror cosignatures)
     /// so Relying Parties always observe a live window matching the current SMT-CT root!
     pub fn roll_mtc_tree_head(&mut self) {
-        self.mtc_window_id += 1;
+        let next_window = self.mtc_window_id.saturating_add(1);
         let root_quorum: Vec<NodeId> = (1..=self.root_ca.transcript.threshold as u32).collect();
-        let mut head = issue_threshold_mtc_tree_head(
+        match issue_threshold_mtc_tree_head(
             &mut self.root_ca,
             &root_quorum,
-            self.mtc_window_id,
+            next_window,
             self.chain.height,
             &self.chain.smt_ct,
-            &mut self.rng,
-        );
-        for (wid, sk_bytes) in &self.mirror_witness_sks {
-            if let Ok(sk) = ml_dsa_65::PrivateKey::try_from_bytes(*sk_bytes) {
-                let _ = head.add_mirror_cosignature(wid, &sk);
+        ) {
+            Ok(mut head) => {
+                for (wid, sk_bytes) in &self.mirror_witness_sks {
+                    if let Ok(sk) = ml_dsa_65::PrivateKey::try_from_bytes(*sk_bytes) {
+                        let _ = head.add_mirror_cosignature(wid, &sk);
+                    }
+                }
+                self.mtc_window_id = next_window;
+                self.latest_mtc_tree_head = head;
+            }
+            Err(e) => {
+                // Keep serving the previous (still valid) window; never loop while holding the lock.
+                eprintln!("[qtn-core] WARNING: MTC tree head re-signing failed: {}", e);
             }
         }
-        self.latest_mtc_tree_head = head;
     }
 
     fn rebuild_and_sign_crl(&mut self, this_update_utc: &str, crl_number: u64) -> Result<(), String> {
@@ -1002,7 +1026,7 @@ impl AcmeGatewayState {
     }
 }
 
-/// Backwards-compatible quick launcher for local devnet & tests.
+/// Backwards-compatible quick launcher for LOCAL devnet & tests ([`GatewayConfig::devnet_local`]).
 pub fn start_networked_qtn_acme_cluster(
     bind_addr: &str,
     default_http01_port: u16,
@@ -1010,7 +1034,7 @@ pub fn start_networked_qtn_acme_cluster(
     let cfg = GatewayConfig {
         bind_addr: bind_addr.to_string(),
         default_http01_port,
-        ..GatewayConfig::default()
+        ..GatewayConfig::devnet_local()
     };
     let (addr, st, _handle) =
         start_gateway_with_config(cfg).expect("start networked qtn acme cluster");
@@ -1023,36 +1047,62 @@ pub fn start_gateway_with_config(
     config: GatewayConfig,
 ) -> Result<(SocketAddr, Arc<Mutex<AcmeGatewayState>>, GatewayShutdownHandle), String> {
     let mut os_rng = os_seeded_rng();
-    let genesis_seed: [u8; 32] = if let Some(ref dir) = config.data_dir {
-        load_or_create_devnet_seed(dir, &mut os_rng)?.0
+    // Keystore: 32-byte genesis seed (+ the Root/ICA certificates once the ONE-TIME genesis
+    // ceremony has run). Every key component below is derived from its OWN sub-seed, and every
+    // signing nonce is hedged with fresh OS entropy, so a restart can never replay a nonce.
+    let (mut keystore, _fresh_keystore) = if let Some(ref dir) = config.data_dir {
+        load_or_create_devnet_keystore(dir, &mut os_rng)?
     } else {
         let mut s = [0u8; 32];
         os_rng.fill(&mut s);
-        s
+        let ks = DevnetKeystoreFile {
+            schema_version: STORAGE_SCHEMA_VERSION,
+            warning: "EPHEMERAL IN-MEMORY DEVNET KEYSTORE".into(),
+            genesis_seed: ByteArray::new(s),
+            root_cert_der: ByteBuf::new(),
+            ica_cert_der: ByteBuf::new(),
+        };
+        s.zeroize();
+        (ks, true)
     };
-    let mut key_rng = ChaCha20Rng::from_seed(genesis_seed);
-
-    let mut genesis_pki = QuantumTrustPkiBlockchain::genesis(&mut key_rng);
+    let mut genesis_seed: [u8; 32] = *keystore.genesis_seed;
+    let persisted_genesis = keystore.genesis_certificates();
+    let mut genesis_pki =
+        QuantumTrustPkiBlockchain::genesis_from_seed(&genesis_seed, persisted_genesis.as_ref())?;
+    if persisted_genesis.is_none() {
+        if let Some(ref dir) = config.data_dir {
+            persist_genesis_certificates(dir, &mut keystore, &genesis_pki.genesis_certificates())?;
+        }
+    }
     let root_pk_bytes = genesis_pki.root_ca.transcript.pk_bytes;
 
     // 2 independent mirror witnesses (Chrome CQRP requirement)
     let mut mirror_witness_pks = BTreeMap::new();
     let mut mirror_witness_sks = BTreeMap::new();
     for wid in ["mirror-eu-1.example", "mirror-us-1.example"] {
-        let mut xi = [0u8; 32];
-        key_rng.fill(&mut xi);
+        let mut xi = derive_subseed(&genesis_seed, &format!("mtc/mirror-witness/{}", wid));
         let (wpk, wsk) = ml_dsa_65::KG::keygen_from_seed(&xi);
+        xi.zeroize();
         mirror_witness_pks.insert(wid.to_string(), wpk.into_bytes());
         mirror_witness_sks.insert(wid.to_string(), wsk.into_bytes());
     }
 
-    let fast_consensus = FastConsensusPlane::bootstrap(43, 64, &mut key_rng);
-    let vetkd_prf = setup_pairwise_prf_network(13, &mut key_rng);
-    let (vetkd_mpk, mut vetkd_rep_shares) = run_pq_vetkd_dkg(9, 13, &vetkd_prf, &mut key_rng);
+    let fast_consensus = FastConsensusPlane::bootstrap(
+        43,
+        64,
+        &mut subseed_rng(&genesis_seed, "consensus/fast-plane-43-of-64"),
+    );
+    let vetkd_prf = setup_pairwise_prf_network(13, &mut subseed_rng(&genesis_seed, "vetkd/pairwise-prf"));
+    let (vetkd_mpk, mut vetkd_rep_shares) = run_pq_vetkd_dkg(
+        9,
+        13,
+        &vetkd_prf,
+        &mut subseed_rng(&genesis_seed, "vetkd/dkg-9-of-13"),
+    );
 
-    let mut coord_seed = [0u8; 32];
-    key_rng.fill(&mut coord_seed);
+    let mut coord_seed = derive_subseed(&genesis_seed, "p2p/coordinator-identity");
     let (coord_pk, coord_sk) = ml_dsa_65::KG::keygen_from_seed(&coord_seed);
+    coord_seed.zeroize();
     let coord_pk_bytes = coord_pk.into_bytes();
     let coord_sk_bytes = coord_sk.into_bytes();
 
@@ -1102,7 +1152,7 @@ pub fn start_gateway_with_config(
         fast_consensus,
         p2p_cluster,
         ica_transcript,
-        genesis_pki.ica_apac.dn,
+        genesis_pki.ica_apac.dn.clone(),
         genesis_pki.ica_apac.ski,
         genesis_pki.root_cert_der,
         genesis_pki.ica_cert_der,
@@ -1120,7 +1170,8 @@ pub fn start_gateway_with_config(
         for (kid, aid) in &snap.sponsor_accounts {
             sponsor_accounts.entry(kid.clone()).or_insert(*aid);
         }
-        // Advance Root CA stash ID counter beyond any previously signed window so no nonce collides
+        // Root CA stash IDs only label in-process bundles; nonces themselves are hedged with fresh
+        // OS entropy, so a reused ID can never reuse a nonce.
         genesis_pki
             .root_ca
             .stash
@@ -1138,9 +1189,9 @@ pub fn start_gateway_with_config(
 
         // Seed devnet EAB sponsor accounts as standard derived user accounts (10,000 QTN liquid each)
         for kid in config.sponsor_eab_keys.keys() {
-            let mut s_seed = [0u8; 32];
-            key_rng.fill(&mut s_seed);
+            let mut s_seed = derive_subseed(&genesis_seed, &format!("eab/sponsor-account/{}", kid));
             let (spk, _) = ml_dsa_65::KG::keygen_from_seed(&s_seed);
+            s_seed.zeroize();
             let pk_bytes = spk.into_bytes();
             let sid = sponsor_accounts
                 .get(kid)
@@ -1162,6 +1213,9 @@ pub fn start_gateway_with_config(
             }
         }
     }
+
+    genesis_seed.zeroize();
+    drop(keystore);
 
     // Ensure at least 6 fresh pre-signature bundles ready on restart (fresh OS CSPRNG nonces!)
     chain.ensure_presig_bundles(6, 6)?;
@@ -1188,8 +1242,7 @@ pub fn start_gateway_with_config(
             1,
             chain.height,
             &chain.smt_ct,
-            &mut os_rng,
-        );
+        )?;
         for (wid, sk_bytes) in &mirror_witness_sks {
             let sk = ml_dsa_65::PrivateKey::try_from_bytes(*sk_bytes).unwrap();
             h.add_mirror_cosignature(wid, &sk)?;
@@ -1228,7 +1281,6 @@ pub fn start_gateway_with_config(
         metrics_certs_issued: 0,
         metrics_certs_revoked: 0,
         metrics_vetkd_derived: 0,
-        metrics_presig_refills: 0,
         rng: os_rng,
     };
 
@@ -2229,7 +2281,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             active,
             revoked,
             st.chain.public_bundle_queue.len(),
-            st.metrics_presig_refills,
+            st.chain.presig_bundles_generated,
             st.chain.total_liquid_and_locked_supply_uqtn,
             st.chain.cumulative_burned_uqtn,
             st.chain.gas_rate.mint_rate_uqtn,
@@ -2574,16 +2626,17 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             },
             None => 0,
         };
-        let cred_opt = match (&freq.cred_id, &freq.alg, &freq.public_key_hex) {
-            (Some(cid), Some(alg_s), Some(pk_hex)) => {
-                let Ok(pk_bytes) = hex::decode(pk_hex) else {
+        let opening = match (&freq.cred_id, &freq.alg, &freq.public_key_hex, &freq.pop_hex) {
+            (Some(cid), Some(alg_s), Some(pk_hex), Some(pop_hex)) => {
+                let (Ok(pk_bytes), Ok(pop_bytes)) = (hex::decode(pk_hex), hex::decode(pop_hex))
+                else {
                     write_http_response(
                         &mut stream,
                         400,
                         "Bad Request",
                         "application/json",
                         &[],
-                        br#"{"error":"invalid public_key_hex"}"#,
+                        br#"{"error":"invalid public_key_hex or pop_hex"}"#,
                     );
                     return;
                 };
@@ -2602,19 +2655,22 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                         return;
                     }
                 };
-                Some(PasskeyCredential {
-                    cred_id: cid.clone(),
-                    alg,
-                    public_key_bytes: ByteBuf::from(pk_bytes),
+                Some(FaucetAccountOpening {
+                    credential: PasskeyCredential {
+                        cred_id: cid.clone(),
+                        alg,
+                        public_key_bytes: ByteBuf::from(pk_bytes),
+                    },
+                    derivation_nonce,
+                    pq_lock: freq.pq_lock,
+                    pop_cose_sign1: pop_bytes,
                 })
             }
             _ => None,
         };
         match st.chain.faucet_credit_devnet(
             acct_id,
-            cred_opt,
-            derivation_nonce,
-            freq.pq_lock,
+            opening,
             freq.add_bond_uqtn,
             freq.add_liquid_uqtn,
             freq.add_gas,
@@ -2938,18 +2994,31 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             };
             let scope = "sys:vetkd::acme-gateway".to_string();
             let bound_id = format!("{}:{}", acct.account_id, vreq.identity_suffix);
-            // Pre-check ZK proof BEFORE debiting energy/QTN or allocating session_id!
-            if let Err(e) = crate::pq_vetkd::verify_ciphertext_zk_proof(
-                &st.chain.vetkd_mpk,
-                &scope,
-                &bound_id,
-                &vreq.ciphertext,
-            ) {
+            // Full request validation (suffix, payload size, transport key, ZK proof) BEFORE
+            // debiting Gas or allocating a session_id!
+            if let Err(e) = validate_vetkd_identity_suffix(&vreq.identity_suffix).and_then(|_| {
+                validate_vetkd_request(
+                    &st.chain.vetkd_mpk,
+                    &scope,
+                    &bound_id,
+                    &vreq.ciphertext,
+                    &vreq.transport_public_key,
+                )
+            }) {
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
                 return;
             }
-            let sid = st.next_vetkd_session;
-            st.next_vetkd_session += 1;
+            if let Err(e) = st
+                .chain
+                .preflight_gateway_fee(acct.account_id, st.resolve_sponsor(&acct), GAS_COST_PQ_VETKD)
+            {
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
+                return;
+            }
+            // Gateway sessions live in the upper half of the u64 space; on-chain call IDs in the
+            // lower half, so replicas' session tombstones never collide across origins.
+            let sid = GATEWAY_VETKD_SESSION_NAMESPACE | (st.next_vetkd_session & !GATEWAY_VETKD_SESSION_NAMESPACE);
+            st.next_vetkd_session = st.next_vetkd_session.saturating_add(1);
             (acct, sid, scope, bound_id, vreq)
         };
 

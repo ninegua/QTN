@@ -86,12 +86,28 @@ impl KeyFile {
             }
         }
         let body = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(path, &body).map_err(|e| format!("write {}: {}", path, e))?;
-        #[cfg(unix)]
+        // Create the secret key file with mode 0600 at open(2) time (no world-readable window),
+        // writing through a sibling temp file + rename so a crash never leaves a torn key file.
+        let tmp = format!("{}.tmp", path);
         {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp).map_err(|e| format!("create {}: {}", tmp, e))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(fs::Permissions::from_mode(0o600))
+                    .map_err(|e| format!("chmod {}: {}", tmp, e))?;
+            }
+            f.write_all(&body).map_err(|e| format!("write {}: {}", tmp, e))?;
+            f.sync_all().map_err(|e| format!("fsync {}: {}", tmp, e))?;
         }
+        fs::rename(&tmp, path).map_err(|e| format!("rename {} -> {}: {}", tmp, path, e))?;
         Ok(())
     }
 
@@ -787,12 +803,19 @@ fn run() -> Result<(), String> {
                 .parse()
                 .map_err(|_| "invalid --gas integer")?;
             let pq_lock = has_flag(&args, "--pq-lock");
+            let st_r = http_request("GET", &format!("{}/chain/status", base_url), None, None, &[])?;
+            let st_v: Value = serde_json::from_slice(&st_r.body).map_err(|e| e.to_string())?;
+            let chain_id = st_v["chainId"].as_str().unwrap_or(DEFAULT_CHAIN_ID).to_string();
+            // Mandatory COSE_Sign1 Proof-of-Possession (only consulted when opening a NEW account;
+            // existing accounts are topped up and their credentials are never modified).
+            let pop = kf.sign_registration_pop(&chain_id, pq_lock)?;
             let body = serde_json::to_vec(&json!({
                 "account_id": kf.account_id,
                 "derivation_nonce": kf.derivation_nonce,
                 "cred_id": kf.cred_id,
                 "alg": kf.alg,
                 "public_key_hex": kf.public_key_hex,
+                "pop_hex": hex::encode(pop),
                 "pq_lock": pq_lock,
                 "add_bond_uqtn": bond,
                 "add_liquid_uqtn": liquid,

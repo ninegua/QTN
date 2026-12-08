@@ -23,15 +23,12 @@
 use crate::pki_chain::ThresholdCaCommittee;
 use crate::ring::{PK_BYTES, SIG_BYTES};
 use crate::shamir::NodeId;
-use crate::signer::{aggregate_bundle_and_finalize, replica_create_sig_share_bundle};
 use crate::smt_ct::{
     cert_smt_key, CertLifecycleStatus, CompressedSmtProof, CtCertRecord, Hash256,
     SparseMerklePkiTree,
 };
-use crate::stash::NonceSamplingMode;
 use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Signer, Verifier};
-use rand::Rng;
 use cbor2::Cbor;
 use serde_bytes::{ByteArray, ByteBuf};
 use std::collections::{BTreeMap, BTreeSet};
@@ -222,14 +219,15 @@ impl SignedMtcTreeHead {
 
 /// Issues a threshold-signed `SignedMtcTreeHead` using the `11-of-16` Root CA Quorum.
 /// Marks `fips_140_3_l3_hsm_attested = false` honestly in local software prototype mode.
-pub fn issue_threshold_mtc_tree_head<R: Rng>(
+/// Nonces come from the committee's hedged RNG and retries are bounded
+/// ([`crate::pki_chain::MAX_THRESHOLD_SIGN_ATTEMPTS`]).
+pub fn issue_threshold_mtc_tree_head(
     root_committee: &mut ThresholdCaCommittee,
     signer_quorum: &[NodeId],
     window_id: u64,
     finalized_block_height: u64,
     smt_ct: &SparseMerklePkiTree,
-    rng: &mut R,
-) -> SignedMtcTreeHead {
+) -> Result<SignedMtcTreeHead, String> {
     let active_cert_count = smt_ct
         .records
         .values()
@@ -246,50 +244,10 @@ pub fn issue_threshold_mtc_tree_head<R: Rng>(
         false,
         &hsm_mode,
     );
+    let (sig_bytes, _) =
+        root_committee.threshold_sign(signer_quorum, &tbs, MTC_TREE_HEAD_SIGNING_CTX)?;
 
-    let min_dealers = (root_committee.transcript.num_parties - root_committee.transcript.threshold) + 1;
-    let sig_bytes = loop {
-        if root_committee.stash.is_empty() {
-            root_committee.stash.replenish_bundle(
-                &root_committee.transcript,
-                &root_committee.replicas,
-                18,
-                NonceSamplingMode::MpcUniformDealerSum {
-                    num_dealers: min_dealers,
-                },
-                rng,
-            );
-        }
-        let (pub_b, nonces_b) = root_committee.stash.consume_bundle().unwrap();
-        let shares: Vec<_> = signer_quorum
-            .iter()
-            .map(|&id| {
-                replica_create_sig_share_bundle(
-                    &root_committee.transcript,
-                    &root_committee.replicas[&id],
-                    &pub_b,
-                    &nonces_b[&id],
-                    signer_quorum,
-                    &tbs,
-                    MTC_TREE_HEAD_SIGNING_CTX,
-                )
-            })
-            .collect();
-        if let Ok(done) = aggregate_bundle_and_finalize(
-            &root_committee.transcript,
-            &pub_b,
-            signer_quorum,
-            &shares,
-            None,
-            Some(&root_committee.replicas),
-            &tbs,
-            MTC_TREE_HEAD_SIGNING_CTX,
-        ) {
-            break done.signature;
-        }
-    };
-
-    SignedMtcTreeHead {
+    Ok(SignedMtcTreeHead {
         origin,
         window_id,
         finalized_block_height,
@@ -299,7 +257,7 @@ pub fn issue_threshold_mtc_tree_head<R: Rng>(
         hsm_attestation_mode: hsm_mode,
         threshold_mldsa65_sig_hex: hex::encode(sig_bytes),
         mirror_cosignatures: Vec::new(),
-    }
+    })
 }
 
 /// TLS 1.3 Server Certificate Inclusion Bundle verified against a cached `SignedMtcTreeHead`.

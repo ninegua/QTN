@@ -266,6 +266,7 @@ def start_node(data_dir: str):
         [
             QTN_CORE_BIN,
             "--serve",
+            "--dev",
             "--bind", f"127.0.0.1:{ACME_PORT}",
             "--http01-port", str(HTTP01_PORT),
             "--dns-resolver", f"127.0.0.1:{DNS01_PORT}",
