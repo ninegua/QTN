@@ -1,6 +1,6 @@
 # QuantumTrust Network 协议、密码学与经济模型规范（`v0.5.0`）
 
-**[English](QUANTUMTRUST_BLUEPRINT.md) | [简体中文](QUANTUMTRUST_BLUEPRINT.zh-CN.md)** · [用户与开发者指南](USER_GUIDE.zh-CN.md) · [API 参考](API_REFERENCE.md)
+**[English](blueprint.md) | [简体中文](blueprint.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 > **成熟度声明**：`qtn-core v0.5.0` 是**单机持久化本地测试网原型（Devnet Prototype）**，并非可上线主网的生产软件。本文明确区分 *（1）v0.5.0 已实现部分*、*（2）理想功能模型的单机仿真边界* 与 *（3）主网上线前置条件*。
 
@@ -25,7 +25,7 @@ QuantumTrust Network 定位为一条**去中心化、经济自持续的后量子
 
 ### 1.1 WebPKI 合规对齐（Chrome 2027 CQRP 与 CA/B BR）
 
-针对 Chrome 于 2026 年 12 月 3 日宣布自 2027 年 3 月 15 日起停止信任 ECDSA `P-256` CA 密钥，以及 CA/Browser Forum 证书最长有效期缩减路线（`200 天 → 2027 年 3 月 100 天 → 2029 年 3 月 47 天`），`qtn-core v0.3.0` 强制执行：
+针对 Chrome 于 2026 年 12 月 3 日宣布自 2027 年 3 月 15 日起停止信任 ECDSA `P-256` CA 密钥，以及 CA/Browser Forum 证书最长有效期缩减路线（`200 天 → 2027 年 3 月 100 天 → 2029 年 3 月 47 天`），`qtn-core v0.5.0` 强制执行：
 - **严格 EKU 隔离**：将 `CertProfile::EndEntityTlsServer`（纯 `id-kp-serverAuth`）与 `CertProfile::EndEntitySmime`（纯 `id-kp-emailProtection`）彻底分离，禁止混装叶证书 EKU。
 - **不可伪造的 `<= 100 天` 有效期红线**：叶证书默认 **90 天**（`3,888,000` 个 2 秒块；CQRP 短期证书常量为 7 天）。`expires_at_height` 已写入 `CtCertRecord::leaf_hash()`，验证端同时强制检查 `lifetime <= 100 天` 与 `tree_head.finalized_block_height <= expires_at_height`。
 - **CA/B BR §7.1 序列号熵值**：16 字节正整数序列号，含 **126 bit** CSPRNG 输出（下限 64 bit）。网关签发的证书直接使用网关 CSPRNG；链上交易申请的证书由出块者 CSPRNG 种子派生序列号（`SHA3-256("QTN-TX-SERIAL-V7|" || block_entropy || tx_index)`），出块前不可预测，重放区块时可复现。
@@ -33,7 +33,7 @@ QuantumTrust Network 定位为一条**去中心化、经济自持续的后量子
 - **吊销基础设施**：叶证书 CDP 指向签发 CA 的 CRL（`/pki/crl.pem`）；ICA 证书的 CDP 指向**根 CA 签发的 CRL**（`/pki/root-crl.pem`），中间 CA 本身因此可被吊销。两份 CRL 在每次吊销时以及 7 天 `nextUpdate` 过半之前自动重签，`cRLNumber` 单调递增。订户吊销原因限定为 `{0, 1, 3, 4, 5, 9}`，`unspecified (0)` 时省略 `reasonCode` 扩展。
 - **CAA（RFC 8659）**：在挑战验证前通过配置的解析器检查（处理 CNAME/别名链、`issue` / `issuewild`、critical 标志），签发时要求检查结果不超过 8 小时（BR §3.2.2.8）。v0.5.0 仅为单一视点。
 - **独立第三方镜像共签**：`SignedMtcTreeHead` 支持 `t-of-n` 独立标准 `ML-DSA-65` 见证者共签，对齐 Chrome CQRP 对独立透明日志镜像的硬性要求。
-- **诚实的 SMT 证明体积估算**：在 `v0.3.0` 原型 256 层 SHA3-256 稀疏默克尔树中（固定头 `110 B` + 每个非空兄弟 `32 B`）：
+- **诚实的 SMT 证明体积估算**：在 `v0.5.0` 原型 256 层 SHA3-256 稀疏默克尔树中（固定头 `110 B` + 每个非空兄弟 `32 B`）：
 
 | 活跃证书规模（`N`） | 期望非空兄弟节点数 | 原型 `CompressedSmtProof` 体积 |
 | :---: | :---: | :---: |
@@ -58,7 +58,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 普通公共 DV TLS 证书已被 Let's Encrypt 商品化为零价格基础设施。QuantumTrust 的外部现金流由**三层高附加值需求 + 无缝 Web2 支付入口**构成：
 
 1. **高频机器身份与抗单点审查 PKI**：AI Agent 凭证（`PQ-ICCSA`）、多云零信任 mTLS、代码签名、S/MIME、IoT 与 Web3 基础设施。
-2. **链上通用后量子机密原语（`sys::pq_vetkd`）**：无助记词 Passkey 金库恢复、时间锁/抗 MEV 加密内存池、暗标拍卖、机密 AI 权重与数据交易市场——这是中心化 CA/KMS **因存在单点解密风险而无法替代**的高毛利核心业务。
+2. **链上通用后量子机密原语（`sys::pq_vetkd`）**：无助记词 Passkey 加密保险库恢复、时间锁/抗 MEV 加密内存池、暗标拍卖、机密 AI 权重与数据交易市场——这是中心化 CA/KMS **因存在单点解密风险而无法替代**的高毛利核心业务。
 3. **CQRP 独立镜像与共同签名市场（Cosigning-as-a-Service）**：为外部 CA 提供去中心化后量子 MTC 透明日志见证与共签并按吞吐收费。
 4. **法币 / USDC 与链上协议彻底解耦**：链上协议**不感知法币/USDC，也不设任何特权赞助代付方（`Sponsor`）角色**。外部需求通过两条平行路径流入：
    - **自助路径（Crypto 原生）**：用户在交易所/DEX 用 USDC 等买入 `QTN` → 链上调用 `BurnQtnForGas` 销毁 `QTN` 铸造 `minted_gas`；
@@ -149,7 +149,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 | MTC 7 天短期证书入树（`RegisterMtcCert { shortlived: true }`） | **`2`** | 鼓励 Chrome CQRP 短周期自动化轮换 |
 | MTC 90 天 / `PQ-ICCSA` 入树与轮换（`RegisterMtcCert { shortlived: false }`） | **`5`** | 紧凑 Merkle 透明日志写入 |
 | **证书 / ACME / `PQ-ICCSA` 吊销（`RevokeCert`）** | **`0`** | **签发时已预付，即使 `0 Gas` 账户也永不阻断紧急吊销！** |
-| `sys::pq_vetkd_derive`（金库/时间锁派生） | **`50`** | `9-of-13` ZK 绑定门限 MLWE-KEM 份额派生 |
+| `sys::pq_vetkd_derive`（加密保险库/时间锁派生） | **`50`** | `9-of-13` ZK 绑定门限 MLWE-KEM 份额派生 |
 | `9-of-13` 门限 X.509 7 天短期证书（`shortlived: true`） | **`80`** | `shortlived` ACME profile / 链上短期签发（较 90 天优惠 `33%`） |
 | `9-of-13` 门限 X.509 90 天（`shortlived: false`） | **`120`** | 含多视角 dACME 校验 + `9-of-13` `ML-DSA-65` 门限签名 + 预付吊销 |
 
@@ -169,7 +169,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 
 ---
 
-## 3. 密码学参数与安全强度估算（`v0.3.0`）
+## 3. 密码学参数与安全强度估算（`v0.5.0`）
 
 下表采用标准 core-SVP BKZ primal uSVP / SIS 口径（经典 `0.292b`，量子 `0.265b`）：
 

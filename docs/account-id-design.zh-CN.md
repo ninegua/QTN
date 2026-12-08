@@ -1,6 +1,6 @@
 # QuantumTrust Network 统一 `AccountId` 设计规范
 
-**[English](ACCOUNT_ID_DESIGN.md) | [简体中文](ACCOUNT_ID_DESIGN.zh-CN.md)** · [API 参考](API_REFERENCE.md) · [用户与开发者指南](USER_GUIDE.zh-CN.md) · [协议蓝图](QUANTUMTRUST_BLUEPRINT.zh-CN.md)
+**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [用户与开发者指南](user-guide.zh-CN.md) · [API 参考](api-reference.md)
 
 本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 7`）。
 
@@ -101,7 +101,7 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 | `u32` 区间（十六进制） | 数量 | 用途分类 | 主网状态 |
 | :--- | :---: | :--- | :---: |
 | `0x0000_0000` | 1 | 零地址 / 空引用 / 黑洞（`ZERO`） | 保留（不可操作） |
-| `0x0000_0001 ..= 0x0000_00FF` | 255 | L1 核心协议收益池与金库 | 启用 |
+| `0x0000_0001 ..= 0x0000_00FF` | 255 | L1 核心协议收益池与国库 | 启用 |
 | `0x0000_0100 ..= 0x0000_0FFF` | 3,840 | 内置 `sys::*` 系统模块保留账户 | 保留 |
 | `0x0000_1000 ..= 0x0000_FFFF` | 61,440 | 协议级 CA / 根轨道 / 官方见证者标识 | 保留 |
 | `0x0001_0000 ..= 0x000F_FFFF` | 983,040 | 创世验证者与委员会预留段 | 创世分配 |

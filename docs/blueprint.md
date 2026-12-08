@@ -1,6 +1,6 @@
 # QuantumTrust Network Protocol, Cryptography & Tokenomics Specification (`v0.5.0`)
 
-**[English](QUANTUMTRUST_BLUEPRINT.md) | [简体中文](QUANTUMTRUST_BLUEPRINT.zh-CN.md)** · [User Guide](USER_GUIDE.md) · [API Reference](API_REFERENCE.md)
+**[English](blueprint.md) | [简体中文](blueprint.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 > **Maturity Status**: `qtn-core v0.5.0` is a **persistent single-host Devnet prototype**, NOT production mainnet software. Sections below explicitly distinguish between *(i) implemented in v0.5.0*, *(ii) simulated ideal-functionality boundaries*, and *(iii) mainnet launch prerequisites*.
 
@@ -25,7 +25,7 @@ QuantumTrust Network is designed as a **self-sustaining, sovereign post-quantum 
 
 ### 1.1 WebPKI Compliance Alignment (Chrome 2027 CQRP & CA/B BR)
 
-Following Chrome's December 3, 2026 announcement that it will stop trusting ECDSA `P-256` CA keys from March 15, 2027 and CA/Browser Forum maximum TLS validity reductions (`200d → 100d in March 2027 → 47d in March 2029`), `qtn-core v0.3.0` enforces:
+Following Chrome's December 3, 2026 announcement that it will stop trusting ECDSA `P-256` CA keys from March 15, 2027 and CA/Browser Forum maximum TLS validity reductions (`200d → 100d in March 2027 → 47d in March 2029`), `qtn-core v0.5.0` enforces:
 - **Pure EKU isolation**: Dedicated `CertProfile::EndEntityTlsServer` (`id-kp-serverAuth` only) and `CertProfile::EndEntitySmime` (`id-kp-emailProtection` only), rejecting mixed EKU leaf certs.
 - **Unforgeable `<= 100-day` expiry**: Leaf certificates default to **90 days** (`3,888,000` 2s blocks; CQRP short-lived profile constant = 7 days). `expires_at_height` is committed inside `CtCertRecord::leaf_hash()`, and `verify_for_chrome_cqrs` checks both `lifetime <= 100d` and `tree_head.finalized_block_height <= expires_at_height`.
 - **CA/B BR §7.1 serial entropy**: 16-byte positive serial numbers carrying **126 bits** of CSPRNG output (floor: 64). Gateway-issued certificates use the gateway CSPRNG; certificates requested by on-chain transactions derive their serial from the block proposer's CSPRNG seed (`SHA3-256("QTN-TX-SERIAL-V7|" || block_entropy || tx_index)`), unpredictable before the block and reproducible when the block is replayed.
@@ -33,7 +33,7 @@ Following Chrome's December 3, 2026 announcement that it will stop trusting ECDS
 - **Revocation infrastructure**: leaf CDP → Issuing-CA CRL (`/pki/crl.pem`); the ICA certificate's CDP → a **Root-signed CRL** (`/pki/root-crl.pem`), so the intermediate itself is revocable. Both CRLs are re-signed on every revocation and before half of their 7-day `nextUpdate` horizon, with monotonic `cRLNumber`s. Subscriber revocation reasons are limited to `{0, 1, 3, 4, 5, 9}`; `unspecified (0)` omits the `reasonCode` extension.
 - **CAA (RFC 8659)**: checked through the configured resolver (CNAME/alias walk, `issue` / `issuewild`, critical flags) before challenge validation and required to be at most 8 h old at issuance (BR §3.2.2.8). Single vantage point in v0.5.0.
 - **Independent Mirror Cosignatures**: `SignedMtcTreeHead` supports `t-of-n` independent standard `ML-DSA-65` witness cosignatures matching Chrome CQRP's third-party mirroring requirement.
-- **Honest SMT Proof Scaling**: In `v0.3.0`'s prototype 256-level SHA3-256 Sparse Merkle Tree (`110 B` fixed header + `32 B` per non-empty sibling):
+- **Honest SMT Proof Scaling**: In `v0.5.0`'s prototype 256-level SHA3-256 Sparse Merkle Tree (`110 B` fixed header + `32 B` per non-empty sibling):
 
 | Active Certificates (`N`) | Expected Non-Empty Siblings | Prototype `CompressedSmtProof` Size |
 | :---: | :---: | :---: |
@@ -169,7 +169,7 @@ In `v0.2.1`, a PoW seal siphoned **40%** of block rewards to miners who neither 
 
 ---
 
-## 3. Cryptographic Parameters & Security Estimates (`v0.3.0`)
+## 3. Cryptographic Parameters & Security Estimates (`v0.5.0`)
 
 Estimates below use the standard core-SVP BKZ primal uSVP / SIS methodology (`0.292b` classical, `0.265b` quantum):
 

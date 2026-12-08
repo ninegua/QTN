@@ -1,10 +1,10 @@
 # QuantumTrust Network User & Developer Guide (`v0.5.0`)
 
-**[English](USER_GUIDE.md) | [简体中文](USER_GUIDE.zh-CN.md)** · [AccountId Specification](ACCOUNT_ID_DESIGN.md) · [HTTP / CBOR / COSE API Reference](API_REFERENCE.md) · [Protocol & Cryptography Blueprint](QUANTUMTRUST_BLUEPRINT.md)
+**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [AccountId Spec](account-id-design.md) · [API Reference](api-reference.md)
 
 > **Version & Security Boundary (`v0.5.0` — Devnet Prototype)**
 > `qtn-core v0.5.0` is a complete **single-host persistent local Devnet**: unified 16-byte `AccountId`, ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + wildcard `DNS-01`, `CAA`, `EAB` sponsorship), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, `COSE_Sign1` Passkey transactions, staking rewards, replayable blocks, light-client account proofs and `qtn-cli`.
-> **It is a development prototype: never use it as a production TLS trust anchor or to hold real funds.** Threshold signing relies on an in-process **trusted dealer** (compromising the gateway compromises the keys; see [Blueprint §3.1](QUANTUMTRUST_BLUEPRINT.md)). Multi-host BFT networking, malicious-secure distributed MPC DKG, P2P transport encryption (mTLS / `X25519MLKEM768`) and FIPS 140-3 Level 3 HSM integration are covered in [§7.3 Prototype Boundaries & Mainnet Roadmap](#73-prototype-boundaries--mainnet-roadmap).
+> **It is a development prototype: never use it as a production TLS trust anchor or to hold real funds.** Threshold signing relies on an in-process **trusted dealer** (compromising the gateway compromises the keys; see [Blueprint §3.1](blueprint.md)). Multi-host BFT networking, malicious-secure distributed MPC DKG, P2P transport encryption (mTLS / `X25519MLKEM768`) and FIPS 140-3 Level 3 HSM integration are covered in [§7.3 Prototype Boundaries & Mainnet Roadmap](#73-prototype-boundaries--mainnet-roadmap).
 
 ---
 
@@ -109,7 +109,7 @@ Stop the node with `Ctrl+C` and **restart it with the same `--data-dir ./my-qtn-
 
 ### 2.2 E-RoT PoS-BFT & Dual-Layer Pure-BME `Gas`
 
-QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) service-staked PoS-BFT with pure BME (burn-and-mint equilibrium) `Gas`** (mainnet reference genesis supply `100M QTN`; see [Blueprint §2](QUANTUMTRUST_BLUEPRINT.md)):
+QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) service-staked PoS-BFT with pure BME (burn-and-mint equilibrium) `Gas`** (mainnet reference genesis supply `100M QTN`; see [Blueprint §2](blueprint.md)):
 - **Wall-clock slot heights**: a block height is a 2-second wall-clock slot number (idle periods skip heights; bursts may run at most 300 slots ahead of the wall clock, otherwise `BLOCK_RATE_LIMITED`). The 24h epoch, the 1h Gas window, the 14/28-day unbonding periods and certificate expiry heights therefore have real time meaning.
 - **Smooth exponential emission plus 30-day EMA burn recycling (no fixed hard cap)**: no halving cliffs. Emission decays from `1.50 QTN/block` in 30-day steps ($T_{1/2} \approx 2.5$ years) to a perpetual **`0.25 QTN/block`** tail (`3.942M QTN/year`), **paid per elapsed slot** (at most 1 hour of catch-up per block). In addition, **`α = 25%` × the 30-day EMA of daily burns** is recycled into the security budget (**75% is a permanent net burn**, so self-dealing wash traffic is never profitable). Long-run supply is bounded by burns against the low tail.
 - **Five-pool Proof-of-Service split (`R_base(h) + burn_recycled(h)`, zero direct fee sharing)**:

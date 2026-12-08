@@ -1,6 +1,6 @@
 # QuantumTrust Network Unified `AccountId` Specification
 
-**[English](ACCOUNT_ID_DESIGN.md) | [简体中文](ACCOUNT_ID_DESIGN.zh-CN.md)** · [API Reference](API_REFERENCE.md) · [User Guide](USER_GUIDE.md) · [Protocol Blueprint](QUANTUMTRUST_BLUEPRINT.md)
+**[English](account-id-design.md) | [简体中文](account-id-design.zh-CN.md)** · [Whitepaper](whitepaper.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide](user-guide.md) · [API Reference](api-reference.md)
 
 This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 7`).
 

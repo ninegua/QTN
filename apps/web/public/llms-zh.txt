@@ -1,6 +1,6 @@
 # QuantumTrust Network (QTN) · 中文协议摘要
 
-> 信任交给门限，而非单点金库。QuantumTrust Network（`qtn` v0.5.0）是开源（Apache-2.0）的后量子门限证书颁发机构（Threshold Post-Quantum CA）与机密密钥派生公链，锚定在可重放的 PoS-BFT 账本之上。其 ML-DSA-65（NIST FIPS 204）根密钥按 11-of-16 门限拆分（签发 CA 为 9-of-13），消除任何单点私钥金库假设。每一次证书签发、ACME keyChange / pq_lock 单向棘轮锁定与 0 Gas 预付吊销均以 COSE_Sign1 签名交易或类型化 SystemOp 封入经 43-of-64 格密码终局确认的区块（2.0 秒槽位）。当前 v0.5.0 版本为支持持久化的单机 Devnet 原型。
+> 信任交给门限，而非单点密钥库。QuantumTrust Network（`qtn` v0.5.0）是开源（Apache-2.0）的后量子门限证书颁发机构（Threshold Post-Quantum CA）与机密密钥派生公链，锚定在可重放的 PoS-BFT 账本之上。其 ML-DSA-65（NIST FIPS 204）根密钥按 11-of-16 门限拆分（签发 CA 为 9-of-13），消除任何单点密钥库信任假设。每一次证书签发、ACME keyChange / pq_lock 单向棘轮锁定与 0 Gas 预付吊销均以 COSE_Sign1 签名交易或类型化 SystemOp 封入经 43-of-64 格密码终局确认的区块（2.0 秒槽位）。当前 v0.5.0 版本为支持持久化的单机 Devnet 原型。
 
 - 官方域名：`quantumtrust.network`（中文直达：`/?lang=zh`）
 - 开源仓库：`github.com/quantumtrust-network/qtn`
@@ -10,7 +10,7 @@
 
 ## 双轨并行信任根架构
 
-- **Track B — 主权原生根（率先上线）**：面向无需等待浏览器根库排期的机器间零信任场景，由轻客户端离线对照 `43-of-64` 区块终局签名与不足 1 KB 的稀疏默克尔包含证明（一亿张活跃证书下预期 `960 B`）独立验签。服务于 AI Agent 协作网络（`PQ-ICCSA`）、SPIFFE/mTLS 服务网格、端到端加密私密工作台（`dMsg 端密`）、IoT 设备群、Web3 RPC 节点，以及 `PQ-vetKD`（9-of-13 门限 MLWE-KEM，每副本释放份额前强制校验 Fiat-Shamir 零知识证明，单密钥上限 `2^20` 次，实验性）。
+- **Track B — 主权原生根（率先上线）**：面向无需等待浏览器根库排期的机器间零信任场景，由轻客户端离线对照 `43-of-64` 区块终局签名与不足 1 KB 的稀疏默克尔包含证明（一亿张活跃证书下预期 `960 B`）独立验签。服务于 AI Agent 协作网络（`PQ-ICCSA`）、SPIFFE/mTLS 服务网格、端到端加密私密工作台（`dMsg 端密`）、IoT 设备群、Web3 RPC 节点，以及 `PQ-vetKD`（9-of-13 门限 MLWE-KEM，每副本释放派生分片前强制校验 Fiat-Shamir 零知识证明，单密钥上限 `2^20` 次，实验性）。
 - **Track A — 公共 WebPKI 合规根（对标 CQRP / CCADB）**：从第一张证书起严守浏览器根库基线——纯 `id-kp-serverAuth` EKU 严格隔离、含首尾不超过 100 天有效期、动态 RFC 9773 ARI 续期指示、独立镜像共签、遵循 IETF PLANTS 的 7 天期默克尔树证书（MTC）及 RFC 9881 ML-DSA-65 标准 X.509 回退、叶证书 CRL（`/pki/crl.pem`）与根签名的签发 CA CRL（`/pki/root-crl.pem`）。主网规划在经认证的 FIPS 140-3 Level 3 HSM 上执行 `t-of-n` 硬件共签（Devnet v0.5.0 为纯软件原型）。
 
 ## 全栈格密码硬化与 E-RoT Pure-BME 经济模型
@@ -28,7 +28,9 @@
 
 ## 核心双语技术文档（`github.com/quantumtrust-network/qtn`）
 
-- `docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md` — 协议、密码学与代币经济蓝图（`v0.5.0` 中文版）
-- `docs/API_REFERENCE.md` — 39 路由 HTTP 与 CBOR/COSE API 参考（`v0.5.0`）
-- `docs/USER_GUIDE.zh-CN.md` — 用户与开发者完整指南（`v0.5.0` 中文版）
-- `docs/ACCOUNT_ID_DESIGN.zh-CN.md` — 统一 16 字节 AccountId 设计规范（`v0.5.0` 中文版）
+- `docs/whitepaper.zh-CN.md` — QuantumTrust Network 项目白皮书（`v1.0` 中文版）
+- `docs/blueprint.zh-CN.md` — 协议、密码学与代币经济蓝图（`v0.5.0` 中文版）
+- `docs/governance-and-roles.zh-CN.md` — 生态参与主体、治理边界与权责规范（`v1.0` 中文版）
+- `docs/user-guide.zh-CN.md` — 用户与开发者完整指南（`v0.5.0` 中文版）
+- `docs/account-id-design.zh-CN.md` — 统一 16 字节 AccountId 设计规范（`v0.5.0` 中文版）
+- `docs/api-reference.md` — 39 路由 HTTP 与 CBOR/COSE API 参考（`v0.5.0`）

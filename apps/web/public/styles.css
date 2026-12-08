@@ -399,7 +399,7 @@ p, li {
   font-size: clamp(2.4rem, 4.7vw, 3.85rem);
   line-height: 1.05;
   letter-spacing: -0.032em;
-  max-width: 16.5ch;
+  max-width: 18.5ch;
 }
 
 .hero-title .accent-word {
@@ -645,7 +645,7 @@ p, li {
     gap: 32px;
   }
   .hero-title {
-    max-width: 18ch;
+    max-width: 20ch;
   }
 }
 

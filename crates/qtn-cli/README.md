@@ -52,6 +52,6 @@ Default node endpoint is `--url http://127.0.0.1:18880`.
 
 ## Documentation & License
 
-- [User & Developer Guide — `qtn-cli` Reference](../../docs/USER_GUIDE.md#6-qtn-cli--passkey-account-reference) ([中文](../../docs/USER_GUIDE.zh-CN.md#6-qtn-cli-命令行与-passkey-账户手册))
-- [HTTP / CBOR / COSE API Reference](../../docs/API_REFERENCE.md)
+- [User & Developer Guide — `qtn-cli` Reference](../../docs/user-guide.md#6-qtn-cli--passkey-account-reference) ([中文](../../docs/user-guide.zh-CN.md#6-qtn-cli-命令行与-passkey-账户手册))
+- [HTTP / CBOR / COSE API Reference](../../docs/api-reference.md)
 - License: [Apache-2.0](../../LICENSE)

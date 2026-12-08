@@ -86,12 +86,12 @@
           </h1>
 
           <p class="hero-sub" data-i18n="hero.sub">
-            QuantumTrust is a post-quantum certificate authority anchored on a replayable PoS-BFT ledger. Its ML-DSA-65 root is split across 16 signers and signs only when 11 concur. Every issuance, key rotation, and revocation is sealed into a finalized block—accessible over standard ACME v2.
+            QuantumTrust is an open-source post-quantum certificate authority anchored on a replayable PoS-BFT ledger. Its ML-DSA-65 root key is split across 16 independent signers and signs only when 11 concur—delivering sub-1 KB handshake proofs and free emergency revocations over standard ACME v2.
           </p>
 
           <div class="hero-actions">
             <a class="btn btn-primary" href="#quickstart" data-i18n="cta.devnet">Run the Devnet</a>
-            <a class="btn btn-secondary" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/QUANTUMTRUST_BLUEPRINT.md" target="_blank" rel="noopener noreferrer" data-i18n="cta.blueprint">Read the Blueprint</a>
+            <a class="btn btn-secondary" href="https://github.com/quantumtrust-network/qtn/blob/main/docs/whitepaper.md" target="_blank" rel="noopener noreferrer" data-i18n="cta.whitepaper">Read the Whitepaper</a>
           </div>
         </div>
 
@@ -251,7 +251,7 @@
                   <div class="track-facts">
                     <div class="fact-box">
                       <div class="fact-label" data-i18n="arch.relying">RELYING PARTIES</div>
-                      <div class="fact-val" data-i18n="arch.aRelying">Public web browsers (targeting Chrome CQRS / CCADB), public HTTPS endpoints, unmodified RFC 8555 ACME v2 clients.</div>
+                      <div class="fact-val" data-i18n="arch.aRelying">Public web browsers (targeting Chrome CQRP / CCADB), public HTTPS endpoints, unmodified RFC 8555 ACME v2 clients.</div>
                     </div>
                     <div class="fact-box">
                       <div class="fact-label" data-i18n="arch.custody">KEY CUSTODY</div>
@@ -324,7 +324,7 @@
             </div>
           </article>
 
-          <!-- Cell 3 (5 cols): Honest SMT Proof Size Scaling (Real Data from BLUEPRINT.md) -->
+          <!-- Cell 3 (5 cols): Honest SMT Proof Size Scaling (Real Data from docs/blueprint.md) -->
           <article class="bento-cell bento-narrow bento-dark">
             <div class="bento-pad">
               <div>
@@ -705,9 +705,12 @@ python3 -B scripts/e2e_acme_client.py</code></pre>
 
       <ul class="footer-links">
         <li><a href="https://github.com/quantumtrust-network/qtn" target="_blank" rel="noopener noreferrer" data-i18n="foot.github">GitHub</a></li>
-        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/API_REFERENCE.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.api">API Reference (39)</a></li>
-        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/USER_GUIDE.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.guide">User Guide</a></li>
-        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/ACCOUNT_ID_DESIGN.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.acct">AccountId Spec</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/whitepaper.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.whitepaper">Whitepaper</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/blueprint.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.blueprint">Blueprint</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/governance-and-roles.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.gov">Governance</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/user-guide.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.guide">User Guide</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/api-reference.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.api">API Reference (39)</a></li>
+        <li><a href="https://github.com/quantumtrust-network/qtn/blob/main/docs/account-id-design.md" target="_blank" rel="noopener noreferrer" data-i18n="foot.acct">AccountId Spec</a></li>
         <li><a href="https://github.com/quantumtrust-network/qtn/tree/main/brand" target="_blank" rel="noopener noreferrer" data-i18n="foot.brand">Brand Kit</a></li>
       </ul>
     </div>

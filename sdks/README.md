@@ -11,4 +11,4 @@ This directory holds official multi-language client and light-verifier SDKs for 
 - `sdks/swift/` — Swift / iOS / macOS SDK (Apple Passkey / Secure Enclave)
 - `sdks/kotlin/` — Kotlin / Android / JVM SDK (Android Credential Manager)
 
-Protocol and wire format specifications live in [`../docs/API_REFERENCE.md`](../docs/API_REFERENCE.md) and [`../docs/ACCOUNT_ID_DESIGN.md`](../docs/ACCOUNT_ID_DESIGN.md).
+Protocol and wire format specifications live in [`../docs/api-reference.md`](../docs/api-reference.md) and [`../docs/account-id-design.md`](../docs/account-id-design.md).

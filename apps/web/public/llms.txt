@@ -28,7 +28,9 @@
 
 ## Primary Repository Specifications (`github.com/quantumtrust-network/qtn`)
 
-- `docs/QUANTUMTRUST_BLUEPRINT.md` — Protocol, Crypto & Tokenomics Blueprint (`v0.5.0`)
-- `docs/API_REFERENCE.md` — 39-Route HTTP & CBOR/COSE API Reference (`v0.5.0`)
-- `docs/USER_GUIDE.md` — Complete User & Developer Guide (`v0.5.0`)
-- `docs/ACCOUNT_ID_DESIGN.md` — Unified 16-Byte AccountId Specification (`v0.5.0`)
+- `docs/whitepaper.md` — QuantumTrust Network Whitepaper (`v1.0`)
+- `docs/blueprint.md` — Protocol, Crypto & Tokenomics Blueprint (`v0.5.0`)
+- `docs/governance-and-roles.md` — Ecosystem Stakeholders, Governance & Rights-Obligations Spec (`v1.0`)
+- `docs/user-guide.md` — Complete User & Developer Guide (`v0.5.0`)
+- `docs/account-id-design.md` — Unified 16-Byte AccountId Specification (`v0.5.0`)
+- `docs/api-reference.md` — 39-Route HTTP & CBOR/COSE API Reference (`v0.5.0`)

@@ -111,9 +111,11 @@ python3 -B scripts/verify_openssl.py
 ## 4. Documentation
 
 - **Keep bilingual docs synchronized** whenever modifying tokenomics, CLI subcommands, HTTP routes, CBOR keys, `SystemOp` variants or domain-separation tags:
-  - `README.md` & `README.zh-CN.md` (route count, unit test count, directory tree)
-  - `docs/QUANTUMTRUST_BLUEPRINT.md` & `docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md`
-  - `docs/USER_GUIDE.md` & `docs/USER_GUIDE.zh-CN.md`
-  - `docs/API_REFERENCE.md` (endpoint table, payload examples, RFC 8610 CDDL, error codes)
-  - `docs/ACCOUNT_ID_DESIGN.md` & `docs/ACCOUNT_ID_DESIGN.zh-CN.md` (if `AccountId` / `AccountState` changes)
-- **Multi-language expansion**: Place new client libraries under `sdks/<lang>/` and end-user/operator applications under `apps/<app>/` with their own language-native manifests and READMEs, referencing `docs/API_REFERENCE.md` as the wire contract.
+  - `README.md` & `README.zh-CN.md` (overview, quickstart, docs table)
+  - `docs/whitepaper.md` & `docs/whitepaper.zh-CN.md`
+  - `docs/blueprint.md` & `docs/blueprint.zh-CN.md`
+  - `docs/governance-and-roles.md` & `docs/governance-and-roles.zh-CN.md`
+  - `docs/user-guide.md` & `docs/user-guide.zh-CN.md`
+  - `docs/api-reference.md` (endpoint table, payload examples, RFC 8610 CDDL, error codes)
+  - `docs/account-id-design.md` & `docs/account-id-design.zh-CN.md` (if `AccountId` / `AccountState` changes)
+- **Multi-language expansion**: Place new client libraries under `sdks/<lang>/` and end-user/operator applications under `apps/<app>/` with their own language-native manifests and READMEs, referencing `docs/api-reference.md` as the wire contract.

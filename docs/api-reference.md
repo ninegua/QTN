@@ -1,6 +1,6 @@
 # QuantumTrust Network API & Wire Format Reference (`v0.5.0`)
 
-[User Guide (EN)](USER_GUIDE.md) · [用户指南 (中文)](USER_GUIDE.zh-CN.md) · [Protocol Blueprint](QUANTUMTRUST_BLUEPRINT.md) · [Unified AccountId Spec](ACCOUNT_ID_DESIGN.md)
+[Whitepaper (EN)](whitepaper.md) · [白皮书 (中文)](whitepaper.zh-CN.md) · [Protocol Blueprint](blueprint.md) · [Governance & Roles](governance-and-roles.md) · [User Guide (EN)](user-guide.md) · [用户指南 (中文)](user-guide.zh-CN.md) · [AccountId Spec](account-id-design.md)
 
 Default base URL: `http://127.0.0.1:18880` (override externally with `--public-url`).
 HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers, max **8 KiB** header line, **10 s** I/O timeouts, **128** concurrent connections, **`10,000`** active FIFO `Replay-Nonce`s.

@@ -1,10 +1,10 @@
 # QuantumTrust Network 用户与开发者技术文档（`v0.5.0`）
 
-**[English](USER_GUIDE.md) | [简体中文](USER_GUIDE.zh-CN.md)** · [AccountId 规范](ACCOUNT_ID_DESIGN.zh-CN.md) · [HTTP / CBOR / COSE API 参考](API_REFERENCE.md) · [协议与密码学蓝图](QUANTUMTRUST_BLUEPRINT.zh-CN.md)
+**[English](user-guide.md) | [简体中文](user-guide.zh-CN.md)** · [白皮书](whitepaper.zh-CN.md) · [协议与密码学蓝图](blueprint.zh-CN.md) · [治理与权责规范](governance-and-roles.zh-CN.md) · [AccountId 规范](account-id-design.zh-CN.md) · [API 参考](api-reference.md)
 
 > **版本与安全边界提示（`v0.5.0` — Devnet Prototype）**
 > `qtn-core v0.5.0` 提供完整的**单机持久化本地测试网（Devnet）**最小可用闭环，支持统一 16 字节 `AccountId`、ACME v2（`ML-DSA-65` + `ES256`、`HTTP-01` + `DNS-01` 泛域名、`CAA`、`EAB` 赞助代付）、Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`、`COSE_Sign1` Passkey 交易、质押奖励、可重放区块、轻客户端账户证明与 `qtn-cli`。
-> **当前仍属开发测试网原型，严禁用于生产 TLS 信任锚或托管真实资金。** 门限签名依赖进程内**可信发牌方**（网关被攻破即等于私钥泄露，详见[协议蓝图 §3.1](QUANTUMTRUST_BLUEPRINT.zh-CN.md)）；多主机 BFT 共识网络、可抵御恶意参与方的分布式 MPC DKG、P2P 传输层加密（mTLS / `X25519MLKEM768`）与 FIPS 140-3 Level 3 HSM 硬件集成详见 [§7.3 原型边界与主网路线图](#73-原型边界与主网路线图)。
+> **当前仍属开发测试网原型，严禁用于生产 TLS 信任锚或托管真实资金。** 门限签名依赖进程内**可信发牌方**（网关被攻破即等于私钥泄露，详见[协议蓝图 §3.1](blueprint.zh-CN.md)）；多主机 BFT 共识网络、可抵御恶意参与方的分布式 MPC DKG、P2P 传输层加密（mTLS / `X25519MLKEM768`）与 FIPS 140-3 Level 3 HSM 硬件集成详见 [§7.3 原型边界与主网路线图](#73-原型边界与主网路线图)。
 
 ---
 
@@ -109,7 +109,7 @@ ALICE_ID=$(python3 -c 'import json; print(json.load(open("alice.json"))["account
 
 ### 2.2 E-RoT PoS-BFT 与双层纯 BME `Gas` 计费
 
-QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根）服务质押型 PoS-BFT + 纯 BME（燃烧铸造均衡）`Gas`**（主网参考创世供应量 `100M QTN`，详见[协议蓝图 §2](QUANTUMTRUST_BLUEPRINT.zh-CN.md)）：
+QuantumTrust 已移除 PoW 挖矿能耗损耗，采用 **E-RoT（均衡信任根）服务质押型 PoS-BFT + 纯 BME（燃烧铸造均衡）`Gas`**（主网参考创世供应量 `100M QTN`，详见[协议蓝图 §2](blueprint.zh-CN.md)）：
 - **墙钟槽位出块**：区块高度即 2 秒墙钟槽位编号（空闲期会跳过高度，突发出块最多领先墙钟 300 个槽位，否则返回 `BLOCK_RATE_LIMITED`）。因此 24h epoch、1h Gas 窗口、14/28 天解押、证书过期高度都具有真实的时间含义。
 - **平滑指数发行与 30 天 EMA 销毁回收（不设固定硬顶）**：废除断崖式减半，从 `1.50 QTN/块` 按 30 天步进指数衰减（$T_{1/2} \approx 2.5$ 年）至 **`0.25 QTN/块`**（`3.942M QTN/年`）永续尾部；**按实际经过的槽位数计发**（单块最多补发 1 小时）；另按 **`α = 25%` × 30 天 EMA 日销毁量**平滑回收补充安全预算（**75% 永久净销毁**，严格防范自交易刷量套利）。长期供应量由“销毁 vs 低尾部”动态约束。
 - **五池 Proof-of-Service 分配（`R_base(h) + burn_recycled(h)`，零直接手续费分成）**：

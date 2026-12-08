@@ -39,14 +39,14 @@
       'nav.menu': 'Menu',
       'nav.close': 'Close',
       'cta.devnet': 'Run the Devnet',
-      'cta.blueprint': 'Read the Blueprint',
+      'cta.whitepaper': 'Read the Whitepaper',
       'deadline.days': 'CHROME DISTRUSTS P-256 CA KEYS IN {n} DAYS · 2027-03-15',
       'deadline.day': 'CHROME DISTRUSTS P-256 CA KEYS IN 1 DAY · 2027-03-15',
       'deadline.past': 'CHROME DISTRUSTED P-256 CA KEYS · 2027-03-15',
       'hero.line1': 'Trust a quorum,',
       'hero.line2': 'not a ',
       'hero.accent': 'key vault.',
-      'hero.sub': 'QuantumTrust is a post-quantum certificate authority anchored on a replayable PoS-BFT ledger. Its ML-DSA-65 root is split across 16 signers and signs only when 11 concur. Every issuance, key rotation, and revocation is sealed into a finalized block—accessible over standard ACME v2.',
+      'hero.sub': 'QuantumTrust is an open-source post-quantum certificate authority anchored on a replayable PoS-BFT ledger. Its ML-DSA-65 root key is split across 16 independent signers and signs only when 11 concur—delivering sub-1 KB handshake proofs and free emergency revocations over standard ACME v2.',
       'hero.axis': '4×4 LATTICE · y = x',
       'hero.prompt': 'Fault-tolerance test · f = 5 offline shares',
       'hero.plateDesc': 'Click any cell to take a signer offline. Up to 5 of 16 shares can drop out and the root continues signing; lose a 6th and signing halts immediately (fail-closed).',
@@ -89,7 +89,7 @@
       'arch.bCustody': 'Threshold ML-DSA-65 (11-of-16 Root, 9-of-13 Issuing CA) backed by slashable QTN stake.',
       'arch.bVerify': 'Offline light-client check: 43-of-64 lattice finality signature plus a Sparse Merkle proof under 1 KB at 100M active certificates.',
       'arch.bExtra': 'PQ-vetKD: 9-of-13 threshold MLWE-KEM with per-replica Fiat-Shamir ZK proof check before share release (2²⁰ query cap, experimental).',
-      'arch.aRelying': 'Public web browsers (targeting Chrome CQRS / CCADB), public HTTPS endpoints, unmodified RFC 8555 ACME v2 clients.',
+      'arch.aRelying': 'Public web browsers (targeting Chrome CQRP / CCADB), public HTTPS endpoints, unmodified RFC 8555 ACME v2 clients.',
       'arch.aCustody': 'Mainnet target: non-profit QuantumTrust Authority cosigning t-of-n on certified FIPS 140-3 Level 3 HSMs (Devnet v0.5.0 runs in software).',
       'arch.aFormat': 'IETF PLANTS Merkle Tree Certificates (7-day short-lived + ARI) with RFC 9881 ML-DSA-65 X.509 fallback (Devnet uses a Sparse Merkle prototype).',
       'arch.aRevocation': '0 Gas (prepaid at issuance) and exempt from block rate limits. Leaf CRL at /pki/crl.pem; Root-signed Issuing CA CRL at /pki/root-crl.pem.',
@@ -172,17 +172,20 @@
       'road.g4t': 'FIPS 140-3 Level 3 HSMs, audits & formal proofs',
       'road.g4d': 'Certified FIPS 140-3 Level 3 HSM cosigning for Track A, WebTrust/ETSI audits, dense PLANTS MTC storage, external cryptographic audit, and formal ROS / vetKD proofs.',
       'foot.github': 'GitHub',
-      'foot.api': 'API Reference (39)',
+      'foot.whitepaper': 'Whitepaper',
+      'foot.blueprint': 'Blueprint',
+      'foot.gov': 'Governance',
       'foot.guide': 'User Guide',
+      'foot.api': 'API Reference (39)',
       'foot.acct': 'AccountId Spec',
       'foot.brand': 'Brand Kit',
     },
     zh: {
       pageTitle: 'QuantumTrust Network | 门限后量子证书颁发机构与链上信任根',
       metaDesc: '锚定在可重放 PoS-BFT 账本上的门限后量子证书颁发机构：11-of-16 门限 ML-DSA-65 根密钥、标准 ACME v2 自动签发、一亿张证书规模下不足 1 KB 的稀疏默克尔证明与 0 Gas 预付吊销。',
-      ogTitle: 'QuantumTrust Network — 信任交给门限，而非单点金库。',
+      ogTitle: 'QuantumTrust Network — 信任交给门限，而非单点密钥库。',
       ogDesc: '锚定在可重放 PoS-BFT 账本上的后量子 CA：ML-DSA-65 根密钥须满 11/16 门限达成一致方可签名，每次签发与吊销封入终局区块，直接兼容标准 ACME v2。',
-      twitterDesc: '信任交给门限，而非单点金库。11-of-16 门限 ML-DSA-65 根密钥、双轨信任根架构与标准 ACME v2 自动签发。',
+      twitterDesc: '信任交给门限，而非单点密钥库。11-of-16 门限 ML-DSA-65 根密钥、双轨信任根架构与标准 ACME v2 自动签发。',
       skip: '跳至正文',
       'nav.arch': '双轨信任根',
       'nav.crypto': '密码学架构',
@@ -191,17 +194,17 @@
       'nav.menu': '菜单',
       'nav.close': '关闭',
       'cta.devnet': '运行 Devnet',
-      'cta.blueprint': '阅读协议蓝图',
+      'cta.whitepaper': '阅读白皮书',
       'deadline.days': '距 Chrome 停止信任 P-256 CA 密钥还有 {n} 天 · 2027-03-15',
       'deadline.day': '距 Chrome 停止信任 P-256 CA 密钥还有 1 天 · 2027-03-15',
       'deadline.past': 'Chrome 已停止信任 P-256 CA 密钥 · 自 2027-03-15 起',
       'hero.line1': '信任交给门限，',
       'hero.line2': '而非',
-      'hero.accent': '单点金库。',
-      'hero.sub': '锚定在可重放 PoS-BFT 账本上的后量子证书颁发机构。ML-DSA-65 根密钥拆分为 16 份份额，须满 11 个签名方达成一致方可签发；每一次签发、密钥轮换与吊销均封入终局区块，直接兼容标准 ACME v2 客户端。',
+      'hero.accent': '单点密钥库。',
+      'hero.sub': '开源的后量子门限证书颁发机构，锚定在可重放的 PoS-BFT 区块链之上。ML-DSA-65 根密钥拆分为 16 个独立分片，须满 11 方达成一致方可签发——直接兼容标准 ACME v2 客户端，提供不足 1 KB 的极速握手证明与永久免费的紧急吊销。',
       'hero.axis': '4×4 整数格 · y = x 对称',
-      'hero.prompt': '门限容错实测 · 允许最多 5 个份额离线',
-      'hero.plateDesc': '点击任意格点切换签名方在线状态。最多 5 个份额离线时根仍正常签名；第 6 个离线则立即停签（故障闭锁，绝不降级）。',
+      'hero.prompt': '门限容错实测 · 允许最多 5 个分片离线',
+      'hero.plateDesc': '点击任意格点切换签名方在线状态。最多 5 个分片离线时根仍正常签名；第 6 个离线则立即停签（故障闭锁，绝不降级）。',
       'hero.reset': '恢复 11/16',
       'hero.drop': '离线 1 个节点',
       'quorum.ok': '门限达成 {n}/16',
@@ -240,8 +243,8 @@
       'arch.bRelying': 'AI Agent 协作网络 (PQ-ICCSA)、SPIFFE/mTLS 服务网格、端到端加密私密工作台 (dMsg 端密)、IoT 与 Web3 RPC 节点。',
       'arch.bCustody': '门限 ML-DSA-65（根 11-of-16，签发 CA 9-of-13），由可罚没的 QTN 节点质押提供经济安全担保。',
       'arch.bVerify': '完全离线验签：轻客户端核验 43-of-64 格密码终局签名 + 稀疏默克尔包含证明（一亿张活跃证书下仍不足 1 KB）。',
-      'arch.bExtra': 'PQ-vetKD：9-of-13 门限 MLWE-KEM，每个副本必须先校验 Fiat-Shamir 零知识良构证明方可释放解密份额（单密钥上限 2²⁰ 次，实验性）。',
-      'arch.aRelying': '主流公共浏览器（目标准入 Chrome CQRS / CCADB）、公网 HTTPS 服务端、未经修改的标准 RFC 8555 ACME v2 客户端。',
+      'arch.bExtra': 'PQ-vetKD：9-of-13 门限 MLWE-KEM，每个副本必须先校验 Fiat-Shamir 零知识良构证明方可释放派生分片（单密钥上限 2²⁰ 次，实验性）。',
+      'arch.aRelying': '主流公共浏览器（目标准入 Chrome CQRP / CCADB）、公网 HTTPS 服务端、未经修改的标准 RFC 8555 ACME v2 客户端。',
       'arch.aCustody': '主网架构：由非营利机构 QuantumTrust Authority 运营，在经认证的 FIPS 140-3 Level 3 HSM 上执行 t-of-n 硬件共签（Devnet v0.5.0 为纯软件原型）。',
       'arch.aFormat': '遵循 IETF PLANTS 的默克尔树证书（7 天短期证书 + ARI），并提供 RFC 9881 ML-DSA-65 标准 X.509 兼容回退（Devnet 采用稀疏树原型）。',
       'arch.aRevocation': '恒为 0 Gas（签发时预付）且豁免出块限速。叶证书吊销列表位于 /pki/crl.pem；签发 CA 自身由根签名的吊销列表位于 /pki/root-crl.pem。',
@@ -263,7 +266,7 @@
       'crypto.paramsDesc': '链上账本是唯一事实来源：网关的每次状态变更均作为类型化 SystemOp 封入区块，确定性重放可逐块复现 V7 状态根。以下比特安全度为内部 core-SVP 估算值，尚待外部密码学审计。',
       'crypto.p1': 'f + 1 均匀 U[-4, 4] 模 9 求和，仅导出截断值 w₁，被拒槽位即刻清零。',
       'crypto.p2': '52-bit NTT 素数 Q_C = 2⁵² − 4095；区块终局与 SMT 根签名严格域分离。',
-      'crypto.p3': '每个副本在释放解密份额前强制校验 Fiat-Shamir 短向量 MLWE 证明。',
+      'crypto.p3': '每个副本在释放派生分片前强制校验 Fiat-Shamir 短向量 MLWE 证明。',
       'crypto.p4': '取自出块节点 CSPRNG block_entropy，接近 CA/B Forum 64-bit 熵下限的两倍。',
       'econ.title': '销毁 QTN 铸造 Gas，提供服务获取奖励。',
       'econ.lead': '每一次证书签发与密钥派生均以容量锚定的 Gas 结算，而 Gas 唯一的生成方式是销毁 QTN——无外部法币预言机、无质押免费额度、无反向赎回。每笔销毁的 75% 永久退出流通，25% 经 30 天指数移动平均（EMA）平滑注入五个服务池。',
@@ -318,14 +321,17 @@
       'road.g1t': '多机 BFT 共识网络与后量子 mTLS',
       'road.g1d': '当前终局签名在单机进程内完成。主网需接入运行在 Malachite 或 CometBFT 上的独立验证者集群，并通过 X25519MLKEM768 mTLS 加密互联。',
       'road.g2t': '去可信发牌方的抗恶意交互式 MPC DKG',
-      'road.g2d': '当前由单一进程分发份额并协调签名，11-of-16 拆分仅防御副本被攻破，无法防御网关进程被攻破。主网需实现带可识别中止的抗恶意交互式无发牌方 MPC DKG。',
+      'road.g2d': '当前由单一进程分发分片并协调签名，11-of-16 拆分仅防御副本被攻破，无法防御网关进程被攻破。主网需实现带可识别中止的抗恶意交互式无发牌方 MPC DKG。',
       'road.g3t': '多网络视角域名控制权交叉核验 (MPIC)',
       'road.g3d': '当前 CAA 与 HTTP-01 / DNS-01 挑战仅从单一网络视角发起查询。主网满足 CA/B Forum MPIC 合规须跨多个独立自治系统 (ASN) 多点交叉核验。',
       'road.g4t': 'FIPS 140-3 L3 硬件 HSM、合规审计与形式化证明',
       'road.g4d': '包括 Track A 的认证 FIPS 140-3 Level 3 HSM 硬件共签、WebTrust/ETSI 审计、稠密 PLANTS MTC 树存储、第三方密码学审计，以及 ROS 与 vetKD 形式化安全证明。',
       'foot.github': 'GitHub 仓库',
+      'foot.whitepaper': '白皮书',
+      'foot.blueprint': '协议蓝图',
+      'foot.gov': '治理与权责',
+      'foot.guide': '用户指南',
       'foot.api': 'API 参考 (39)',
-      'foot.guide': '用户与开发者指南',
       'foot.acct': 'AccountId 规范',
       'foot.brand': '品牌资产',
     },
@@ -414,12 +420,23 @@
   /* 4. Update external doc links for bilingual versions */
   function updateDocLinks() {
     const suffix = currentLang === 'zh' ? '.zh-CN.md' : '.md';
-    const bp = document.querySelector('[data-i18n="cta.blueprint"]');
-    if (bp) bp.href = `https://github.com/quantumtrust-network/qtn/blob/main/docs/QUANTUMTRUST_BLUEPRINT${suffix}`;
-    const guide = document.querySelector('[data-i18n="foot.guide"]');
-    if (guide) guide.href = `https://github.com/quantumtrust-network/qtn/blob/main/docs/USER_GUIDE${suffix}`;
-    const acct = document.querySelector('[data-i18n="foot.acct"]');
-    if (acct) acct.href = `https://github.com/quantumtrust-network/qtn/blob/main/docs/ACCOUNT_ID_DESIGN${suffix}`;
+    const repoLink = document.querySelector('[data-i18n="foot.github"]');
+    const docsBase = repoLink ? `${repoLink.getAttribute('href')}/blob/main/docs` : '';
+    if (!docsBase) return;
+    const bilingualDocs = [
+      ['[data-i18n="cta.whitepaper"]', 'whitepaper'],
+      ['[data-i18n="foot.whitepaper"]', 'whitepaper'],
+      ['[data-i18n="foot.blueprint"]', 'blueprint'],
+      ['[data-i18n="foot.gov"]', 'governance-and-roles'],
+      ['[data-i18n="foot.guide"]', 'user-guide'],
+      ['[data-i18n="foot.acct"]', 'account-id-design'],
+    ];
+    bilingualDocs.forEach(([sel, slug]) => {
+      const node = document.querySelector(sel);
+      if (node) node.href = `${docsBase}/${slug}${suffix}`;
+    });
+    const api = document.querySelector('[data-i18n="foot.api"]');
+    if (api) api.href = `${docsBase}/api-reference.md`;
   }
 
   function applyLanguage(lang) {
