@@ -2,7 +2,7 @@
 
 **[English](ACCOUNT_ID_DESIGN.md) | [简体中文](ACCOUNT_ID_DESIGN.zh-CN.md)** · [API Reference](API_REFERENCE.md) · [User Guide](USER_GUIDE.md) · [Protocol Blueprint](QUANTUMTRUST_BLUEPRINT.md)
 
-This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 6`).
+This document is the canonical specification for **QuantumTrust `AccountId`** (`qtn-core v0.5.0`, `STORAGE_SCHEMA_VERSION = 7`).
 
 ---
 
@@ -114,11 +114,12 @@ A canonical `AccountId` string MUST satisfy all of the following:
 | Constant | `u32` Value | 16-Byte Hex | 22-Char Base64URL | Purpose |
 | :--- | :---: | :--- | :--- | :--- |
 | `ZERO` | `0` | `00000000000000000000000000000000` | `AAAAAAAAAAAAAAAAAAAAAA` | Null / zero sentinel |
-| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 40% L2 threshold HSM signer & `PQ-vetKD` reward pool |
+| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 40% L2 threshold signer reward pool (credited pro rata to L2 signers' self-bond) |
 | `ARCHIVE_POOL` | `2` | `00000000000000000000000000000002` | `AAAAAAAAAAAAAAAAAAAAAg` | 15% MTC-CT archive & witness pool |
 | `INSURANCE_POOL` | `3` | `00000000000000000000000000000003` | `AAAAAAAAAAAAAAAAAAAAAw` | 3% PKI misissuance insurance pool (5% supply cap, excess auto-burned; +50% of slashing) |
 | `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | 7% compliance & audit treasury pool (10% hard cap) |
 | `GATEWAY_PROPOSER` | `5` | `00000000000000000000000000000005` | `AAAAAAAAAAAAAAAAAAAABQ` | Default single-host devnet block proposer |
+| `VALIDATOR_POOL` | `6` | `00000000000000000000000000000006` | `AAAAAAAAAAAAAAAAAAAABg` | 35% L1 validator / delegator reward pool (credited pro rata to bonded + delegated stake) |
 | `SYS_QTN` | `256` (`0x100`) | `00000000000000000000000000000100` | `AAAAAAAAAAAAAAAAAAABAA` | `sys::qtn` module identifier |
 | `SYS_PQ_VETKD` | `257` (`0x101`) | `00000000000000000000000000000101` | `AAAAAAAAAAAAAAAAAAABAQ` | `sys::pq_vetkd` module identifier |
 | `SYS_MTC_CT` | `258` (`0x102`) | `00000000000000000000000000000102` | `AAAAAAAAAAAAAAAAAAABAg` | `sys::mtc_ct` module identifier |
@@ -228,11 +229,12 @@ flowchart LR
 
 ### 5.1 On-Chain `AccountState` (Single Source of Truth)
 
-Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed into `accounts_root`:
+Stored in `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` and committed into `accounts_root`, a binary Merkle tree over `(account_id, canonical_hash)` leaves in ascending `AccountId` order, so a light client can verify one account against a finalized block (`GET /chain/account/{id}/proof`, `qtn-cli verify account-proof`):
 
 - **Identity & Auth**: `account_id` (`AccountId`), `credentials` (`BTreeMap<cred_id, PasskeyCredential>`), `pq_lock` (`bool`, irreversible quantum ratchet blocking `ES256` across **both** L1 transactions and ACME requests), `key_epoch` (`u64`), `tx_nonce` (`u64`), `guardian_account` (`Option<AccountId>`, non-self, non-reserved).
 - **Four-State Balances & Tiered Staking (`1 QTN = 1_000_000 uQTN`)**: `liquid_uqtn`, `locked_bond_uqtn`, `delegated_uqtn`, `unbonding_uqtn` + `unbond_unlock_height`, plus `is_l2_signer: bool` (CBOR key `14`: **14-day** cooldown for L1 validators/delegators, **28-day** cooldown for L2 threshold-HSM signers).
 - **Pure-BME One-Hop `Gas`**: `minted_gas: u64` (1-hop transferable, minted via 100% permanent `QTN` burns in `BurnQtnForGas`) and `received_gas: u64` (0-hop consume-only, credited by `TransferGas`; spent **before** `minted_gas`). All accounts have identical rights; bonded stake does **not** mint free `Gas`.
+- **Staking rewards** are not an `AccountState` field: they accrue in the separate `StakingRewardLedger` (committed via `aux_root`) and are withdrawn with `ClaimStakingRewards`; `GET /chain/account/{id}` reports them as `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`).
 - `derivation_nonce` is verified once at account creation and is not stored in hot `AccountState`.
 
 ### 5.2 Gateway `AcmeAccountMeta` (Off-Chain Protocol View)
@@ -322,12 +324,18 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP payload digest |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-ACCOUNTS-ROOT-V5\|` | `compute_accounts_root()` |
+| `QTN-ACCT-LEAF-V7\|` | Account Merkle leaf: `H(tag \|\| account_id \|\| canonical_hash)` |
+| `QTN-ACCT-NODE-V7\|` | Account Merkle inner node (`compute_accounts_root()`, light-client proofs) |
+| `QTN-ACCT-EMPTY-V7\|` | `accounts_root` of an empty account set |
+| `QTN-AUX-ROOT-V7\|` | `QuantumTrustChain::aux_root()` (delegations, votes, ownership, identity registry, reward ledger, ...) |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
-| `QTN-GATEWAY-OP-V5\|` | Unified gateway fee settlement digest |
-| `QTN-BLOCK-STATE-ROOT-V6\|` | `FinalizedPublicBlock::compute_state_root()` |
-| `QTN-BLOCK-HEADER-V5\|` | `FinalizedPublicBlock::header_hash()` |
+| `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()` (gateway-executed system operation) |
+| `QTN-SYSTEM-OPS-ROOT-V7\|` | `compute_system_ops_root()` (a block's system-op journal) |
+| `QTN-GATEWAY-OP-V7\|` | Unified gateway fee settlement digest |
+| `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)` (threshold X.509 serials) |
+| `QTN-BLOCK-STATE-ROOT-V7\|` | `FinalizedPublicBlock::compute_state_root()` |
+| `QTN-BLOCK-HEADER-V7\|` | `FinalizedPublicBlock::header_hash()` |
 
 ---
 

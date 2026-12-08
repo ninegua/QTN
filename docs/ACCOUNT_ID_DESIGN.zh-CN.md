@@ -2,7 +2,7 @@
 
 **[English](ACCOUNT_ID_DESIGN.md) | [简体中文](ACCOUNT_ID_DESIGN.zh-CN.md)** · [API 参考](API_REFERENCE.md) · [用户与开发者指南](USER_GUIDE.zh-CN.md) · [协议蓝图](QUANTUMTRUST_BLUEPRINT.zh-CN.md)
 
-本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 6`）。
+本文档是 **QuantumTrust `AccountId`** 的唯一权威规范（`qtn-core v0.5.0`，`STORAGE_SCHEMA_VERSION = 7`）。
 
 ---
 
@@ -114,11 +114,12 @@ QuantumTrust 在全协议栈使用**单一、统一的 16 字节 `AccountId`**�
 | 常量名 | `u32` 值 | 16 字节 Hex | 22 字符 Base64URL | 用途 |
 | :--- | :---: | :--- | :--- | :--- |
 | `ZERO` | `0` | `00000000000000000000000000000000` | `AAAAAAAAAAAAAAAAAAAAAA` | 零地址 / 空引用 |
-| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 40% L2 门限 HSM 签名与 `PQ-vetKD` 收益池 |
+| `SIGNER_POOL` | `1` | `00000000000000000000000000000001` | `AAAAAAAAAAAAAAAAAAAAAQ` | 40% L2 门限签名者奖励池（按 L2 签名者自质押比例计入） |
 | `ARCHIVE_POOL` | `2` | `00000000000000000000000000000002` | `AAAAAAAAAAAAAAAAAAAAAg` | 15% MTC-CT 归档与见证池 |
 | `INSURANCE_POOL` | `3` | `00000000000000000000000000000003` | `AAAAAAAAAAAAAAAAAAAAAw` | 3% PKI 误签保险池（5% 总量上限，超额自动销毁；另接收 50% 罚没） |
 | `TREASURY_POOL` | `4` | `00000000000000000000000000000004` | `AAAAAAAAAAAAAAAAAAAABA` | 7% 合规与审计国库池（硬顶 10%） |
 | `GATEWAY_PROPOSER` | `5` | `00000000000000000000000000000005` | `AAAAAAAAAAAAAAAAAAAABQ` | 单机 Devnet 默认出块者 |
+| `VALIDATOR_POOL` | `6` | `00000000000000000000000000000006` | `AAAAAAAAAAAAAAAAAAAABg` | 35% L1 验证者 / 委托人奖励池（按自质押 + 委托出的质押比例计入） |
 | `SYS_QTN` | `256` (`0x100`) | `00000000000000000000000000000100` | `AAAAAAAAAAAAAAAAAAABAA` | `sys::qtn` 模块标识 |
 | `SYS_PQ_VETKD` | `257` (`0x101`) | `00000000000000000000000000000101` | `AAAAAAAAAAAAAAAAAAABAQ` | `sys::pq_vetkd` 模块标识 |
 | `SYS_MTC_CT` | `258` (`0x102`) | `00000000000000000000000000000102` | `AAAAAAAAAAAAAAAAAAABAg` | `sys::mtc_ct` 模块标识 |
@@ -228,11 +229,12 @@ flowchart LR
 
 ### 5.1 链上 `AccountState`（唯一事实来源）
 
-存于 `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` 并提交至区块 `accounts_root`：
+存于 `QuantumTrustChain.accounts: BTreeMap<AccountId, AccountState>` 并提交至区块 `accounts_root`。该根是按 `AccountId` 升序排列的 `(account_id, canonical_hash)` 叶子二叉 Merkle 树，轻客户端可据此针对已终局区块校验单个账户（`GET /chain/account/{id}/proof`、`qtn-cli verify account-proof`）：
 
 - **身份与认证**：`account_id`（`AccountId`）、`credentials`（`BTreeMap<cred_id, PasskeyCredential>`）、`pq_lock`（`bool`，不可逆量子棘轮，开启后同时在 L1 交易与 ACME 网关永久禁止 `ES256`）、`key_epoch`（`u64`）、`tx_nonce`（`u64`）、`guardian_account`（`Option<AccountId>`，非自身、非保留区）。
 - **四态资金与分层质押（`1 QTN = 1_000_000 uQTN`）**：`liquid_uqtn`、`locked_bond_uqtn`、`delegated_uqtn`、`unbonding_uqtn` + `unbond_unlock_height`，以及 `is_l2_signer: bool`（CBOR key `14`：L1 验证与委托解押冷却期 **14 天**，L2 门限-HSM 签名者自质押解押冷却期 **28 天**）。
 - **纯 BME 单跳 `Gas`**：`minted_gas: u64`（可转 1 次，由 `BurnQtnForGas` 100% 永久销毁 `QTN` 铸入）与 `received_gas: u64`（0 跳、仅可消费，由 `TransferGas` 转入；消费时**优先**于 `minted_gas`）。所有账户权利平等；质押**不**赠送免费 `Gas`。
+- **质押奖励**不是 `AccountState` 字段：奖励记入独立的 `StakingRewardLedger`（由 `aux_root` 承诺），通过 `ClaimStakingRewards` 提取；`GET /chain/account/{id}` 以 `pendingStakingRewards`（`validatorUqtn`、`signerUqtn`）返回。
 - `derivation_nonce` 仅在开户时一次性校验，不常驻热状态 `AccountState`。
 
 ### 5.2 网关 `AcmeAccountMeta`（链下协议视图）
@@ -322,12 +324,18 @@ sequenceDiagram
 | `QTN-ACCOUNT-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP 载荷摘要 |
 | `QTN-COSE-POP-V5\|` | `RegisterAccount` `COSE_Sign1` PoP `external_aad` |
 | `QTN-ACCT-V6\|` | `AccountState::canonical_hash()` |
-| `QTN-ACCOUNTS-ROOT-V5\|` | `compute_accounts_root()` |
+| `QTN-ACCT-LEAF-V7\|` | 账户 Merkle 叶子：`H(tag \|\| account_id \|\| canonical_hash)` |
+| `QTN-ACCT-NODE-V7\|` | 账户 Merkle 内部节点（`compute_accounts_root()`、轻客户端证明） |
+| `QTN-ACCT-EMPTY-V7\|` | 空账户集合的 `accounts_root` |
+| `QTN-AUX-ROOT-V7\|` | `QuantumTrustChain::aux_root()`（委托、投票、证书归属、身份注册表、奖励账本等） |
 | `QTN-PASSKEY-TX-V5\|` | `SignedPasskeyTx::signing_digest()` |
 | `QTN-COSE-TX-V5\|` | `SignedPasskeyTx` `COSE_Sign1` `external_aad` |
-| `QTN-GATEWAY-OP-V5\|` | 统一网关扣费结算摘要 |
-| `QTN-BLOCK-STATE-ROOT-V6\|` | `FinalizedPublicBlock::compute_state_root()` |
-| `QTN-BLOCK-HEADER-V5\|` | `FinalizedPublicBlock::header_hash()` |
+| `QTN-SYSTEM-OP-V7\|` | `SystemOp::digest()`（网关执行的系统操作） |
+| `QTN-SYSTEM-OPS-ROOT-V7\|` | `compute_system_ops_root()`（区块的系统操作日志） |
+| `QTN-GATEWAY-OP-V7\|` | 统一网关扣费结算摘要 |
+| `QTN-TX-SERIAL-V7\|` | `derive_serial_16(block_entropy, tx_index)`（门限 X.509 序列号） |
+| `QTN-BLOCK-STATE-ROOT-V7\|` | `FinalizedPublicBlock::compute_state_root()` |
+| `QTN-BLOCK-HEADER-V7\|` | `FinalizedPublicBlock::header_hash()` |
 
 ---
 

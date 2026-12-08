@@ -1,20 +1,20 @@
 # QuantumTrust Network User & Developer Guide (`v0.5.0`)
 
-**[English](USER_GUIDE.md) | [简体中文](USER_GUIDE.zh-CN.md)** · [AccountId Spec](ACCOUNT_ID_DESIGN.md) · [HTTP / CBOR / COSE API Reference](API_REFERENCE.md) · [Protocol & Crypto Blueprint](QUANTUMTRUST_BLUEPRINT.md)
+**[English](USER_GUIDE.md) | [简体中文](USER_GUIDE.zh-CN.md)** · [AccountId Specification](ACCOUNT_ID_DESIGN.md) · [HTTP / CBOR / COSE API Reference](API_REFERENCE.md) · [Protocol & Cryptography Blueprint](QUANTUMTRUST_BLUEPRINT.md)
 
-> **Maturity & Safety Notice (`v0.5.0` — Devnet Prototype)**
-> `qtn-core v0.5.0` delivers a complete, persistent **single-host Devnet minimum usable loop** featuring unified 16-byte `AccountId`s, ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + `DNS-01` wildcards, `EAB` sponsor billing), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, `COSE_Sign1` Passkey transactions, and `qtn-cli`.
-> **It is NOT production software — do NOT use it as a production TLS trust anchor or hold real funds.** Multi-host BFT consensus, interactive malicious-secure MPC DKG, encrypted P2P transport (mTLS / `X25519MLKEM768`), and FIPS 140-3 Level 3 HSM integration are tracked on the mainnet roadmap ([§7.3](#73-prototype-boundaries--mainnet-roadmap)).
+> **Version & Security Boundary (`v0.5.0` — Devnet Prototype)**
+> `qtn-core v0.5.0` is a complete **single-host persistent local Devnet**: unified 16-byte `AccountId`, ACME v2 (`ML-DSA-65` + `ES256`, `HTTP-01` + wildcard `DNS-01`, `CAA`, `EAB` sponsorship), Track B `mTLS` / `PQ-ICCSA` / `PQ-vetKD`, `COSE_Sign1` Passkey transactions, staking rewards, replayable blocks, light-client account proofs and `qtn-cli`.
+> **It is a development prototype: never use it as a production TLS trust anchor or to hold real funds.** Threshold signing relies on an in-process **trusted dealer** (compromising the gateway compromises the keys; see [Blueprint §3.1](QUANTUMTRUST_BLUEPRINT.md)). Multi-host BFT networking, malicious-secure distributed MPC DKG, P2P transport encryption (mTLS / `X25519MLKEM768`) and FIPS 140-3 Level 3 HSM integration are covered in [§7.3 Prototype Boundaries & Mainnet Roadmap](#73-prototype-boundaries--mainnet-roadmap).
 
 ---
 
 ## Contents
 
 1. [5-Minute Quickstart](#1-5-minute-quickstart)
-2. [Core Concepts & Self-Sustaining Economics](#2-core-concepts--self-sustaining-economics)
+2. [Core Concepts & Economics](#2-core-concepts--economics)
 3. [Running a Node & HTTPS Reverse Proxy](#3-running-a-node--https-reverse-proxy)
 4. [ACME v2 Certificate Automation](#4-acme-v2-certificate-automation)
-5. [Track B Developer Workflows (Agents, mTLS, MTC, PQ-vetKD)](#5-track-b-developer-workflows-agents-mtls-mtc-pq-vetkd)
+5. [Track B Developer Workflows (Agents, mTLS, MTC, PQ-vetKD, Light Clients)](#5-track-b-developer-workflows-agents-mtls-mtc-pq-vetkd-light-clients)
 6. [`qtn-cli` & Passkey Account Reference](#6-qtn-cli--passkey-account-reference)
 7. [Persistence, Monitoring & Prototype Boundaries](#7-persistence-monitoring--prototype-boundaries)
 
@@ -24,146 +24,181 @@
 
 ### 1.1 Prerequisites
 
-- **Rust toolchain**: `rustc` / `cargo` (edition 2021; verified on `rustc 1.99.1`)
-- **Python verification (optional)**: Python 3.10+ with `cryptography>=50.0` (bundling **OpenSSL 4.1+** with native `ML-DSA-65`)
+- **Rust toolchain**: `rustc` / `cargo` (edition 2021; verified with `rustc 1.99.1`)
+- **External Python verification (optional)**: Python 3.10+ with `cryptography>=50.0` (bundling **OpenSSL 4.1+** with `ML-DSA-65` support)
 
-### 1.2 Build & Verify
+### 1.2 Build & Test
 
 ```bash
 git clone https://github.com/quantumtrust-network/qtn.git
 cd qtn
 
-# 1. Run all 27 cryptography, tokenomics, DNS-01, and persistence unit tests
-cargo test --release --workspace
+# 1. Run all 45 cryptography, tokenomics, replay, fuzzing, DNS-01 and persistence tests
+cargo test --release --workspace --all-targets
 
-# 2. Build both binaries: `qtn-core` (node) and `qtn-cli` (user CLI)
+# 2. Build both binaries: the qtn-core node and the qtn-cli tool
 cargo build --release --workspace --bins
 
-# 3. (Optional) Run local PoS-BFT simulation and export certs_out/*
+# 3. (Optional) Run the single-host PoS-BFT simulation and export certs_out/ certificates & MTC artifacts
 ./target/release/qtn-core
 
-# 4. (Optional) Run external OpenSSL 4.1+ validator & 16-stage live E2E suite
+# 4. (Optional) Validate with an independent OpenSSL 4.1+ and the 16-stage end-to-end (E2E) suite
 pip install "cryptography>=50.0"
 python3 -B scripts/verify_openssl.py
 python3 -B scripts/e2e_acme_client.py
 ```
 
-Outputs:
-- `./target/release/qtn-core` — Unified node (PoS-BFT kernel + ACME v2 gateway + Chain RPC + 13-node `COSE_Sign1` CBOR P2P cluster)
-- `./target/release/qtn-cli` — Zero-dependency CLI (keygen, faucet, staking, transfers, ICCSA, offline MTC/X.509 verification, `PQ-vetKD`)
+The build produces two executables with zero external runtime dependencies:
+- `./target/release/qtn-core` — the unified node (PoS-BFT chain kernel, ACME v2 gateway, Chain RPC and the 13-node `COSE_Sign1` CBOR P2P cluster)
+- `./target/release/qtn-cli` — the user & developer CLI (key management, faucet, staking / transfers / reward claims, ICCSA, offline MTC and account-proof verification, `PQ-vetKD` encryption)
 
 ### 1.3 Run a Persistent Local Devnet
 
-Terminal 1 — start the node with `--data-dir`:
+In a first terminal, start a persistent node in **local-only** development mode (`--dev` enables loopback HTTP-01, the faucet, the welcome grant and the publicly known devnet EAB key; never use it on a network-reachable node):
 
 ```bash
-./target/release/qtn-core --serve \
+./target/release/qtn-core --serve --dev \
   --bind 127.0.0.1:18880 \
   --http01-port 18881 \
   --data-dir ./my-qtn-devnet
 ```
 
-Terminal 2 — generate post-quantum keys, fund from devnet faucet, bond stake, and transfer `QTN` using compact binary CBOR:
+In a second terminal, use `qtn-cli` to create post-quantum keys, fund, stake and transfer (over compact binary CBOR):
 
 ```bash
+# Generate two FIPS 204 ML-DSA-65 (COSE -49, RFC 9964) Passkey keys
 ./target/release/qtn-cli keygen --alg mldsa65 --out ./alice.json
 ./target/release/qtn-cli keygen --alg mldsa65 --out ./bob.json
 
+# Register & fund through the Devnet faucet (a COSE_Sign1 proof of possession is attached; irreversible pq_lock enabled)
 ./target/release/qtn-cli faucet --key ./alice.json --liquid 50 --bond 20 --pq-lock
 ./target/release/qtn-cli faucet --key ./bob.json   --liquid 1  --bond 10 --pq-lock
 
-# Permanently burn QTN to mint 200 1-hop minted_gas (works even at 0 Gas balance!)
+# Burn QTN one-way to mint 200 Gas (at a 0 Gas balance the 1 Gas tx fee is minted inline: no soft-lock)
 ./target/release/qtn-cli tx burn-gas --key ./alice.json --gas 200 --cbor
 
-# Bond 10 more QTN (secures PoS consensus & R_base rewards; does not mint free Gas)
+# Bond 10 more QTN (secures PoS consensus and earns a pro-rata share of the validator pool; no free Gas)
 ./target/release/qtn-cli tx bond --key ./alice.json --amount 10 --cbor
 
-# Send 5 QTN encoded in RFC 8949 canonical CBOR with RFC 9052 COSE_Sign1 (-49)
+# Send Bob 5 QTN (RFC 8949 canonical CBOR + RFC 9052 COSE_Sign1)
 BOB_ID=$(python3 -c 'import json; print(json.load(open("bob.json"))["account_id"])')
 ./target/release/qtn-cli tx transfer --key ./alice.json --to "$BOB_ID" --amount 5 --cbor
 
+# Inspect balances (incl. pendingStakingRewards), nonce and network status, then claim staking rewards
 ./target/release/qtn-cli account --key ./alice.json
 ./target/release/qtn-cli status
+./target/release/qtn-cli tx claim-rewards --key ./alice.json --cbor
+
+# Verify Alice's balance as a light client: account leaf -> Merkle path -> V7 state root -> 43-of-64 finality signature
+ALICE_ID=$(python3 -c 'import json; print(json.load(open("alice.json"))["account_id"])')
+./target/release/qtn-cli verify account-proof --id "$ALICE_ID"
 ```
 
-Press `Ctrl+C` and restart `qtn-core --serve` with the same `--data-dir ./my-qtn-devnet`: the exact same Root/Issuing CA, balances, ACME accounts, issued certificates, CRL, rolling MTC window, and per-replica WAL tombstones are restored cleanly.
+Stop the node with `Ctrl+C` and **restart it with the same `--data-dir ./my-qtn-devnet`**: the Root CA, balances, staking reward ledger, wall-clock slot clock, issued certificates, CRLs, MTC window id, the pending system-op journal and the per-replica WAL anti-replay tombstones are all restored.
 
 ---
 
-## 2. Core Concepts & Self-Sustaining Economics
+## 2. Core Concepts & Economics
 
 ### 2.1 Dual-Root Architecture
 
-| Track | Target Relying Parties | Typical Profiles | Requires Browser Root Store? |
-| :--- | :--- | :--- | :---: |
-| **Track A (Public WebPKI Root)** | Public browsers (Chrome 2027 CQRP, Mozilla, Safari) | `tls-server` (90d, pure `serverAuth`), `shortlived` (7d, pure `serverAuth`) | Yes (CCADB review) |
-| **Track B (Sovereign Native Root)** | **Ready immediately**: AI Agents (`PQ-ICCSA`), zero-trust mTLS (SPIFFE), `dMsg`, IoT, Web3 RPCs | `tls-client` (pure `clientAuth`), `mtls` (dual EKU + `uri` SAN), `PQ-ICCSA` | No (offline MTC / SDK verification) |
+| Track                                    | Use cases                                                                                                                  | Typical profiles                                                                    |       Browser root store?       |
+| :--------------------------------------- | :------------------------------------------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------------- | :-----------------------------: |
+| **Track A (public WebPKI-compliant root)** | Public browser-facing HTTPS (aligned with Chrome 2027 CQRP and the CA/B BRs)                                               | `tls-server` (90 days, pure `serverAuth`), `shortlived` (7 days, pure `serverAuth`) |  Yes (mainnet needs CCADB approval)  |
+| **Track B (native sovereign root)**       | **Usable today**: AI Agent identity (`PQ-ICCSA`), zero-trust microservice mTLS (SPIFFE), `dMsg` encrypted messaging, IoT, Web3 RPC | `tls-client` (pure `clientAuth`), `mtls` (dual EKU + `uri` SANs), `PQ-ICCSA`        | No (offline verification via MTC / SDK) |
 
 ### 2.2 E-RoT PoS-BFT & Dual-Layer Pure-BME `Gas`
 
-QuantumTrust removes PoW electricity bleed in favor of the **E-RoT (Equilibrium Root-of-Trust) Service-Staked PoS-BFT + Pure-BME `Gas`** model (mainnet reference genesis supply `100M QTN`; full schedule in [Blueprint §2](QUANTUMTRUST_BLUEPRINT.md)):
-- **Smooth exponential emission & 30d EMA burn recycling (no hard cap)**: Replaces cliff halvings with deterministic 30-day integer exponential decay from `1.50 QTN/block` ($T_{1/2} \approx 2.5$ yr) down to a perpetual **`0.25 QTN/block`** (`3.942M QTN/yr`) tail floor, plus **`α = 25%` × 30-day EMA daily `Gas`-mint burn recycling** (**75% permanently net-burned** — strictly anti-self-dealing). Long-run supply is dynamically bounded by "burn vs low tail".
-- **Five-pool Proof-of-Service split** (distributing `R_base(h) + burn_recycled(h)`, zero direct fee splits):
-  - `35%` → L1 PoS validators & multi-vantage dACME attestors
-  - `40%` → L2 `9-of-13` threshold / HSM signer & `PQ-vetKD` pool
-  - `15%` → MTC-CT archive & independent mirror cosigner pool
-  - `7%` → Compliance & Audit Treasury (`TREASURY_POOL`, `10%` hard cap, for Track A WebTrust/ETSI audits & HSMs)
-  - `3%` → PKI Misissuance Insurance Pool (`INSURANCE_POOL`, capped at **`5%` of total supply**; **excess is auto-burned** and excluded from EMA recycling)
-- **Risk-symmetric tiered staking & slashing (no veToken bribery)**: Bonded/delegated stake secures consensus & five-pool rewards — it does **not** mint free `Gas`. Unbonding takes **14 days (`604,800` blocks)** for L1 validators/delegators and **28 days (`1,209,600` blocks)** for L2 threshold-HSM signers (`is_l2_signer = true`). Slashing permanently burns `50%` and routes `50%` to `INSURANCE_POOL`.
+QuantumTrust has no PoW mining. It uses **E-RoT (Equilibrium Root-of-Trust) service-staked PoS-BFT with pure BME (burn-and-mint equilibrium) `Gas`** (mainnet reference genesis supply `100M QTN`; see [Blueprint §2](QUANTUMTRUST_BLUEPRINT.md)):
+- **Wall-clock slot heights**: a block height is a 2-second wall-clock slot number (idle periods skip heights; bursts may run at most 300 slots ahead of the wall clock, otherwise `BLOCK_RATE_LIMITED`). The 24h epoch, the 1h Gas window, the 14/28-day unbonding periods and certificate expiry heights therefore have real time meaning.
+- **Smooth exponential emission plus 30-day EMA burn recycling (no fixed hard cap)**: no halving cliffs. Emission decays from `1.50 QTN/block` in 30-day steps ($T_{1/2} \approx 2.5$ years) to a perpetual **`0.25 QTN/block`** tail (`3.942M QTN/year`), **paid per elapsed slot** (at most 1 hour of catch-up per block). In addition, **`α = 25%` × the 30-day EMA of daily burns** is recycled into the security budget (**75% is a permanent net burn**, so self-dealing wash traffic is never profitable). Long-run supply is bounded by burns against the low tail.
+- **Five-pool Proof-of-Service split (`R_base(h) + burn_recycled(h)`, zero direct fee sharing)**:
+  - `35%` → `VALIDATOR_POOL`, credited pro rata to each account's `self-bond + delegated-out stake`
+  - `40%` → `SIGNER_POOL`, credited pro rata to the self-bond of L2 threshold / HSM signers (`is_l2_signer = true`)
+  - `15%` → MTC-CT archive & independent mirror co-signing pool
+  - `7%` → compliance & audit treasury (`TREASURY_POOL`, hard cap `10%`, for Track A WebTrust/ETSI audits and HSMs)
+  - `3%` → PKI mis-issuance insurance pool (`INSURANCE_POOL`, capped at **`5%`** of total supply; **overflow is burned automatically** and excluded from the EMA)
+  - Rewards are withdrawn with `tx claim-rewards` (`ClaimStakingRewards`); each reward pool balance always equals its total pending rewards plus a rounding carry. The prototype has no transaction to join the L2 signer tier yet, and the archive / treasury / insurance pools have no spending logic yet.
+- **Risk-symmetric tiered staking and slashing (no veToken vote buying)**: self-bond (`bond`) and delegation (`delegate`) only secure PoS consensus and earn rewards; **they never grant free `Gas`**. L1 validator / delegation unbonding takes **14 days (`604,800` blocks)**; L2 threshold-HSM signers (`is_l2_signer = true`) take **28 days (`1,209,600` blocks)**. Slashed stake is split `50%` permanently burned + `50%` into the `INSURANCE_POOL`.
 
-Every operation consumes **prepaid, non-redeemable, one-hop `Gas`** anchored to **signing capacity** (zero external fiat oracle, zero privileged `Sponsor` role):
-- **Protocol-level fiat decoupling & one-hop transfer (`minted_gas` + `received_gas`)**: Users may buy `QTN` with USDC on exchanges and self-mint, or pay any off-chain Web2 Sponsor in fiat. `tx burn-gas` (`BurnQtnForGas`) **100% permanently burns `QTN`** into `recipient.minted_gas` (no reverse `Gas → QTN` redemption). `tx transfer-gas` (`TransferGas`) transfers `minted_gas` **once** into `to.received_gas` (consume-only, non-retransferable — blocking DEX/CEX pools while supporting voluntary refunds back to a Sponsor and account migration). All operations spend **`received_gas` before `minted_gas`**. Calling `burn-gas` at `0 Gas` automatically mints and consumes the `1 Gas` tx fee inline so accounts never soft-lock.
-- **Dual-layer dynamic rate controller**:
-  - **Lower floor `r_reserve`**: Active validators (`effective_stake > 0`) submit Passkey-signed `SetReserveGasRateVote` (`tx set-reserve-rate`) on-chain votes. The **BFT stake-weighted 50% median** updates once per 24h epoch (`43,200` blocks) clamped **`±12.5%`** (genesis `0.01 QTN/Gas`), preventing cold-start floor collapse. **Mobile operator app ready**: operators inspect `/chain/status` and `/chain/reserve-votes` and tune `r_reserve` with FaceID/TouchID — zero SSH, zero daemon restart.
-  - **Upper Stock-Flow dual-pressure**: Every `1,800` blocks (~1h), `mint_rate_uqtn` (bounds `[0.0001, 10.0] QTN/Gas`, floored at `r_reserve`) adjusts by up to **`±12.5%`** against `target_gas_per_window` (`10,000 Gas/h`, **`2×` mint cap = `20,000 Gas`**) using $D_{\text{eff}} = \max(G_{\text{mint}}, G_{\text{used}}) + P_{\text{stock}}$ (`> 24×` unspent `Gas` freezes downward decay and adds positive stock pressure to defeat silent hoarding).
+#### Signing-capacity-anchored single-hop `Gas` & dual-layer oracle-free rates
 
-| Operation | `Gas` Cost | Genesis Rate Ref (`0.01 QTN/Gas`) |
-| :--- | :---: | :---: |
-| Light state (transfer, `burn-gas`, `transfer-gas`, `set-reserve-rate`, bond, delegate, key rotate/revoke, register account, guardian) | **`1`** | `0.01 QTN` |
-| MTC 7-day short-lived registration (`shortlived: true`) | **`2`** | `0.02 QTN` |
-| MTC 90-day / `PQ-ICCSA` register or rotate | **`5`** | `0.05 QTN` |
-| **Certificate / ACME / `PQ-ICCSA` revocation *(prepaid at issuance — never blocked)*** | **`0`** | `0.00 QTN` |
-| `PQ-vetKD` threshold key derivation | **`50`** | `0.50 QTN` |
-| `9-of-13` threshold X.509 7-day short-lived (`shortlived` profile) | **`80`** | `0.80 QTN` |
-| `9-of-13` threshold X.509 90-day (`tls-server` / `tls-client` / `mtls`) | **`120`** | `1.20 QTN` |
+- **Equal accounts, one-way, single hop (`minted_gas` + `received_gas`)**:
+  - The protocol **knows nothing about fiat / USDC and has no privileged on-chain sponsor role**. Users can buy `QTN` with USDC on an exchange and mint Gas themselves, or pay any third-party sponsor in fiat off-chain.
+  - `tx burn-gas` (`BurnQtnForGas`) **permanently burns 100% of the `QTN`** and mints into the target account's **`minted_gas`** (`--to <22-b64url>` mints for someone else). Reverse `Gas → QTN` redemption is forbidden forever.
+  - `tx transfer-gas` (`TransferGas`) moves **`minted_gas` exactly one hop** into the recipient's **`received_gas`** (consume-only, never transferable again, which rules out multi-hop DEX/CEX secondary markets). On a negotiated refund the user can transfer unused `minted_gas` back to the sponsor (landing in `sponsor.received_gas`, consumed first by the sponsor itself or its EAB gateway); a user changing accounts can migrate it the same way.
+  - **Spending order**: every operation **consumes `received_gas` first**, then `minted_gas`.
+- **Zero-balance soft-lock protection**: at `totalGas == 0`, `tx burn-gas` mints and consumes one extra `1 Gas` inline as its own tx fee.
+- **Dual-layer dynamic rate (no fiat oracle)**:
+  - **Lower layer, reserve rate `r_reserve`**: validators (effective stake `> 0`) vote with the Passkey-signed `SetReserveGasRateVote` transaction (`tx set-reserve-rate`). Each 24h epoch (`43,200` blocks) the **stake-weighted BFT 50% median** is applied, clamped to **`±12.5%`** (genesis `0.01 QTN/Gas`), which prevents a cold-start collapse. Operators read `/chain/status` and `/chain/reserve-votes` and submit the transaction directly; no SSH or node restart is needed (browser platform Passkeys / WebAuthn are not supported yet, see the note in [§6](#6-qtn-cli--passkey-account-reference)).
+  - **Upper layer, stock-flow pressure**: every `1,800` blocks (≈ 1 hour) the mint rate tracks $D_{\text{eff}} = \max(G_{\text{mint}}, G_{\text{used}}) + P_{\text{stock}}$ against the genesis target capacity of `10,000 Gas/h` (at most **`±12.5%`** per window; mint cap **`2×` = `20,000 Gas`**; bounds `[0.0001, 10.0] QTN/Gas` and never below `r_reserve`). When unconsumed network `Gas` exceeds `24×` the target capacity, downward moves are frozen and stock pressure is added, so silent hoarding just under the threshold does not pay.
 
-- **Zero-Token Web2 UX (EAB Sponsor)**: Attach RFC 8555 `externalAccountBinding` (`HS256`) on `/acme/new-account` so a Sponsor account pays `Gas` (or burns `QTN` on demand, `100%` permanently destroyed) on the user's behalf.
+| Operation                                                                                                              | `Gas` cost | At the genesis rate (`0.01 QTN/Gas`) |
+| :--------------------------------------------------------------------------------------------------------------------- | :--------: | :----------------------------------: |
+| Light transactions (transfer, `burn-gas`, `transfer-gas`, `set-reserve-rate`, bond, delegate, claim rewards, rotate/revoke keys, open accounts, set guardian) |   **`1`**  |              `0.01 QTN`              |
+| 7-day short-lived MTC registration (`shortlived: true`)                                                                 |   **`2`**  |              `0.02 QTN`              |
+| 90-day MTC / `PQ-ICCSA` registration and rotation                                                                       |   **`5`**  |              `0.05 QTN`              |
+| **Certificate / ACME / `PQ-ICCSA` revocation (prepaid at issuance; emergency revocation is never blocked)**              |   **`0`**  |              `0.00 QTN`              |
+| `PQ-vetKD` threshold secret-key derivation                                                                              |  **`50`**  |              `0.50 QTN`              |
+| `9-of-13` threshold X.509 7-day short-lived certificate (`shortlived` profile)                                          |  **`80`**  |              `0.80 QTN`              |
+| `9-of-13` threshold X.509 90-day certificate (`tls-server` / `tls-client` / `mtls`)                                     | **`120`**  |              `1.20 QTN`              |
+
+- **Web2 zero-holding mode (EAB sponsor)**: add `externalAccountBinding` (HS256) to `/acme/new-account` and all `Gas` is charged to the sponsor account, or minted on demand by burning its `QTN` (**100% permanent burn**); the end operator never needs to hold `QTN`.
 
 ### 2.3 Irreversible Quantum Ratchet (`pq_lock`) & Lockout Guards
 
-- Accounts may onboard with legacy **`ES256` (NIST P-256, `COSE -7`)**.
-- Once an **`ML-DSA-65` (`COSE -49`, RFC 9964)** key is added and `pq_lock = true` is set, `ES256` is **permanently blocked from all state-mutating operations**.
-- **Lockout guards (`v0.5.0`)**: `RevokePasskey` forbids removing the account's last credential or its last `ML-DSA-65` credential while `pq_lock` is active. Add a backup post-quantum key and set a recovery guardian (`tx set-guardian`) before enabling `pq_lock`.
+- An account may first register a classical **`ES256` (NIST P-256, `COSE -7`)** key for compatibility with existing devices and ACME clients.
+- After adding an **`ML-DSA-65` (`COSE -49`, RFC 9964)** key and enabling `pq_lock = true`, classical `ES256` is **permanently rejected** for **every** state-changing operation (transfers, unbonding, issuance, rotation, adding new classical keys).
+- **Credential guards (`v0.5.0`)**:
+  - An existing credential id is **never overwritten**, the same public key can not be bound twice, and an account holds at most 16 credentials; ACME `keyChange` goes through the same guards as on-chain transactions;
+  - `RevokePasskey` refuses to remove an account's **last credential**, and under `pq_lock = true` its **last `ML-DSA-65` credential**;
+  - the credential invariants are re-checked after every transaction;
+  - before enabling `pq_lock`, add at least two post-quantum hardware keys and bind a guardian account with `tx set-guardian`.
+
+### 2.4 Blocks, System Ops & Replayability
+
+- Every block carries its full user transactions plus the **system ops** (`SystemOp`: faucet, ACME account opening and welcome burn, EAB sponsor seeding, certificate SMT-CT records, certificate ownership, identity bindings, revocations, `keyChange`) the gateway executed since the previous block. Both are committed by the **V7 state root**; the gateway no longer changes the ledger outside of blocks.
+- `GET /chain/blocks` lists each block's system-op kinds in `system_op_kinds`; `GET /chain/block/{h}` returns the full block body while the block is still retained in memory (the latest 128 blocks).
+- `QuantumTrustChain::replay_block` re-executes blocks from the parent state and requires identical results. System ops are still authorized by the operator (they are not user-signed), and the replaying party needs the same genesis configuration.
 
 ---
 
 ## 3. Running a Node & HTTPS Reverse Proxy
 
-| Flag | Default | Description |
-| :--- | :--- | :--- |
-| `--bind <IP:PORT>` | `127.0.0.1:18880` | HTTP listen address |
-| `--public-url <URL>` | `http://<bind>` | External base URL behind TLS proxy (used for JWS `url` verification & X.509 AIA/CDP) |
-| `--http01-port <PORT>` | `18881` | Loopback `http-01` test port |
-| `--public-http01` | off | Resolve real public DNS port 80 and **block private/loopback/CGNAT/IPv4-mapped IPv6 IPs** |
-| `--dns-resolver <IP:PORT>` | off | Enable RFC 8555 `dns-01` UDP TXT queries (e.g. `1.1.1.1:53`), enabling `*.example.com` wildcards |
-| `--data-dir <PATH>` | in-memory | Enable atomic CBOR persistence (`state.cbor`, `devnet_keys.cbor`, `wal/replica-*.wal`) |
-| `--strict-billing` | off | Disable devnet ACME welcome grant (require funded account or `EAB` sponsor) |
-| `--no-faucet` | off | Disable `POST /chain/faucet` |
-| `--sponsor-eab <KID:SECRET>` | built-in `devnet-sponsor-1` | Register extra HS256 Sponsor EAB credentials (repeatable) |
+### 3.1 `qtn-core --serve` Flags
 
-> Built-in devnet demo sponsor: `kid = devnet-sponsor-1`, `secret = qtn-devnet-sponsor-hmac-secret-v4` (`10,000 QTN`). Always use custom secrets and `--no-faucet` on shared testnets.
+The defaults are the **secure configuration**: public-DNS HTTP-01 (with SSRF blocking), CAA checking, no faucet, no welcome grant and no EAB keys.
 
-**HTTPS reverse proxy example (Caddy)** — required by RFC 8555 for external ACME clients:
+| Flag                         | Default                      | Description                                                                                                 |
+| :--------------------------- | :--------------------------- | :---------------------------------------------------------------------------------------------------------- |
+| `--bind <IP:PORT>`           | `127.0.0.1:18880`            | Node HTTP listen address                                                                                    |
+| `--public-url <URL>`         | `http://<bind>`              | External base URL behind a reverse proxy (checked against the ACME JWS `url`; used for certificate AIA/CDP) |
+| `--dns-resolver <IP:PORT>`   | In public mode, the first `/etc/resolv.conf` nameserver is used for CAA | Enables RFC 8555 `dns-01` TXT lookups and RFC 8659 CAA checks (e.g. `1.1.1.1:53`) and unlocks wildcard `*.example.com`; answers are checked for source address and question section, with TCP fallback on truncation |
+| `--data-dir <PATH>`          | in-memory                    | Atomic CBOR persistence (`state.cbor`, `devnet_keys.cbor`, `wal/replica-*.wal`)                             |
+| `--sponsor-eab <KID:SECRET>` | none                         | Registers an HS256 sponsor EAB key (repeatable)                                                             |
+| `--dev`                      | off                          | **Local development only**: same as `--loopback-http01 --enable-faucet --auto-fund --devnet-sponsor`        |
+| `--loopback-http01`          | off                          | Validates HTTP-01 for **any domain** against `127.0.0.1:<http01-port>` (local testing only)                 |
+| `--http01-port <PORT>`       | `18881`                      | Loopback HTTP-01 test port                                                                                  |
+| `--enable-faucet`            | off                          | Enables the unauthenticated `POST /chain/faucet`                                                            |
+| `--auto-fund`                | off                          | Welcome grant for new non-EAB ACME accounts (50 QTN + 1,000 Gas)                                            |
+| `--devnet-sponsor`           | off                          | Registers the publicly known `devnet-sponsor-1` EAB key (`qtn-devnet-sponsor-hmac-secret-v4`, prefunded with `10,000 QTN` at genesis) |
+
+> `--public-http01`, `--strict-billing` and `--no-faucet` are still accepted for old scripts but are now the default behavior (no-ops). At startup the node prints a prominent warning listing every insecure development option that is enabled.
+
+### 3.2 HTTPS Reverse Proxy (Caddy Example)
+
+RFC 8555 requires production ACME endpoints to use HTTPS. The node itself speaks plain HTTP; terminate TLS with Caddy / Nginx and pass `--public-url`:
 
 ```bash
 ./target/release/qtn-core --serve \
   --bind 127.0.0.1:18880 \
   --public-url https://acme.example.org \
-  --public-http01 \
   --dns-resolver 1.1.1.1:53 \
   --data-dir /var/lib/qtn-devnet \
-  --strict-billing --no-faucet
+  --sponsor-eab "partner-1:<strong random secret>"
 ```
+
+The matching `Caddyfile`:
 
 ```caddyfile
 acme.example.org {
@@ -175,85 +210,194 @@ acme.example.org {
 
 ## 4. ACME v2 Certificate Automation
 
-### 4.1 Algorithms, Challenges & Extensions
+### 4.1 Algorithms & Client Compatibility
 
-- **Account JWS**: **`ML-DSA-65`** (RFC 9964 `kty: AKP`) **and standard `ES256`** (NIST P-256 `kty: EC`) for Certbot / Caddy / Lego onboarding. Upgrade `ES256 → ML-DSA-65` anytime via **`POST /acme/key-change`** (add `"pqLock": true` in the inner payload to lock out classical keys).
-- **CSR Public Key**: `ML-DSA-65` (RFC 9881 OID `2.16.840.1.101.3.4.3.18`, absent parameters) — generate with OpenSSL 4.1+ / `cryptography>=50.0`.
-- **Challenges**: `http-01` and `dns-01` (wildcards `*.example.com` expose `dns-01` exclusively). Requires **overlapping `≥ 9-of-13` signed validator quorum across all SANs**.
-- **Pre-signature pool**: Automatically replenished when `< 2` bundles remain (no stalling after 15 certs).
-- **X.509v3 extensions**: 126-bit random serial (CA/B BR §7.1), dynamic real UTC timestamps (backdated 5 min for clock skew), strict EKU isolation, **CDP** (`<base>/pki/crl.pem`), **AIA `caIssuers`** (`<base>/pki/ica.pem`), and embedded SMT-CT proof (`1.3.6.1.4.1.56555.1.1`). Unverified `O`/`C` fields are stripped; unverified email SANs are rejected.
+| Item                    | Supported                                                                                                                                        | Notes                                                                                                                                        |
+| :---------------------- | :----------------------------------------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------- |
+| **ACME account JWS**    | `ML-DSA-65` (RFC 9964 `kty: AKP`), **`ES256` (NIST P-256 `kty: EC`)**                                                                            | Works with standard `ES256` ACME clients (Certbot / Caddy / Lego, ...); an `ES256` account can upgrade to `ML-DSA-65` and enable `pqLock` with `POST /acme/key-change` |
+| **CSR key algorithm**   | `ML-DSA-65` (RFC 9881 OID `2.16.840.1.101.3.4.3.18`, parameters absent)                                                                          | Generate `ML-DSA-65` PKCS#10 CSRs with OpenSSL 4.1+ / `cryptography>=50.0`                                                                   |
+| **Challenge types**     | `http-01`, `dns-01` (incl. wildcard `*.example.com`)                                                                                             | Wildcards are `dns-01` only; `http-01` is validated by the replicas in parallel and needs an **overlapping quorum ≥ 9/13 across all SANs**   |
+| **CAA (RFC 8659)**      | `issue` / `issuewild`, CNAME chains, the critical flag                                                                                           | The issuer domain is `quantumtrust.network`; checked before the challenge, and finalize requires a result no older than 8 hours (BR §3.2.2.8) |
+| **External account binding (EAB)** | `HS256` (RFC 8555 §7.3.4)                                                                                                             | Once bound, the sponsor account pays and burns `QTN` automatically                                                                           |
+| **X.509 extensions**    | 126-bit random serials, strict EKU isolation, **CDP** (leaf → `/pki/crl.pem`, ICA → the root-signed `/pki/root-crl.pem`), **AIA `caIssuers`** (`/pki/ica.pem`), embedded SMT-CT proof (`1.3.6.1.4.1.56555.1.1`) | DV certificates strip unvalidated `O`/`C` fields and reject unvalidated email SANs; validity periods count both endpoints                    |
 
-### 4.2 Certificate Profiles (`profile` field on `POST /acme/new-order`)
+### 4.2 Certificate Profiles (`profile` field on `/acme/new-order`)
 
-| `profile` | Validity | EKU | Allows `uri` SANs | Intended Track |
-| :--- | :---: | :--- | :---: | :--- |
-| `tls-server` *(default)* | 90 days | pure `serverAuth` | No | Track A / B HTTPS server |
-| `shortlived` | 7 days | pure `serverAuth` | No | Track A Chrome CQRP short-lived |
-| `tls-client` | 90 days | pure `clientAuth` | **Yes** | Track B client / Agent auth |
-| `mtls` | 90 days | `serverAuth` + `clientAuth` | **Yes** | Track B sovereign mutual TLS (SPIFFE) |
+| `profile`              |        Validity        | EKU                         | `uri` SANs | Use case                                             |
+| :--------------------- | :--------------------: | :-------------------------- | :--------: | :--------------------------------------------------- |
+| `tls-server` (default) | 90 days (≤ 100-day limit) | pure `serverAuth`        |     no     | Standard HTTPS servers                               |
+| `shortlived`           | 7 days (exactly 604,800 s) | pure `serverAuth`       |     no     | Chrome CQRP / BR short-lived certificates + ARI renewal |
+| `tls-client`           |        90 days         | pure `clientAuth`           |   **yes**  | Track B client / Agent authentication                |
+| `mtls`                 |        90 days         | `serverAuth` + `clientAuth` |   **yes**  | Track B microservice / SPIFFE mutual TLS (not for public browsers) |
 
-### 4.3 Dynamic RFC 9773 ARI & Verification
+The host of a `uri` SAN must be a DNS name validated in the same order (e.g. `spiffe://gw-1.dmsg.net/agent` requires the order to include and validate `gw-1.dmsg.net`).
 
-- Query `GET /acme/renewal-info/{qtnAriCertId}` (or serial hex). Active certs return a window centered at 2/3 lifetime with `Retry-After: 21600`. **Once revoked, the window shifts immediately to `[now, now + 1h]`.**
-- See [`scripts/e2e_acme_client.py`](../scripts/e2e_acme_client.py) for a complete end-to-end client covering `ML-DSA-65`, `ES256`, `EAB`, `DNS-01` wildcards, `keyChange`, `mtls`, ARI, and revocation.
+### 4.3 Typical ACME Flow & Dynamic ARI
+
+1. **`GET /acme/directory`** returns the endpoints plus the supported `profiles` and `supportedChallenges`.
+2. **`HEAD /acme/new-nonce`** returns a single-use `Replay-Nonce`.
+3. **`POST /acme/new-account`** opens an account with an `ML-DSA-65` or `ES256` JWK (optionally with `externalAccountBinding`). The on-chain account is written to a block as a `RegisterAccount` system op.
+4. **`POST /acme/new-order`** submits `identifiers` (`dns` and Track B `uri`) and the `profile`.
+5. **`POST /acme/authz/{id}`** → deploy the `http-01` file (`/.well-known/acme-challenge/{token}` containing `{token}.{thumbprint}`) or the `dns-01` TXT record (`_acme-challenge.{base_domain}` containing `base64url(SHA256(keyAuth))`) → **`POST /acme/chall/{id}`**: CAA is checked first (`urn:ietf:params:acme:error:caa` if issuance is forbidden), then the 13 dACME replicas validate in parallel (no global lock is held during network I/O; only `pending` authorizations can be triggered).
+6. **`POST /acme/finalize/{id}`** submits an `ML-DSA-65` DER CSR. The node checks that the CAA result is at most 8 hours old → builds the TBS with an SMT proof for the pinned height → runs a read-only check of the `Gas` balance or EAB sponsor (`80 Gas` for `shortlived`, `120 Gas` otherwise) → signs `9-of-13` threshold → writes the SMT-CT record, certificate ownership, identity bindings and the fee atomically in **one block**. A failed signature charges nothing and leaves no "ghost" record. The response includes `certificate`, `qtnSerialHex`, `qtnAriCertId` and `qtnFeeReceipt`.
+7. **`GET /acme/renewal-info/{qtnAriCertId}`** (RFC 9773 ARI): an active certificate gets a suggested window at 2/3 of its lifetime (with `Retry-After: 21600`); **once revoked, the window immediately becomes `[now, now + 1h]`**.
+8. **`POST /acme/revoke-cert`**: reason codes are limited to `0, 1, 3, 4, 5, 9` (`badRevocationReason` otherwise). The revocation is applied and journaled first, is **never blocked by billing or the block rate**, and the CRL is rebuilt afterwards.
+9. **`POST /acme/key-change`** (RFC 8555 §7.3.5): a nested inner JWS upgrades an `ES256` account to `ML-DSA-65` without losing state (add `"pqLock": true` to the inner payload to enable the irreversible quantum ratchet at the same time).
+
+A complete runnable Python example (with `ML-DSA-65`, `ES256`, `EAB`, wildcard `DNS-01`, CAA, `keyChange`, `mTLS`, revocation, staking rewards and account proofs) is in [`scripts/e2e_acme_client.py`](../scripts/e2e_acme_client.py).
+
+### 4.4 Verifying Certificates with OpenSSL 4.1+ / `qtn-cli`
 
 ```bash
-./target/release/qtn-cli verify cert --cert certs_out/leaf_dmsg.pem --issuer certs_out/ica_apac.pem
+# Option A: verify the ML-DSA-65 issuer signature offline with qtn-cli
+./target/release/qtn-cli verify cert \
+  --cert certs_out/leaf_dmsg.pem \
+  --issuer certs_out/ica_apac.pem
+
+# Option B: full RFC 9881 + RFC 5280 path validation with Python cryptography (OpenSSL 4.1+)
 python3 -B scripts/verify_openssl.py
+
+# Download the live root, the intermediate CA, the issuing CA's CRL and the root-signed CRL
+curl -s http://127.0.0.1:18880/pki/root.pem     -o root.pem
+curl -s http://127.0.0.1:18880/pki/ica.pem      -o ica.pem
+curl -s http://127.0.0.1:18880/pki/crl.pem      -o crl.pem
+curl -s http://127.0.0.1:18880/pki/root-crl.pem -o root-crl.pem
 ```
+
+Both CRLs carry a 7-day `nextUpdate`. They are re-signed on every revocation and whenever they are fetched more than 3.5 days after the last signature; `cRLNumber` increases monotonically.
 
 ---
 
-## 5. Track B Developer Workflows (Agents, mTLS, MTC, PQ-vetKD)
+## 5. Track B Developer Workflows (Agents, mTLS, MTC, PQ-vetKD, Light Clients)
 
-### 5.1 AI Agent `PQ-ICCSA` Credentials
+### 5.1 AI Agent `PQ-ICCSA` Credential Lifecycle
 
-Reserved `dns:` URIs require dACME domain validation; non-`dns:` URIs (`agent://`, `spiffe://`, `did:qtn:`) support instant `43-of-64` consensus certification:
+`PQ-ICCSA` identities live in the on-chain **identity registry** and are certified immediately by the `43-of-64` post-quantum fast consensus plane. Who may bind which URI:
+
+| URI form                                          | Rule                                                                                          |
+| :------------------------------------------------ | :-------------------------------------------------------------------------------------------- |
+| `scheme://<dns-name>/...`, `did:web:<dns-name>`   | The same ACME account must hold a valid authorization for that host (proof of DNS control); a fresh proof transfers ownership |
+| `qtn://<AccountId>/...`                           | Only that `AccountId`                                                                         |
+| `urn:<nid>:<nss>`, `did:<method>:<id>` (non-web)  | First come; afterwards only the owner can re-bind it. Ownership survives revocation so the name can not be squatted |
+| `dns:...`                                         | Reserved for ACME validation results; can not be registered manually                         |
+
+Re-binding (rotation or a domain transfer) revokes the old record as `superseded (4)` in the same block, so old offline credentials stop verifying.
 
 ```bash
-./target/release/qtn-cli iccsa register --key ./alice.json --uri "agent://planner.dmsg.net/v1" --spki-hash "$(printf '11%.0s' {1..32})"
-./target/release/qtn-cli iccsa get      --uri "agent://planner.dmsg.net/v1"
-./target/release/qtn-cli iccsa rotate   --key ./alice.json --uri "agent://planner.dmsg.net/v1" --spki-hash "$(printf '22%.0s' {1..32})"
-./target/release/qtn-cli iccsa revoke   --key ./alice.json --uri "agent://planner.dmsg.net/v1" --reason 1
+# 1. Register an Agent credential (the linked ACME kid is created and cached automatically)
+#    agent://planner.dmsg.net/v1 needs an ACME validation of planner.dmsg.net by this account;
+#    without DNS validation use urn:dmsg:planner:v1 or qtn://<your AccountId>/planner instead
+./target/release/qtn-cli iccsa register \
+  --key ./alice.json \
+  --uri "agent://planner.dmsg.net/v1" \
+  --spki-hash "1111111111111111111111111111111111111111111111111111111111111111"
+
+# 2. Query the credential and its SMT inclusion proof (public)
+./target/release/qtn-cli iccsa get --uri "agent://planner.dmsg.net/v1"
+
+# 3. Rotate the key (owner account only; the old record is superseded)
+./target/release/qtn-cli iccsa rotate \
+  --key ./alice.json \
+  --uri "agent://planner.dmsg.net/v1" \
+  --spki-hash "2222222222222222222222222222222222222222222222222222222222222222"
+
+# 4. Revoke the credential (rolls the MTC tree head)
+./target/release/qtn-cli iccsa revoke \
+  --key ./alice.json \
+  --uri "agent://planner.dmsg.net/v1" \
+  --reason 1
 ```
 
-### 5.2 Rolling MTC Tree Head & Offline CBOR Verification
+When verifying `PQ-ICCSA` credentials offline, require a fresh consensus proof (by default at most 1,800 blocks, about 1 hour old) so stale historical state is not accepted.
+
+### 5.2 Rolling MTC Tree Head & Offline Verification (Canonical CBOR)
+
+Every certificate issuance, revocation or `PQ-ICCSA` change increments `window_id`, and the `11-of-16` root committee plus 2 independent mirror witnesses co-sign a new `SignedMtcTreeHead`:
 
 ```bash
+# Fetch the latest MTC tree head (with the root public key and the mirror witness keys)
 ./target/release/qtn-cli mtc tree-head --out ./tree_head.json
+# Raw RFC 8949 canonical CBOR bytes only (--cbor, or ?format=cbor over HTTP)
+./target/release/qtn-cli mtc tree-head --cbor --out ./tree_head.cbor
+
+# Export a CBOR handshake inclusion bundle for a certificate serial
 ./target/release/qtn-cli mtc bundle --serial <SERIAL_HEX> --cbor --out ./bundle.cbor
-./target/release/qtn-cli verify mtc --tree-head ./tree_head.json --bundle ./bundle.cbor --min-cosigs 2
+
+# Fully offline relying-party check (root signature, >= 2 mirror co-signatures, untampered expiry height, SMT proof)
+./target/release/qtn-cli verify mtc \
+  --tree-head ./tree_head.json \
+  --bundle ./bundle.cbor \
+  --min-cosigs 2
 ```
 
-### 5.3 ZK-Bound `PQ-vetKD` Encryption & Threshold Decryption
+### 5.3 ZK-Bound `PQ-vetKD` Threshold Encryption (Experimental)
 
-Every ciphertext carries a Fiat-Shamir short-MLWE ZK proof verified independently by each replica **before** computing any partial share (gateway holds zero shares; shares are blinded under an ephemeral client transport key `tpk`):
+Every ciphertext carries a Fiat-Shamir short-vector MLWE zero-knowledge proof (`CiphertextZkProof`) bound to `(rho_ibe, scope, identity, u, v, payload)`. Each of the 13 P2P replicas **checks the ZK proof independently** before releasing any partial decryption share; the gateway never holds derived shares, and the result is blinded end to end to the client's ephemeral transport public key (`tpk`). Note: the vetKD master key also comes from the in-process trusted dealer, and the proof is "relaxed", so each key is capped at `2^20` derivations; a formal security analysis is still pending.
 
 ```bash
-./target/release/qtn-cli vetkd encrypt --key ./alice.json --suffix "vault-2026" --message "top-secret" --out ./vault.ct.json
-./target/release/qtn-cli vetkd derive  --key ./alice.json --ct ./vault.ct.json
+# 1. Encrypt locally (fetches /pki/vetkd/mpk and builds the ZK proof; the scope is locked to sys:vetkd::acme-gateway)
+./target/release/qtn-cli vetkd encrypt \
+  --key ./alice.json \
+  --suffix "vault-2026" \
+  --message "top-secret-api-token" \
+  --out ./vault.ct.json
+
+# 2. JWS-authenticated request for 9-of-13 transport-blinded shares, recovered locally (costs 50 Gas)
+./target/release/qtn-cli vetkd derive \
+  --key ./alice.json \
+  --ct ./vault.ct.json
 ```
+
+> Compact wire sizes for reference: one ciphertext (with its ZK proof) is about `48.5 KB`; the aggregated blinded share is `18,304 B`.
+
+### 5.4 Light-Client Account Proofs
+
+`GET /chain/account/{id}/proof` returns the account's canonical CBOR, its inclusion proof in the V7 account Merkle tree, the latest block header fields, the `BlockFinality` signature and the consensus public key. `qtn-cli` checks, in order: account hash → Merkle path → recomputed `QTN-BLOCK-STATE-ROOT-V7` → `43-of-64` signature.
+
+```bash
+# First use: obtain the consensus public-key digest from a trusted channel (genesis file / operator announcement) and pin it
+PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import json,sys; print(json.load(sys.stdin)["consensusPkDigestHex"])')
+./target/release/qtn-cli verify account-proof --id "$ALICE_ID" --consensus-pk-digest "$PK_DIGEST"
+```
+
+Without `--consensus-pk-digest` the public key comes from the same node (trust on first use) and the CLI prints a warning. If the account changed after the latest block, the endpoint returns `409`; retry shortly.
 
 ---
 
 ## 6. `qtn-cli` & Passkey Account Reference
 
-Global option: `--url <URL>` (default `http://127.0.0.1:18880`). Generated key files receive Unix mode `0600` and embed canonical RFC 9052 / RFC 9964 `COSE_Key` CBOR.
+Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key files are written atomically with `0600` permissions and contain the standard RFC 9052 / RFC 9964 `COSE_Key` as CBOR hex.
 
-- **Keys & Inspection**: `keygen`, `vanity`, `status`, `reserve-votes`, `faucet`, `account`, `blocks`, `audit-smt`
-- **Signed `COSE_Sign1` Transactions** (`qtn-cli tx <subcmd> --key <file> [--cbor]`):
-  - `burn-gas --gas <UNITS> [--to <22-b64url>] [--max-qtn <QTN>] [--slippage-bps 1250]`
-  - `transfer-gas --to <22-b64url> --gas <UNITS>`
-  - `set-reserve-rate --rate <QTN>` *(validator Passkey vote on next 24h epoch `r_reserve` floor; mobile-app friendly, zero SSH/restart)*
-  - `transfer --to <22-b64url> --amount <QTN>`
-  - `bond --amount <QTN>` / `unbond --amount <QTN>` *(14d L1 / 28d L2 signer)* / `claim`
-  - `delegate --validator <22-b64url> --amount <QTN>` / `undelegate --validator <22-b64url> --amount <QTN>`
-  - `add-key --new-key <file> [--enable-pq-lock]` / `revoke-key --cred-id <id>`
-  - `set-guardian --guardian <22-b64url|none>`
-  - `register-account --new-key <file> [--bond <QTN>] [--liquid <QTN>] [--pq-lock]`
-- **PKI & Confidential Primitives**: `iccsa`, `mtc`, `vetkd`, `verify`
+| Command               | Purpose                                            | Key arguments                                                                                        |
+| :-------------------- | :------------------------------------------------- | :--------------------------------------------------------------------------------------------------- |
+| `keygen`              | Create an `ML-DSA-65` or `ES256` key file          | `--alg mldsa65\|es256 --out <file> [--cred-id <id>] [--prefix/--suffix <pat>]`                       |
+| `status`              | Chain height, slot clock, E-RoT emission/burns, the five pools and reward balances, P2P liveness | `[--url <url>]`                                                    |
+| `reserve-votes`       | Validators' `r_reserve` votes and the stake-weighted median | `[--url <url>]`                                                                             |
+| `faucet`              | Devnet registration or top-up (node needs `--enable-faucet` / `--dev`; PoP attached automatically) | `--key <file> [--liquid 100] [--bond 20] [--gas 0] [--pq-lock]`      |
+| `account`             | `QTN`/`Gas` balances, pending rewards, nonce, delegations and keys | `--key <file>` or `--id <22-b64url>` (`--id=-xxx` supported)                         |
+| `vanity`              | Multi-threaded vanity `AccountId` mining with no private key | `--key <file>` or `--alg <alg> --pubkey <hex>`, with `--prefix/--suffix [--ignore-case] [--threads N]` |
+| `blocks`              | Paginated finalized block summaries (incl. system-op kinds) | `[--from 0] [--limit 20]`                                                                   |
+| `audit-smt`           | Export every transparency-log SMT record and revocation date | `[--url <url>]`                                                                            |
+| `tx burn-gas`         | Burn `QTN` one-way into `minted_gas` (can mint for others) | `--key <f> --gas <UNITS> [--to <22-b64url>] [--max-qtn <QTN>] [--slippage-bps 1250] [--cbor]` |
+| `tx transfer-gas`     | Single-hop transfer `minted_gas → received_gas`    | `--key <f> --to <22-b64url> --gas <UNITS> [--cbor]`                                                  |
+| `tx set-reserve-rate` | Validator Passkey vote on the next epoch's `r_reserve` | `--key <f> --rate <QTN> [--cbor]` (no SSH, no restart)                                           |
+| `tx transfer`         | Transfer `QTN`                                     | `--key <f> --to <22-b64url> --amount <QTN> [--cbor]`                                                 |
+| `tx bond`             | Add PoS self-bond (secures consensus; no free `Gas`) | `--key <f> --amount <QTN> [--cbor]`                                                                |
+| `tx unbond`           | Start unbonding (L1 14-day / L2 signer 28-day cooldown) | `--key <f> --amount <QTN> [--cbor]`                                                             |
+| `tx claim`            | Withdraw unbonded `QTN` after the cooldown         | `--key <f> [--cbor]`                                                                                 |
+| `tx claim-rewards`    | Withdraw pending validator / L2 signer staking rewards | `--key <f> [--cbor]` (`NO_STAKING_REWARDS` when there is nothing to claim)                       |
+| `tx delegate`         | Delegate stake to an L1 validator account          | `--key <f> --validator <22-b64url> --amount <QTN> [--cbor]`                                          |
+| `tx undelegate`       | Undelegate (enters the 14-day cooldown)            | `--key <f> --validator <22-b64url> --amount <QTN> [--cbor]`                                          |
+| `tx add-key`          | Add a backup Passkey (optionally enable `pq_lock`) | `--key <f> --new-key <f2> [--enable-pq-lock] [--cbor]`                                               |
+| `tx revoke-key`       | Revoke a lost or leaked credential (with lockout checks) | `--key <f> --cred-id <id> [--cbor]`                                                            |
+| `tx set-guardian`     | Set or clear the recovery guardian account         | `--key <f> --guardian <22-b64url\|none> [--cbor]`                                                    |
+| `tx register-account` | Open a new on-chain account from your own balance (no new issuance; PoP attached) | `--key <f> --new-key <f2> [--bond <QTN>] [--liquid <QTN>] [--pq-lock] [--cbor]`         |
+| `iccsa`               | `register` / `rotate` / `get` / `revoke`           | See [§5.1](#51-ai-agent-pq-iccsa-credential-lifecycle)                                               |
+| `mtc`                 | `tree-head` / `bundle` (with `--cbor`)             | See [§5.2](#52-rolling-mtc-tree-head--offline-verification-canonical-cbor)                           |
+| `vetkd`               | `encrypt` / `derive`                               | See [§5.3](#53-zk-bound-pq-vetkd-threshold-encryption-experimental)                                  |
+| `verify`              | Offline cryptographic checks: `cert` / `mtc` / `account-proof` | `--cert`/`--issuer`, `--tree-head`/`--bundle`, or `--id`/`--proof` `[--consensus-pk-digest <hex>]` |
 
-Run `./target/release/qtn-cli --help` for full option details.
+> **Browser WebAuthn / platform Passkeys are not supported yet**: `POST /chain/tx` verifies a standard RFC 9052 `COSE_Sign1` that directly wraps `SignedPasskeyTx::signing_digest()` (`external_aad = "QTN-COSE-TX-V5|" || chain_id || sender || nonce`). A real browser or phone Passkey (`navigator.credentials.get()`, Face ID / Touch ID) signs `authenticatorData || SHA256(clientDataJSON)` and can not produce this signature. Integration needs a future WebAuthn wrapper that places `signing_digest()` in the `challenge`, plus a chain-side verification branch for `authenticatorData || SHA256(clientDataJSON)`. ML-DSA signatures use the context `webauthn-cose-49-mldsa65-rfc9964`; interoperability with generic COSE implementations is still to be confirmed.
 
 ---
 
@@ -263,22 +407,43 @@ Run `./target/release/qtn-cli --help` for full option details.
 
 ```text
 <data-dir>/
-├── devnet_keys.cbor      # mode 0600; single-host Devnet 32B genesis seed (NOT for production!)
-├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR snapshot
-└── wal/replica-1..13.wal # per-replica fsynced append-only nonce/session tombstone logs
+├── devnet_keys.cbor      # 0600, atomic; 32-byte genesis seed (every key comes from a domain-separated sub-seed) + genesis root/ICA certificates (NEVER for production!)
+├── state.cbor            # atomic (.tmp + fsync + rename) RFC 8949 canonical CBOR full snapshot (schema_version = 7)
+└── wal/
+    ├── replica-1.wal     # per-replica fsync'ed append-only tombstones (B:<bundle_id> / V:<vetkd_session>)
+    ├── ...
+    └── replica-13.wal
 ```
 
-On restart, SMT-CT integrity is verified by deterministically rebuilding the 256-level tree and checking its root hash against `expected_root`. Consumed `bundle_id` (`B:...`) and `vetkd_session_id` (`V:...`) entries loaded from WAL can never be overwritten or reused.
+- On restart the node reads `state.cbor` and rebuilds/validates the 256-level SMT-CT root, the credential invariants and reward-pool conservation. Each of the 13 replicas loads its `wal/replica-*.wal` and **strictly rejects any replay or overwrite of a consumed `bundle_id` or `vetkd_session_id`**, then refills fresh presignature bundles from `next_bundle_id` with the OS CSPRNG.
+- Memory and disk are bounded: the latest 128 full blocks, 65,536 block summaries, 65,536 syscall receipts and 256 SMT-root consensus signatures are kept, and the RPC anti-replay nonce window is `2^16`.
+- The built-in HTTP client of `qtn-cli` speaks plain `http://` only; behind a production `https://` reverse proxy use `curl` or a local TLS tunnel.
 
 ### 7.2 Prometheus Metrics (`GET /metrics`)
 
-Exports `qtn_block_height`, `qtn_mtc_window_id`, `qtn_active_certificates`, `qtn_revoked_certificates`, `qtn_presig_bundles_available`, `qtn_presig_refills_total`, `qtn_total_supply_uqtn`, `qtn_cumulative_burned_uqtn`, `qtn_gas_mint_rate_uqtn`, `qtn_gas_reserve_rate_uqtn`, `qtn_base_block_reward_uqtn`, `qtn_burn_recycled_per_block_uqtn`, `qtn_ema_daily_burned_uqtn`, `qtn_gas_supply_total`, `qtn_gas_minted_total`, `qtn_gas_consumed_total`, `qtn_active_stake_uqtn`, `qtn_accounts_total`, `qtn_http_requests_total`, `qtn_certs_issued_total`, `qtn_certs_revoked_total`, and `qtn_vetkd_derived_total`.
+| Metric                                                                           | Type            | Meaning                                            |
+| :------------------------------------------------------------------------------- | :-------------- | :------------------------------------------------- |
+| `qtn_block_height`                                                               | gauge           | Current finalized PoS-BFT block height (wall-clock slot) |
+| `qtn_mtc_window_id`                                                              | gauge           | Current rolling `SignedMtcTreeHead` window id      |
+| `qtn_active_certificates` / `qtn_revoked_certificates`                           | gauge           | Active / revoked SMT-CT records                    |
+| `qtn_presig_bundles_available`                                                   | gauge           | Available `9-of-13` presignature bundles (refilled below 2) |
+| `qtn_presig_refills_total`                                                       | counter         | Presignature bundles refilled so far               |
+| `qtn_total_supply_uqtn` / `qtn_active_stake_uqtn`                                | gauge           | Total supply / active bonded + delegated stake (`uQTN`) |
+| `qtn_cumulative_burned_uqtn`                                                     | counter         | Cumulative permanent burns (`uQTN`)                |
+| `qtn_gas_mint_rate_uqtn` / `qtn_gas_reserve_rate_uqtn`                           | gauge           | Current `QTN→Gas` rate / BFT validator reserve floor `r_reserve` |
+| `qtn_base_block_reward_uqtn` / `qtn_burn_recycled_per_block_uqtn`                | gauge           | Current smooth base block reward / 30d-EMA burn recycling per block |
+| `qtn_ema_daily_burned_uqtn` / `qtn_gas_supply_total`                             | gauge           | 30-day EMA of daily burns (`uQTN`) / unconsumed network `Gas` |
+| `qtn_gas_minted_total` / `qtn_gas_consumed_total`                                | counter         | Cumulative minted / consumed `Gas`                 |
+| `qtn_accounts_total` / `qtn_http_requests_total`                                 | gauge / counter | On-chain accounts / HTTP requests                  |
+| `qtn_certs_issued_total` / `qtn_certs_revoked_total` / `qtn_vetkd_derived_total` | counter         | Issuance / revocation / `vetKD` derivation counts  |
 
 ### 7.3 Prototype Boundaries & Mainnet Roadmap
 
-1. **Multi-host consensus & P2P**: Integrate an external BFT engine (Malachite / CometBFT) and deploy replicas on isolated hosts.
-2. **Interactive malicious-secure MPC DKG / nonce preprocessing**: Replace single-host ideal-functionality mod-9 / mod-`2γ₁` & `HighBits(A*y)` sampling.
-3. **Encrypted P2P transport**: Wrap CBOR/`COSE_Sign1` RPC inside mTLS / `X25519MLKEM768`.
-4. **Track A HSM & WebPKI**: Integrate PKCS#11 / KMIP FIPS 140-3 Level 3 HSMs, multi-ASN DNS `CAA` validation, `TLS-ALPN-01`, IETF PLANTS append-only dense Merkle trees, and WebTrust / ETSI audits.
-5. **Programmable `PQ-vetKD` & MP12 trapdoor IBE**: Add programmable policy modules and Phase-2 reusable identity private keys (Amber/BCHK+, `ePrint 2026/021`).
-6. **WebAuthn & Guardian recovery**: Add `authenticatorData || SHA256(clientDataJSON)` verifier wrapper, timelocked guardian recovery tx, and standalone Rust / TS / Python light-client SDKs.
+The following are **not production grade** in `v0.5.0` and are planned for later versions:
+1. **Threshold-signing trust model**: DKG and nonce preprocessing are done by an in-process trusted dealer, so compromising the gateway compromises the keys; replicas do not independently check what they sign; the commitments are not binding against a malicious dealer and there is no identifiable abort. Mainnet needs interactive malicious-secure MPC, an external cryptographic audit and reproducible security-parameter estimates.
+2. **Real multi-host networking**: the 13 replicas and the 64-validator fast plane run in one process; mainnet needs a Malachite / CometBFT BFT engine with separate processes / hosts. The fast plane uses a single-nonce construction whose resistance to ROS-style concurrent attacks is unproven.
+3. **P2P transport encryption**: the TCP RPC has `ML-DSA-65` `COSE_Sign1` authentication and replay protection, but payloads are plaintext CBOR; mainnet needs mTLS / `X25519MLKEM768`.
+4. **HSMs & public root stores (Track A)**: PKCS#11 / KMIP FIPS 140-3 Level 3 HSMs, multi-perspective (multi-ASN) DNS / HTTP / **CAA** corroboration (one resolver today), **`TLS-ALPN-01`**, IETF PLANTS append-only dense Merkle trees and WebTrust / ETSI audits.
+5. **System ops & replay**: system ops are operator-authorized; full block bodies are kept for only 128 blocks in memory, with no archive or export format yet; there is no transaction to join the L2 signer tier yet.
+6. **Programmable `PQ-vetKD` & IBE trapdoors**: today an experimental ciphertext-bound KEM (relaxed proof, `2^20` derivation cap); later, custom access-control policies (Wasm/Move contracts) and second-phase MP12 trapdoor sampling (Amber/BCHK+, `ePrint 2026/021`).
+7. **Guardian recovery & browser WebAuthn**: `guardian_account` can be set, but the time-locked multisig recovery transaction and `clientDataJSON` verification are still missing; standalone Rust / TS / Python light-client SDKs are still to come.

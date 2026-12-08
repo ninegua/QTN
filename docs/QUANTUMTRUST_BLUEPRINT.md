@@ -28,7 +28,10 @@ QuantumTrust Network is designed as a **self-sustaining, sovereign post-quantum 
 Following Chrome's December 2026 announcement distrusting ECDSA `P-256` CA keys effective March 15, 2027 (Chrome 164+) and CA/Browser Forum maximum TLS validity reductions (`200d → 100d in March 2027 → 47d in March 2029`), `qtn-core v0.3.0` enforces:
 - **Pure EKU isolation**: Dedicated `CertProfile::EndEntityTlsServer` (`id-kp-serverAuth` only) and `CertProfile::EndEntitySmime` (`id-kp-emailProtection` only), rejecting mixed EKU leaf certs.
 - **Unforgeable `<= 100-day` expiry**: Leaf certificates default to **90 days** (`3,888,000` 2s blocks; CQRP short-lived profile constant = 7 days). `expires_at_height` is committed inside `CtCertRecord::leaf_hash()`, and `verify_for_chrome_cqrs` checks both `lifetime <= 100d` and `tree_head.finalized_block_height <= expires_at_height`.
-- **CA/B BR §7.1 serial entropy**: 16-byte positive CSPRNG serial numbers (**126 bits** of entropy, exceeding the 64-bit floor).
+- **CA/B BR §7.1 serial entropy**: 16-byte positive serial numbers carrying **126 bits** of CSPRNG output (floor: 64). Gateway-issued certificates use the gateway CSPRNG; certificates requested by on-chain transactions derive their serial from the block proposer's CSPRNG seed (`SHA3-256("QTN-TX-SERIAL-V7|" || block_entropy || tx_index)`), unpredictable before the block and reproducible when the block is replayed.
+- **Inclusive validity periods**: `notAfter = notBefore + days × 86,400 − 1 s` (RFC 5280 / BR §1.6.1 count both bounds), so the 7-day profile is exactly 604,800 s — a BR short-lived certificate — and 90-day leaves stay under the 100-day cap.
+- **Revocation infrastructure**: leaf CDP → Issuing-CA CRL (`/pki/crl.pem`); the ICA certificate's CDP → a **Root-signed CRL** (`/pki/root-crl.pem`), so the intermediate itself is revocable. Both CRLs are re-signed on every revocation and before half of their 7-day `nextUpdate` horizon, with monotonic `cRLNumber`s. Subscriber revocation reasons are limited to `{0, 1, 3, 4, 5, 9}`; `unspecified (0)` omits the `reasonCode` extension.
+- **CAA (RFC 8659)**: checked through the configured resolver (CNAME/alias walk, `issue` / `issuewild`, critical flags) before challenge validation and required to be at most 8 h old at issuance (BR §3.2.2.8). Single vantage point in v0.5.0.
 - **Independent Mirror Cosignatures**: `SignedMtcTreeHead` supports `t-of-n` independent standard `ML-DSA-65` witness cosignatures matching Chrome CQRP's third-party mirroring requirement.
 - **Honest SMT Proof Scaling**: In `v0.3.0`'s prototype 256-level SHA3-256 Sparse Merkle Tree (`110 B` fixed header + `32 B` per non-empty sibling):
 
@@ -114,6 +117,11 @@ In `v0.2.1`, a PoW seal siphoned **40%** of block rewards to miners who neither 
   - **7% — Compliance & Audit Treasury (`TREASURY_POOL`)** (hard-capped at `TREASURY_POOL_MAX_BPS = 1_000` = `10%`; funds Track A WebTrust/ETSI audits and HSM operations).
   - **3% — PKI Misissuance Insurance Pool (`INSURANCE_POOL`)** (capped at `INSURANCE_POOL_CAP_BPS = 500` = **`5%` of total supply**; **excess is automatically permanently burned** as `insurance_overflow_burned_uqtn` and excluded from EMA recycling).
 
+- **Slot-Based Emission & Reward Distribution (implemented in v0.5.0)**:
+  - Block heights are **2 s wall-clock slots** (`height = max(prev + 1, slot(now))`; bursts may run at most 300 slots ahead, otherwise `BLOCK_RATE_LIMITED`). Each block pays `R_base` and burn recycling **for every elapsed slot** (capped at 1,800 slots = 1 h per block), so emission tracks time instead of request count and every block-denominated parameter (epochs, Gas windows, unbonding, MTC expiry) keeps its wall-clock meaning.
+  - The 35% share is credited to `VALIDATOR_POOL` and distributed pro rata to `locked_bond + delegated` of every staker; the 40% share is credited to `SIGNER_POOL` and distributed pro rata to the bond of `is_l2_signer` accounts. Rounding remainders carry over, so `pool balance == Σ pending + carry` holds exactly; stakers withdraw with **`ClaimStakingRewards`** (`qtn-cli tx claim-rewards`).
+  - Prototype limits: distribution is eager (`O(accounts)` per block; a large network needs lazy reward-index accumulators); there is no transaction to join the L2 signer tier yet; dACME attestors are not rewarded separately; the archive / treasury / insurance pools accumulate without spending logic.
+
 - **Risk-Symmetric Tiered Staking (No veToken Bribery)**:
   - Self-bonded (`locked_bond_uqtn`) and delegated (`delegated_uqtn`) stake secure consensus, Proof-of-Service payouts, and slashing collateral — **they do NOT mint free `Gas`**.
   - **L1 Validator / Delegation unbonding**: **14-day cooldown** (`UNBOND_COOLDOWN_BLOCKS = 604,800` blocks).
@@ -149,7 +157,7 @@ In `v0.2.1`, a PoW seal siphoned **40%** of block rewards to miners who neither 
   1. **Lower Floor `r_reserve` (`reserve_rate_uqtn`, prevents 35h cold-start floor collapse)**:
      - Genesis default `10,000 uQTN/Gas` (`0.01 QTN/Gas`), hard bounds `[100, 10_000_000] uQTN`.
      - Active validators (`effective_stake = locked_bond + delegated_in > 0`) submit **Passkey-signed `SetReserveGasRateVote { reserve_rate_uqtn }`** on-chain transactions. Votes aggregate via a **BFT stake-weighted 50% median** (resisting `< 1/3` Byzantine extreme outlier votes), applied once per 24h epoch (`43,200` blocks) clamped to **`±12.5%`**.
-     - **Mobile Operator App Ready**: Operators never need SSH access or daemon restarts — a mobile client with FaceID/TouchID Passkey signing reads `GET /chain/status` and `GET /chain/reserve-votes` and submits `SetReserveGasRateVote` directly (CLI equivalent: `qtn-cli tx set-reserve-rate --rate <QTN>`).
+     - **Operator Workflow**: validators read `GET /chain/status` / `GET /chain/reserve-votes` and submit `SetReserveGasRateVote` (CLI: `qtn-cli tx set-reserve-rate --rate <QTN>`) — no SSH access or daemon restart. *Not yet supported:* platform passkeys (Face ID / Touch ID through WebAuthn). A WebAuthn authenticator signs `authenticatorData || SHA-256(clientDataJSON)`, not the `COSE_Sign1` transaction payload used here; a WebAuthn-assertion verification path is future work.
   2. **Upper Stock-Flow Dual-Pressure Layer (defeats exact-target silent hoarding)**:
      - Settles every `GAS_RATE_WINDOW_BLOCKS = 1,800` blocks (~1 hour); genesis `DEFAULT_TARGET_GAS_PER_WINDOW = 10,000 Gas/h` (`2×` per-window mint cap = `20,000 Gas`).
      - Adds an **unspent stock-pressure term** above overhang buffer `24 × C_target`:
@@ -157,7 +165,7 @@ In `v0.2.1`, a PoW seal siphoned **40%** of block rewards to miners who neither 
        $$D_{\text{eff}} = \max(G_{\text{mint}}, G_{\text{used}}) + P_{\text{stock}}$$
      - **$D_{\text{eff}} > C_{\text{target}}$**: raises `mint_rate_uqtn` by up to **`+12.5%`** per window. Even silent hoarding at exactly `G_mint == C_target` with zero consumption over 7 days drives `mint_rate_uqtn` up to `MAX_GAS_MINT_RATE_UQTN` (`10.0 QTN/Gas`, >30,000× cost amplification).
      - **$D_{\text{eff}} < C_{\text{target}}$**: lowers `mint_rate_uqtn` by up to **`-12.5%`** per window **only if** $\text{TotalGas} \le 24 \cdot C_{\text{target}}$, and **never below `reserve_rate_uqtn`**.
-  3. **State-Root Commitment**: `block_state_root` (`QTN-BLOCK-STATE-ROOT-V6|`) commits to `total_gas_supply`, `gas_mint_rate_uqtn`, and `reserve_rate_uqtn`; `verify_finalized_block()` verifies `gas_mint_burned_uqtn == gas_minted × gas_mint_rate_uqtn`, `burned_uqtn == gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`, `gas_mint_rate_uqtn >= reserve_rate_uqtn`, and exact five-pool conservation.
+  3. **State-Root Commitment**: `block_state_root` (`QTN-BLOCK-STATE-ROOT-V7|`, see §4.1) commits to `total_gas_supply`, `gas_mint_rate_uqtn`, and `reserve_rate_uqtn` (and the full controller state through the auxiliary root); `verify_finalized_block()` verifies `gas_mint_burned_uqtn == gas_minted × gas_mint_rate_uqtn`, `burned_uqtn == gas_mint_burned_uqtn + insurance_overflow_burned_uqtn`, `gas_mint_rate_uqtn >= reserve_rate_uqtn`, and exact five-pool conservation.
 
 ---
 
@@ -167,10 +175,21 @@ Estimates below use the standard core-SVP BKZ primal uSVP / SIS methodology (`0.
 
 | Subsystem | Ring / Modulus | Dimension `N` | Secret / Error | Dealers | Classical / Quantum Security | Status & Caveats |
 | :--- | :--- | :---: | :--- | :---: | :--- | :--- |
-| **Threshold `ML-DSA-65`** (`dkg`/`stash`/`signer`) | `q = 8,380,417` (`23-bit` NTT) | `K=6, L=5` (`1280`) | Exact `U[-4, 4]` (`σ = 2.58`) | `f + 1` (`5` or `6`) | **~182b / ~165b** MLWE (FIPS 204 L3) | Full-rank `6 × 6` Pedersen blinding (`ker(B^T)={0}`); raw `w` never leaves MPC boundary. Offline mod-9 / mod-`2γ₁` DKG & truncation are ideal-functionality simulated in-process. |
-| **Fast BFT Plane** (`fast_plane.rs`) | `Q_C = 2^52 - 4095` (`52-bit` NTT) | `K=L=10` (`2560`) | Exact `U[-4, 4]`, flood `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | Up from ~41b classical in v0.2.1. Includes FROST-style Round-1 commit binding & `(height, view_round, signer_set)` mask isolation. |
-| **ZK-Bound `PQ-vetKD`** (`pq_vetkd.rs`) | `Q_C = 2^52 - 4095` (`52-bit` NTT) | `K_IBE = 10` (`2560`) | Master `U[-4,4]`, enc `U[-3,3]`, smudge `2^45` | `f + 1 = 5` | **~144b / ~130b** MLWE · `257-bit` tag (`128.5b` birthday) | Mandatory replica-side Fiat-Shamir ZK proof blocks chosen-`u` & linear-combination attacks. Note: ciphertext-specific KEM; reusable identity keys require Phase-2 MP12 trapdoor sampling (Amber/BCHK+, ePrint 2026/021). |
-| **Passkey Auth (`cose2`)** | `COSE -7` (`ES256` P-256) + `COSE -49` (`ML-DSA-65`, **RFC 9964**) | — | OS CSPRNG | — | Real NIST P-256 (classical) + FIPS 204 L3 (PQ) | Irreversible `pq_lock` disables `COSE -7` for **ALL** state-mutating transactions once enabled. |
+| **Threshold `ML-DSA-65`** (`dkg`/`stash`/`signer`) | `q = 8,380,417` (`23-bit` NTT) | `K=6, L=5` (`1280`) | Exact `U[-4, 4]` (`σ = 2.58`) | `f + 1` (`5` or `6`) | **~182b / ~165b** MLWE (FIPS 204 L3) | Full-rank `6 × 6` blinding (`ker(B^T)={0}`); raw `w` never leaves the preprocessing boundary; hedged nonces. **Trusted in-process dealer** for DKG and truncation (§3.1). |
+| **Fast BFT Plane** (`fast_plane.rs`) | `Q_C = 2^52 - 4095` (`52-bit` NTT) | `K=L=10` (`2560`) | Exact `U[-4, 4]`, flood `2^40` | `f + 1 = 22` | **~146.6b / ~133.0b** MLWE · **~144.0b / ~130.6b** MSIS | Up from ~41b classical in v0.2.1. Round-1 commit binding and `(purpose, height, view_round, signer_set)` domain separation. Single-nonce scheme without FROST binding factors: ROS/Wagner resistance unproven; partial signatures are not individually verifiable. |
+| **ZK-Bound `PQ-vetKD`** (`pq_vetkd.rs`) | `Q_C = 2^52 - 4095` (`52-bit` NTT) | `K_IBE = 10` (`2560`) | Master `U[-4,4]`, enc `U[-3,3]`, smudge `2^45` | `f + 1 = 5` | **~144b / ~130b** MLWE · `257-bit` tag (`128.5b` birthday) | **Experimental.** Mandatory replica-side Fiat-Shamir proof, but *relaxed* (verifier bound `2^20` vs honest `‖r‖∞ ≤ 3`): derivations are capped at `2^20` per key and a formal smudging / query-bound analysis is pending. Note: ciphertext-specific KEM; reusable identity keys require Phase-2 MP12 trapdoor sampling (Amber/BCHK+, ePrint 2026/021). |
+| **Passkey Auth (`cose2`)** | `COSE -7` (`ES256` P-256) + `COSE -49` (`ML-DSA-65`, **RFC 9964**) | — | OS CSPRNG | — | Real NIST P-256 (classical) + FIPS 204 L3 (PQ) | Irreversible `pq_lock` disables `COSE -7` for **ALL** state-mutating transactions once enabled. ML-DSA signatures use context `webauthn-cose-49-mldsa65-rfc9964` (interoperability with generic COSE ML-DSA verifiers to be confirmed); WebAuthn assertions are not accepted yet (§2.3). |
+
+### 3.1 Trust Model as Implemented
+
+Read this before relying on the threshold claims above:
+
+- **Trusted dealer.** The gateway process runs key generation and nonce preprocessing for every replica and sees each slot's full `y`; it could therefore recover `s₁` from any signature. The `9-of-13` / `11-of-16` split protects against compromised *replicas*, **not** against a compromised gateway.
+- **Replicas sign what the coordinator sends.** A replica signs any TBS from the authenticated coordinator; it does not independently check an on-chain request or dACME evidence.
+- **Commitments and abort.** The blinding commitments are not binding against a malicious dealer and there is no identifiable abort; a bad share surfaces only as an invalid final signature or through a single-slot audit opening.
+- **Fast plane and vetKD.** See the table: the fast plane certifies the gateway's own state roots in-process (not an independent multi-host BFT network); vetKD is experimental.
+- **Implemented hardening.** Domain-separated sub-seeds for every genesis key, hedged nonces, bounded signing retries, purpose-separated consensus statements and a vetKD query cap remove the concrete key-recovery and replay issues found in review, but do not change the dealer assumption.
+- **Estimates.** The security levels above are our own core-SVP calculations; reproducible lattice-estimator scripts and an external cryptographic audit are mainnet prerequisites.
 
 ---
 
@@ -180,6 +199,14 @@ Estimates below use the standard core-SVP BKZ primal uSVP / SIS methodology (`0.
 - **Passkey Credentials & Transactions (`crates/qtn-core/src/chain_kernel.rs`)**: Credentials export/import canonical **`COSE_Key`** CBOR (`kty = 2 / EC2 / P-256` for `-7`; `kty = 7 / AKP` for `-49` per RFC 9964). Every transaction signature is a verified **`COSE_Sign1`** covering the complete, length-prefixed transaction digest and `external_aad = (chain_id, sender, nonce)`.
 - **MTC Tree Heads (`crates/qtn-core/src/mtc_cqrp.rs`)**: Support deterministic RFC 8949 canonical CBOR (`to_cbor_bytes` / `from_cbor_bytes`) alongside JSON gateway output.
 
+### 4.1 Blocks, Light Clients & Deterministic Replay (`V7`)
+
+- **State root** (`QTN-BLOCK-STATE-ROOT-V7|`): chain id, height, block timestamp, parent hash, SMT-CT root, accounts root, auxiliary root, transaction / pending-syscall / receipt roots, total supply, cumulative burn, Gas supply, mint and reserve rates, refunded Gas, emission slots, the system-operations root and the proposer entropy. Light clients also check strictly increasing heights, monotonic timestamps, `emission_slots` = height gap, refunds = `SyscallFailed` receipts, and that the transaction / system-operation roots match the block body.
+- **Accounts tree**: binary SHA3-256 Merkle tree over `(AccountId, canonical account hash)` leaves (`QTN-ACCT-LEAF-V7|`, `QTN-ACCT-NODE-V7|`) with `O(log n)` inclusion proofs. **Auxiliary root** (`QTN-AUX-ROOT-V7|`): delegations, reserve-rate votes, certificate owners, the identity registry, canonical CBOR of the Gas controller / EMA / reward ledger, the syscall counter and the clock genesis.
+- **Light clients**: `GET /chain/account/{id}/proof` returns the account CBOR, its Merkle path, the latest block's header fields and its `BlockFinality` signature; `qtn-cli verify account-proof --consensus-pk-digest <hex>` checks leaf → accounts root → state root → signature. Without a pinned key digest the check is trust-on-first-use.
+- **No off-block state changes**: gateway actions that are not user-signed transactions — devnet faucet, ACME account opening and welcome burn, EAB sponsor seeding, SMT-CT records, certificate owners, identity bindings, revocations, ACME `keyChange` — are typed `SystemOp`s that are journaled and sealed into the next block (`system_ops_root`); a gateway fee and its operations settle atomically in one block.
+- **Replay**: blocks carry their full transactions, system operations, gateway fee and proposer entropy; `QuantumTrustChain::replay_block` re-executes a block from its parent state with the recorded height, timestamp, entropy and syscall receipts and requires an identical block. Limits: the replayer needs the same genesis configuration (CA identities, attestor keys); full bodies are kept only for the last 128 blocks (summaries for 65,536) and there is no body export / archive format yet; system operations are authorized by the operator, not by user signatures.
+
 ---
 
 ## 5. Honest Prototype Boundaries & Mainnet Roadmap
@@ -187,10 +214,14 @@ Estimates below use the standard core-SVP BKZ primal uSVP / SIS methodology (`0.
 | Component | `v0.5.0` Prototype State | Mainnet Prerequisite |
 | :--- | :--- | :--- |
 | **BFT Consensus Engine** | In-process `FastConsensusPlane` (43-of-64, unified with ACME gateway & `/chain/*` RPC) | Integrate Malachite / CometBFT / Commonware with independent validator processes & gossip |
-| **DKG & Nonce Truncation** | Single-process ideal-functionality mod-9 / `mpc_extract_w1_only` with automatic pool refill | Interactive distributed MPC (RSS/garbled circuits + SPDZ MACs / ZK range proofs) |
+| **DKG & Nonce Truncation** | Trusted in-process dealer (mod-9 / `mpc_extract_w1_only`, hedged nonces, automatic pool refill; §3.1) | Interactive malicious-secure distributed MPC (RSS/garbled circuits + SPDZ MACs / ZK range proofs) with identifiable abort |
 | **Transport Confidentiality** | Authenticated CBOR/`COSE_Sign1` on `127.0.0.1` | mTLS 1.3 with `X25519MLKEM768` / Noise_PQ across hosts |
 | **Persistence & Tombstones** | `--data-dir` atomic canonical CBOR snapshot (`state.cbor`) + per-replica `fsync`ed WAL tombstones | Persistent KV/Merkle DB (RocksDB/MDBX) + HSM monotonic counters |
 | **MTC Tree Structure** | 256-level SHA3-256 Sparse Merkle Tree + automatic rolling `SignedMtcTreeHead` (JSON & CBOR) | IETF PLANTS append-only dense Merkle tree + TLS `TrustAnchorIdentifier` wire encoding |
-| **dACME Domain Validation** | Loopback & real DNS `--public-http01` (private-IP SSRF blocked) + pure-Rust RFC 1035 `dns-01` (wildcards) | Multi-ASN authoritative DNS A/AAAA, `TLS-ALPN-01`, and strict `CAA 0 issue "quantumtrust.network"` |
+| **dACME Domain Validation** | Public-DNS `HTTP-01` by default (private-IP SSRF blocked; loopback only with `--dev`) + hardened `dns-01` (wildcards, TC→TCP, CNAME) + RFC 8659 `CAA` via one resolver | Multi-vantage (multi-ASN) DNS / HTTP / CAA corroboration and `TLS-ALPN-01` |
+| **Block Replay & Archival** | `replay_block` over retained full blocks (last 128) | Persistent block-body archive, export format and independent replay nodes |
+| **Gateway System Operations** | Operator-authorized `SystemOp`s sealed into blocks (faucet / welcome grant are devnet-only and off by default) | Every state change as a user- or validator-signed transaction; no operator-minted QTN |
+| **L2 Signer Tier** | Assigned at genesis / in tests (no join transaction) | On-chain L2 signer registration with HSM attestation |
+| **WebAuthn Passkeys** | Raw `COSE_Sign1` over the transaction digest (CLI / SDK keys) | WebAuthn assertion verification (`authenticatorData` + `clientDataJSON`) for platform passkeys |
 | **Reusable-Key IBE** | ZK-bound ciphertext-specific threshold MLWE-KEM | Full distributed MP12 Gaussian-trapdoor sampling (`Amber / BCHK+`, ePrint 2026/021) |
 | **HSM Custody & Audit** | Software prototype (`fips_140_3_l3_hsm_attested = false`) | PKCS#11 / FIPS 140-3 Level 3 HSMs + independent cryptographic & WebTrust / ETSI audits |

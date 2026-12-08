@@ -1,11 +1,11 @@
 # QuantumTrust Network SDKs (`sdks/`)
 
-This directory holds official multi-language client and light-verifier SDKs for **QuantumTrust Network** (`AccountId` derivation, canonical CBOR / `COSE_Sign1` Passkey transaction signing, offline `MTC` & X.509 `ML-DSA-65` verification, `PQ-ICCSA`, `PQ-vetKD`, and Chain RPC clients).
+This directory holds official multi-language client and light-verifier SDKs for **QuantumTrust Network** (`AccountId` derivation, canonical CBOR / `COSE_Sign1` Passkey transaction signing, offline `MTC` & X.509 `ML-DSA-65` verification, light-client account proofs (`crates/qtn-core/src/light_client.rs` is the reference verifier), `PQ-ICCSA`, `PQ-vetKD`, and Chain RPC clients).
 
 ## Planned Layout
 
 - `sdks/rust/` — Lightweight Rust client & offline verifier crate (re-exporting/wrapping core wire types)
-- `sdks/ts/` — TypeScript / JavaScript SDK (browser WebAuthn Passkey + Node.js / Deno / Bun)
+- `sdks/ts/` — TypeScript / JavaScript SDK (Node.js / Deno / Bun; browser WebAuthn Passkeys once the chain accepts WebAuthn assertions — not implemented yet)
 - `sdks/python/` — Python SDK & ACME/MTC helpers
 - `sdks/go/` — Go SDK for backend services, ACME integrations & infrastructure tooling
 - `sdks/swift/` — Swift / iOS / macOS SDK (Apple Passkey / Secure Enclave)

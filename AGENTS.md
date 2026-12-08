@@ -1,7 +1,7 @@
 # AGENTS.md — QuantumTrust Network (`qtn`)
 
 > This codebase is yours: what it's for and how it's built are your call, and you'll keep building on it.
-> **Status**: Single-host Devnet prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 6`). Keep prototype caveats honest in docs and code comments — never claim production HSM custody, multi-host BFT consensus, or interactive malicious-secure MPC DKG until implemented.
+> **Status**: Single-host Devnet prototype (`v0.5.0`, `STORAGE_SCHEMA_VERSION = 7`). Keep prototype caveats honest in docs and code comments — never claim production HSM custody, multi-host BFT consensus, or interactive malicious-secure MPC DKG until implemented.
 
 ---
 
@@ -15,16 +15,22 @@ qtn/
 │   ├── qtn-core/              # Core protocol lib + unified node daemon binary (`qtn-core`)
 │   │   └── src/
 │   │       ├── account_id.rs  # 16B unified Base64URL AccountId, derivation, vanity miner
-│   │       ├── chain_kernel.rs# E-RoT PoS-BFT state machine, Passkey COSE_Sign1, Gas controller
+│   │       ├── chain_kernel.rs# E-RoT PoS-BFT state machine, Passkey COSE_Sign1, Gas controller, gateway settlement & replay
+│   │       ├── block.rs       # FinalizedPublicBlock, V7 state root, block verification & replay checks
+│   │       ├── system_ops.rs  # Typed gateway SystemOp journal sealed into blocks
+│   │       ├── clock.rs       # Wall-clock 2 s slot heights (ChainClock) & per-slot emission
+│   │       ├── rewards.rs     # StakingRewardLedger (35% validator / 40% L2 signer pro-rata rewards)
+│   │       ├── merkle.rs / light_client.rs # Account Merkle tree & light-client account proofs
+│   │       ├── identity.rs    # Identity URI registry (DNS / account-scoped / opaque ownership rules)
 │   │       ├── stable_codec.rs# Compact integer-keyed CBOR *Repr codecs (RFC 8949)
 │   │       ├── storage.rs     # Atomic state.cbor + 0600 devnet_keys.cbor persistence
-│   │       ├── acme_server.rs # 37-route HTTP gateway (ACME v2, PKI/MTC, Chain RPC, /metrics)
+│   │       ├── acme_server.rs # 39-route HTTP gateway (ACME v2, PKI/MTC/CRLs, Chain RPC, account proofs, /metrics)
 │   │       ├── p2p_node.rs    # 13-node CBOR + COSE_Sign1 TCP daemons, WAL tombstones, DNS-01
 │   │       ├── dkg.rs / stash.rs / signer.rs / ring.rs / shamir.rs
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs    # 9-of-13 ZK-bound threshold MLWE-KEM
 │   │       ├── smt_ct.rs / mtc_cqrp.rs / x509.rs / csr.rs / pki_chain.rs / time_util.rs
-│   │       ├── lib.rs         # Public module exports & unit test suite (27 tests)
+│   │       ├── lib.rs         # Public module exports & unit test suite (45 tests)
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
 │   └── qtn-cli/               # Standalone zero-runtime-dependency CLI binary (`qtn-cli`)
 │       └── src/main.rs        # Uses only `qtn_core::*` public APIs
@@ -76,12 +82,16 @@ python3 -B scripts/verify_openssl.py
    - `BurnQtnForGas` at `total_gas() == 0` must inline-mint and consume its `1 Gas` tx fee (checked against `max_burn_uqtn`) so funded accounts cannot soft-lock.
    - Revocation (`GAS_COST_REVOCATION`) is **`0 Gas`** (prepaid at issuance) and must never be blocked.
    - Five-pool Proof-of-Service split is **`35 / 40 / 15 / 7 / 3`** (`validator / signer / archive / treasury / insurance`). `INSURANCE_POOL` overflow above `5%` of total supply is auto-burned (`insurance_overflow_burned_uqtn`) and **excluded** from `EmissionEmaState` burn recycling.
-   - Dual-layer `GasRateState`: `mint_rate_uqtn >= reserve_rate_uqtn` always; both are committed into `block_state_root` (`QTN-BLOCK-STATE-ROOT-V6|`).
+   - Dual-layer `GasRateState`: `mint_rate_uqtn >= reserve_rate_uqtn` always; both are committed into `block_state_root` (`QTN-BLOCK-STATE-ROOT-V7|`).
    - Tiered unbonding: L1/delegation = `14 days`, L2 signer (`is_l2_signer = true`) = `28 days`; never allow a shorter cooldown tx to reduce an already-longer `unbond_unlock_height`.
+   - Staking rewards (`rewards.rs`): the `35%` share accrues in `VALIDATOR_POOL` (pro rata to `locked_bond_uqtn + delegated_uqtn`) and the `40%` share in `SIGNER_POOL` (pro rata to L2 signers' bond); each pool balance must always equal its pending rewards + rounding carry (checked on restore and by `assert_reward_pools_solvent` in tests). Rewards leave the pools only through `ClaimStakingRewards`.
+   - Wall-clock slot heights (`clock.rs`): a block height is a `SLOT_MS = 2 s` slot number; blocks may run at most `MAX_RUN_AHEAD_SLOTS` ahead of the wall clock (`BLOCK_RATE_LIMITED`), and emission is paid per elapsed slot (capped by `MAX_EMISSION_SLOTS_PER_BLOCK`). Gateway code that embeds a height (SMT proofs, certificate expiry) must pin it with `next_block_height()` + `GatewayOperation.at_height`, never `height + 1`.
 3. **Single source of truth & `AccountId` safety**:
    - `AcmeGatewayState` reads authoritative `credentials` and `pq_lock` directly from `QuantumTrustChain.accounts` — never duplicate keys or ratchet state in off-chain maps.
    - System reserved IDs `0..=u32::MAX` (`AccountId::is_system_reserved()`) must remain rejected as tx senders, registration targets, transfer/mint recipients, guardians, and delegation targets.
    - Once `pq_lock = true`, classical `COSE -7` (`ES256`) must remain rejected across **all** state-mutating paths. Preserve lockout guards preventing revocation of the last credential (or last `ML-DSA-65` credential under `pq_lock`).
+   - **Every ledger mutation goes through a block**: user actions are `SignedPasskeyTx` transactions; gateway-side mutations (faucet, ACME account opening / welcome burn, EAB sponsor seeding, SMT-CT records, certificate ownership, identity bindings, revocations, `keyChange`) are typed `SystemOp`s applied with `apply_system_op` and sealed by `settle_gateway_operation` (ops + fee atomically, undo on failure). `acme_server.rs` must never write `chain.accounts`, `smt_ct`, `cert_owners` or `identity_registry` directly. Adding a mutation path means adding a `SystemOp` variant, and `replay_block` must still reproduce every state root (covered by `test_block_replay_reproduces_every_state_root_and_rejects_tampering`).
+   - Identity URIs (`identity.rs`): `scheme://<dns-name>` / `did:web:` need fresh proof of DNS control, `qtn://<AccountId>/` belongs to that account, `urn:` / non-web `did:` are first come + owner only, and `dns:` is reserved for ACME. Re-binding supersedes (revokes, reason `4`) the previous record in the same block.
 4. **Compact CBOR & `StableCodec` (`crates/qtn-core/src/stable_codec.rs`)**:
    - Key `0` is reserved; use positive integer CBOR keys (`cbor2::Cbor`) matching between domain structs and `*Repr`.
    - With `cbor2::Cbor` on enums (`SystemPrimitivePayload`), reusing an integer key across two variants requires the **exact same Rust field name** in both variants (e.g., `shortlived` uses key `35` in both `RegisterMtcCert` and `RequestThresholdX509Cert`).
@@ -90,7 +100,9 @@ python3 -B scripts/verify_openssl.py
    - When adding many fields to `serde_json::json!({ ... })` in `acme_server.rs`, split nested objects into local `let *_json = json!({ ... });` bindings instead of raising `#![recursion_limit]`.
 5. **Security & zero-dependency discipline**:
    - Zeroize secret keys, nonces, rejected signing slots, and loaded genesis seeds on drop (`zeroize`).
-   - Preserve per-replica `fsync`ed WAL tombstones, private-IP SSRF blocking on `--public-http01`, minimal-DER CSR validation, and pure `serverAuth` EKU isolation on Track A profiles.
+   - Preserve per-replica `fsync`ed WAL tombstones, private-IP SSRF blocking for public HTTP-01 (the default; loopback only with `--loopback-http01` / `--dev`), minimal-DER CSR validation, and pure `serverAuth` EKU isolation on Track A profiles.
+   - Secure defaults: the faucet, ACME welcome grant, loopback HTTP-01 and the well-known devnet EAB key stay **off** unless `--dev` (or the individual flag) is passed.
+   - WebPKI rules: RFC 8659 CAA is checked before the challenge and must be at most `CAA_MAX_AGE_SECS` (8 h) old at finalize; validity periods are inclusive (`notAfter = notBefore + days * 86_400 - 1`); serials derive from the proposer's CSPRNG `block_entropy` (never from public data); subscriber revocation reasons are limited to `0, 1, 3, 4, 5, 9` (`validate_subscriber_revocation_reason`) and revocation is never blocked by billing or the block rate; the ICA CRL is signed by the ICA and the ICA's own revocation status by the root (`/pki/root-crl.pem`); CRLs are re-signed on every revocation and, when served, once older than half of their 7-day validity, with strictly increasing `cRLNumber`s.
    - Avoid adding new external dependencies unless strictly justified.
    - Keep `stack` usage small in lattice code (heap-allocate large NTT matrices so unit tests pass under the default 2 MiB Rust thread stack).
 
@@ -98,7 +110,7 @@ python3 -B scripts/verify_openssl.py
 
 ## 4. Documentation
 
-- **Keep bilingual docs synchronized** whenever modifying tokenomics, CLI subcommands, HTTP routes, or CBOR keys:
+- **Keep bilingual docs synchronized** whenever modifying tokenomics, CLI subcommands, HTTP routes, CBOR keys, `SystemOp` variants or domain-separation tags:
   - `README.md` & `README.zh-CN.md` (route count, unit test count, directory tree)
   - `docs/QUANTUMTRUST_BLUEPRINT.md` & `docs/QUANTUMTRUST_BLUEPRINT.zh-CN.md`
   - `docs/USER_GUIDE.md` & `docs/USER_GUIDE.zh-CN.md`

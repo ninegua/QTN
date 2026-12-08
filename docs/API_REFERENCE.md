@@ -7,7 +7,7 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 
 ---
 
-## 1. Endpoint Summary (37 Routes)
+## 1. Endpoint Summary (39 Routes)
 
 ### 1.1 RFC 8555 ACME v2 & RFC 9773 ARI (14 Routes)
 
@@ -22,13 +22,13 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 | `POST` | `/acme/acct/{id}/orders` | JWS (`kid`) | List order URLs owned by `{id}` |
 | `POST` | `/acme/new-order` | JWS (`kid`) | Create order with `identifiers` (`dns`, plus `uri` on `tls-client`/`mtls`) and optional `profile` (`tls-server`, `shortlived`, `tls-client`, `mtls`) |
 | `POST` | `/acme/authz/{id}` | JWS (`kid`, POST-as-GET) | Fetch authorization status and challenges (`http-01` + `dns-01`; wildcards `*.domain` expose `dns-01` only) |
-| `POST` | `/acme/chall/{id}` | JWS (`kid`) | Trigger 13-node dACME validation (`http-01` or `dns-01`). In loopback devnet mode optional `{"http01Port": <configured_port>}` is accepted; arbitrary ports return `403` |
-| `POST` | `/acme/finalize/{id}` | JWS (`kid`) | Submit `{"csr": "<b64url DER ML-DSA-65 CSR>"}`. Settles pure-BME **`120 Gas`** (`80 Gas` for `shortlived` 7d profile; prepaid or Sponsor on-demand `QTN -> Gas` burn), auto-replenishes pre-sig pool, threshold-signs, rolls MTC head |
+| `POST` | `/acme/chall/{id}` | JWS (`kid`) | Trigger 13-node dACME validation (`http-01` or `dns-01`) of a **pending** authorization (the challenge moves to `processing`; network I/O runs outside the gateway lock). An RFC 8659 **CAA** check runs first (`issue` / `issuewild` must permit `quantumtrust.network`, else `403 caa`). In `--loopback-http01` dev mode an optional `{"http01Port": <configured_port>}` is accepted; arbitrary ports return `403` |
+| `POST` | `/acme/finalize/{id}` | JWS (`kid`) | Submit `{"csr": "<b64url DER ML-DSA-65 CSR>"}`. Requires every CAA check to be at most **8 h** old (CA/B BR §3.2.2.8). All-or-nothing: the TBS embeds an SMT-CT proof for a pinned block height → read-only fee preflight → threshold signing → ONE block records the SMT-CT entry, certificate owner, identity bindings (`dns:<name>` + URI SANs) and the fee (**`120 Gas`**, `80 Gas` for the 7-day `shortlived` profile; prepaid or Sponsor on-demand `QTN -> Gas` burn). A signing failure charges nothing. Validity is inclusive (`notAfter - notBefore + 1 s = days × 86,400`) |
 | `POST` | `/acme/order/{id}` | JWS (`kid`, POST-as-GET) | Fetch order status (owner-only; cross-account returns `403`) |
 | `POST` | `/acme/cert/{id}` | JWS (`kid`, POST-as-GET) | Download 3-cert `application/pem-certificate-chain` (leaf + ICA + root; owner-only) |
-| `POST` | `/acme/revoke-cert` | JWS (`kid` or cert `jwk`) | Revoke certificate `{"certificate": "<b64url DER>", "reason": 0..10}` (**`0 Gas`**, prepaid at issuance). Verifies Issuing CA `ML-DSA-65` sig + ownership, rebuilds CRL, flips ARI, rolls MTC head |
+| `POST` | `/acme/revoke-cert` | JWS (`kid` or cert `jwk`) | Revoke certificate `{"certificate": "<b64url DER>", "reason": r}` with `r ∈ {0, 1, 3, 4, 5, 9}` (CA/B BR subscriber reasons; **`0 Gas`**, prepaid at issuance). Verifies Issuing CA `ML-DSA-65` sig + ownership; the revocation is applied and journaled FIRST (never blocked by billing or block rate), then sealed; rebuilds the CRL, flips ARI, rolls the MTC head |
 
-### 1.2 Public PKI, Rolling MTC & Track B Primitives (13 Routes)
+### 1.2 Public PKI, Rolling MTC & Track B Primitives (14 Routes)
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
@@ -36,29 +36,31 @@ HTTP limits: max body **`2 MiB`** (`413 Payload Too Large`), max **64** headers,
 | `GET` | `/pki/mtc/bundle/{serial_hex}` | Public | JSON or `application/cbor` | Fresh `MtcTlsHandshakeBundle` aligned with current `SignedMtcTreeHead` |
 | `GET` | `/pki/root.pem` | Public | `application/x-pem-file` | Root CA X.509v3 PEM (`ML-DSA-65`) |
 | `GET` | `/pki/ica.pem` | Public | `application/x-pem-file` | Issuing CA X.509v3 PEM (AIA `caIssuers` target) |
-| `GET` | `/pki/crl.pem` | Public | `application/pkix-crl` | Latest threshold-signed X.509v2 CRL PEM (CDP target) |
+| `GET` | `/pki/crl.pem` | Public | `application/pkix-crl` | Issuing-CA X.509v2 CRL (CDP of leaf certificates). `nextUpdate = thisUpdate + 7 d`; re-signed on every revocation and when fetched after 3.5 d; monotonic `cRLNumber` |
+| `GET` | `/pki/root-crl.pem` | Public | `application/pkix-crl` | Root-signed X.509v2 CRL of revoked CA certificates (CDP of the ICA certificate, `https://pki.quantumtrust.network/root-crl.pem`); same refresh policy |
 | `GET` | `/pki/consensus-pk` | Public | `application/json` | `43-of-64` 52-bit NTT consensus public key (`ConsensusPublicKey`) |
 | `GET` | `/pki/vetkd/mpk` | Public | `application/json` | `9-of-13` ZK-bound `PQ-vetKD` master public key (`PqVetKdMasterPublicKey`) |
 | `GET` | `/pki/iccsa/credential/{hex_uri}` | Public | `application/json` | Fetch `PqIccsaCredential` (`hex_uri = hex(utf8(identity_uri))`) |
 | `GET` | `/pki/status` | Public | `application/json` | Cluster health, 13 P2P node states, WAL status, bundle queue depth, MTC window |
-| `POST` | `/pki/iccsa/register` | JWS (`kid`) | `application/jose+json` | Register Track B `identity_uri` (rejects reserved `dns:` prefix; `5 Gas`) |
-| `POST` | `/pki/iccsa/rotate` | JWS (`kid`) | `application/jose+json` | Rotate `spki_sha256_hex` for an owned `identity_uri` (`5 Gas`) |
+| `POST` | `/pki/iccsa/register` | JWS (`kid`) | `application/jose+json` | Register a Track B `identity_uri` in the on-chain identity registry (`5 Gas`). `scheme://<dns-name>/…` and `did:web:<dns-name>` need a current ACME authorization of the SAME account for that host (a fresh proof also transfers ownership); `qtn://<own AccountId>/…` is account-scoped; `urn:` / other `did:` methods are first-come, owner-only; `dns:` is reserved. Re-binding supersedes (revokes, reason 4) the previous record in the same block |
+| `POST` | `/pki/iccsa/rotate` | JWS (`kid`) | `application/jose+json` | Rotate `spki_sha256_hex` for an owned `identity_uri` (`5 Gas`; same rules, old record superseded) |
 | `POST` | `/pki/iccsa/revoke` | JWS (`kid`) | `application/jose+json` | Revoke an owned `identity_uri` (**`0 Gas`**, prepaid at registration; rolls MTC head) |
 | `POST` | `/pki/vetkd/derive` | JWS (`kid`) | `application/jose+json` | Pre-verifies ZK proof, collects `9-of-13` transport-blinded shares (`50 Gas`). Scope forced to `"sys:vetkd::acme-gateway"`, identity forced to `"{account_id}:{identity_suffix}"` |
 
-### 1.3 Sovereign PoS-BFT Chain Ledger RPC & Metrics (10 Routes)
+### 1.3 Sovereign PoS-BFT Chain Ledger RPC & Metrics (11 Routes)
 
 | Method | Path | Auth | Content-Type | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`), config |
+| `GET` | `/chain/status` | Public | `application/json` | `chainId`, `height`, `smtCtRootHex`, `totalSupplyUqtn`, `cumulativeBurnedUqtn`, `cumulativeSlashedUqtn`, `totalActiveStakeUqtn`, `gas` (`mintRateUqtn`, `nextBlockMintRateUqtn`, `projectedNextWindowRateUqtn`, `reserveRateUqtn`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `reserveVoteCount`, `overhangPressureGas`, window capacity metrics, `totalGasSupply`, fixed `costs`), `emission` (smooth exponential base reward, `burnRecycledPerBlockUqtn`, 30d EMA burns, `poolSharesBps`, `treasuryMaxBps`, `insuranceCapBps`), 5 reward `pools` (incl. `insurancePoolCapUqtn`, `validatorPoolUqtn`, `validatorRewardsPendingUqtn` / `validatorRewardsCarryUqtn`, `signerRewardsPendingUqtn` / `signerRewardsCarryUqtn`), `clock` (`mode`, `genesisUnixMs`, `slotMs = 2000`, `currentSlot`, `lastBlockTimestampMs`), `consensusPkDigestHex` (pin it for light clients), config |
 | `GET` | `/chain/reserve-votes` | Public | `application/json` | Mobile operator app endpoint: active `reserveRateUqtn`, `reserveEpoch`, `nextReserveEpochHeight`, `currentVoteMedianUqtn`, `projectedNextReserveRateUqtn`, `minMintRateUqtn`, `maxMintRateUqtn`, `voteCount`, and `votes: [{ validator, voteUqtn, effectiveStakeUqtn }]` |
-| `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, `totalGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
-| `GET` | `/chain/blocks?from=H&limit=N` | Public | `application/json` | Paginated `FinalizedBlockSummary` list (`limit <= 200`) |
-| `GET` | `/chain/block/{height}` | Public | `application/json` | Single `FinalizedBlockSummary` |
+| `GET` | `/chain/account/{22-b64url}` | Public | `application/json` | Account balances (`accountId`, `isSystemReserved`, `systemId`), `liquidUqtn`, `lockedBondUqtn`, `delegatedUqtn`, `unbondingUqtn`, `mintedGas`, `receivedGas`, `totalGas`, `txNonce`, `pqLock`, `isL2Signer`, `guardianAccount`, `reserveRateVoteUqtn`, `pendingStakingRewards` (`validatorUqtn`, `signerUqtn`), credentials (with `coseKeyCborHex`), delegations (`validator`, `amountUqtn`) |
+| `GET` | `/chain/account/{22-b64url}/proof` | Public | `application/json` | Light-client bundle: account CBOR, its `V7` Merkle inclusion proof, the latest block's header fields, the `BlockFinality` signature and consensus key (`409` while the account changed after the latest block). Verify with `qtn-cli verify account-proof` |
+| `GET` | `/chain/blocks?from=H&limit=N` | Public | `application/json` | Paginated `FinalizedBlockSummary` list (`limit <= 200`; includes `timestamp_unix_ms`, `emission_slots`, `gas_refunded`, `aux_root_hex`, `system_ops_root_hex`, `system_op_kinds`) |
+| `GET` | `/chain/block/{height}` | Public | `application/json` | Single `FinalizedBlockSummary`, plus `body` (`systemOps`, `gatewayFee`, `txs`, `blockEntropyHex`) while the full block is retained in memory (last 128 blocks) |
 | `GET` | `/chain/receipt/{call_id}` | Public | `application/json` | Async post-finality threshold syscall receipt (`VetKdDerived` / `X509CertificateIssued`) |
 | `GET` | `/chain/audit/smt` | Public | `application/json` | Full SMT-CT leaf audit listing (status, expiry heights, historical `revocationDateUtc`) |
-| `POST` | `/chain/faucet` | Devnet flag | `application/json` | Disabled by `--no-faucet`. Creates or tops up a Passkey account with `add_bond_uqtn` / `add_liquid_uqtn` / optional `add_gas` |
-| `POST` | `/chain/tx` | `COSE_Sign1` | `application/cbor` **or** `application/json` | Atomically executes a `SignedPasskeyTx`, seals a PoS-BFT block, rolls MTC head on SMT change, persists `state.cbor`. Responds in CBOR if `?format=cbor` or `Accept: application/cbor` |
+| `POST` | `/chain/faucet` | Devnet flag | `application/json` | **Disabled by default** (enable with `--enable-faucet` or `--dev`, local only). Creates (mandatory `COSE_Sign1` PoP `pop_hex`, same digest as `RegisterAccount`) or tops up a Passkey account with `add_bond_uqtn` / `add_liquid_uqtn` / optional `add_gas`; never touches credentials of an existing account. Recorded as a `FaucetCredit` system operation in its own block |
+| `POST` | `/chain/tx` | `COSE_Sign1` | `application/cbor` **or** `application/json` | Atomically executes a `SignedPasskeyTx`, seals a PoS-BFT block (height = wall-clock slot; `BLOCK_RATE_LIMITED` when bursts run > 300 slots ahead), rolls MTC head on SMT change, persists `state.cbor`. Responds in CBOR if `?format=cbor` or `Accept: application/cbor` |
 | `GET` | `/metrics` | Public | `text/plain; version=0.0.4` | Prometheus metrics exposition |
 
 ---
@@ -115,6 +117,7 @@ Inside `POST /acme/new-account` payload:
   "alg": "ML-DSA-65",
   "public_key_hex": "<3904-hex 1952B ML-DSA-65 PK>",
   "pq_lock": true,
+  "pop_hex": "<hex COSE_Sign1 PoP signed by the new key (mandatory for a new account)>",
   "add_bond_uqtn": 20000000,
   "add_liquid_uqtn": 50000000,
   "add_gas": 0
@@ -149,6 +152,34 @@ Inside `POST /acme/new-account` payload:
 { "identity_uri": "agent://planner.dmsg.net/v1", "spki_sha256_hex": "<64-hex>" }
 { "identity_uri": "agent://planner.dmsg.net/v1", "reason_code": 1 }
 ```
+`agent://planner.dmsg.net/v1` is a DNS-authority identity: the same ACME account must hold a valid
+authorization for `planner.dmsg.net`. Opaque names such as `urn:dmsg:alice:v1` need no DNS proof
+but stay owned by their first registrant (revocation keeps ownership).
+
+### `GET /chain/account/{id}/proof` (excerpt)
+```json
+{
+  "accountId": "<22-char AccountId>",
+  "accountCborHex": "<canonical CBOR AccountState>",
+  "accountStateHashHex": "<64-hex>",
+  "merkleProofCborHex": "<CBOR MerkleProof>",
+  "block": {
+    "chainId": "qtn-sovereign-devnet-5", "height": 1234, "timestampUnixMs": 1796000000000,
+    "prevBlockHashHex": "…", "smtCtRootHex": "…", "accountsRootHex": "…", "auxRootHex": "…",
+    "txMerkleRootHex": "…", "pendingSyscallsRootHex": "…", "receiptsRootHex": "…",
+    "totalSupplyUqtn": 0, "cumulativeBurnedUqtn": 0, "totalGasSupply": 0,
+    "gasMintRateUqtn": 10000, "reserveRateUqtn": 10000, "gasRefunded": 0, "emissionSlots": 1,
+    "systemOpsRootHex": "…", "blockEntropyHex": "…", "blockStateRootHex": "…"
+  },
+  "finalitySignatureCborHex": "<CBOR ConsensusBlockSignature, purpose 1>",
+  "consensusPublicKeyCborHex": "<CBOR ConsensusPublicKey>",
+  "consensusPkDigestHex": "<64-hex>"
+}
+```
+Verification: `canonical_hash(account)` → leaf `SHA3("QTN-ACCT-LEAF-V7|" || id || hash)` → Merkle
+path (`QTN-ACCT-NODE-V7|`) to `accountsRootHex` → recompute `QTN-BLOCK-STATE-ROOT-V7|` from the
+block fields → `BlockFinality` signature over `(height, state root)`. Without a pinned
+`consensusPkDigestHex` the key is trusted on first use.
 
 ---
 
@@ -184,7 +215,7 @@ signed-passkey-tx = {
   2 => bstr .size 16,   ; sender (AccountId)
   3 => tstr,            ; cred_id
   4 => uint,            ; nonce
-  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=35; BurnQtnForGas uses 30..=32, TransferGas uses 12 & 33, SetReserveGasRateVote uses 34, shortlived uses 35)
+  5 => any,             ; payload (SystemPrimitivePayload, struct-variant fields use integer keys 1..=35; BurnQtnForGas uses 30..=32, TransferGas uses 12 & 33, SetReserveGasRateVote uses 34, shortlived uses 35, dacme_attestations uses 29 in RegisterMtcCert & RequestThresholdX509Cert; ClaimStakingRewards is a unit variant)
   6 => bstr             ; signature (COSE_Sign1 bytes)
 }
 
@@ -217,21 +248,49 @@ mtc-handshake-bundle = {
   9 => bstr             ; compact_smt_proof_bytes ("QTCT" magic + 110B header + 32B * non_empty_siblings)
 }
 
-; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr)
+; Persistent Devnet Keystore (<data-dir>/devnet_keys.cbor, DevnetKeystoreRepr, 0600, atomic write)
 devnet-keys-file = {
-  1 => 6,               ; schema_version (STORAGE_SCHEMA_VERSION = 6)
+  1 => 7,               ; schema_version (STORAGE_SCHEMA_VERSION = 7)
   2 => tstr,            ; warning
-  3 => bstr .size 32    ; genesis_seed
+  3 => bstr .size 32,   ; genesis_seed (all genesis keys are derived from domain-separated sub-seeds)
+  ? 4 => bstr,          ; root_cert_der (genesis Root CA certificate, persisted after the ceremony)
+  ? 5 => bstr           ; ica_cert_der (genesis Issuing CA certificate)
 }
 
+; V7 accounts-tree inclusion proof (GET /chain/account/{id}/proof)
+merkle-proof = {
+  1 => uint,            ; leaf_index (ascending AccountId order)
+  2 => uint,            ; leaf_count
+  3 => [ * bstr .size 32 ] ; siblings, leaf level upwards (promoted odd nodes have none)
+}
+
+; Gateway system operation (FinalizedPublicBlock.system_ops, ChainLedgerSnapshot key 27).
+; Externally tagged by variant name; a key reused across variants always names the same field.
+system-op = { "FaucetCredit": { 1 => account, ? 2 => faucet-opening, 3 => uint, 4 => uint, 5 => uint } }
+          / { "RegisterAccount": { 1 => account, 3 => uint, 4 => uint, 6 => credential, 7 => bstr .size 16, 8 => bool } }
+          / { "SeedSponsorAccount": { 1 => account, 3 => uint, 4 => uint, 6 => credential, 8 => bool } }
+          / { "MintGasByBurn": { 9 => account, 10 => account, 11 => uint, 12 => uint } }
+          / { "UpsertCertRecord": { 13 => bstr .size 32, 15 => uint, 14 => ct-cert-record } }
+          / { "RevokeCertRecord": { 13 => bstr .size 32, 15 => uint, 16 => uint, 17 => tstr } }
+          / { "SetCertOwner": { 18 => bstr, 19 => account } }
+          / { "BindIdentity": { 13 => bstr .size 32, 15 => uint, 19 => account, 20 => tstr } }
+          / { "SupersedeIdentity": { 15 => uint, 17 => tstr, 20 => tstr } }
+          / { "RotateCredential": { 1 => account, 21 => int, 22 => bstr, 23 => bool, ? 24 => tstr } }
+account = bstr .size 16
+faucet-opening = { 1 => credential, 2 => bstr .size 16, 3 => bool, 4 => bstr }  ; 2 = u128 nonce, 4 = COSE_Sign1 PoP
+
 ; Persistent Devnet Snapshot (<data-dir>/state.cbor, GatewaySnapshotRepr in crates/qtn-core/src/stable_codec.rs)
-; Uses integer CBOR map keys (1..=19), raw bstr (ByteBuf / ByteArray<N>) for all binary/hash/sig fields,
-; leaf-only X.509 DER for issued certificates (key 16), 52-bit packed VetKD shares, omitted zero/empty
-; defaults, AccountStateRepr keys 1..=14 (is_l2_signer = 14), GasRateStateRepr keys 1..=7
-; (reserve_epoch = 6, reserve_rate_uqtn = 7), FinalizedBlockSummaryRepr keys 1..=27, and
-; ChainLedgerSnapshotRepr keys 1..=21 (pending_syscalls = 15, total_gas_supply = 16,
-; cumulative_gas_minted = 17, cumulative_gas_consumed = 18, gas_rate = 19,
-; emission_ema = 20, reserve_rate_votes = 21).
+; Uses integer CBOR map keys (1..=19; keys 9 and 10 are retired since the identity registry moved
+; on-chain), raw bstr (ByteBuf / ByteArray<N>) for all binary/hash/sig fields, leaf-only X.509 DER
+; for issued certificates (key 16), 52-bit packed VetKD shares, omitted zero/empty defaults,
+; AccountStateRepr keys 1..=14 (is_l2_signer = 14), AcmeAuthzRepr key 12 = caa_checked_unix,
+; GasRateStateRepr keys 1..=7 (reserve_epoch = 6, reserve_rate_uqtn = 7),
+; FinalizedBlockSummaryRepr keys 1..=33 (28 timestamp_unix_ms, 29 gas_refunded, 30 emission_slots,
+; 31 aux_root, 32 system_ops_root, 33 system_op_kinds), and ChainLedgerSnapshotRepr keys 1..=27
+; (pending_syscalls = 15, total_gas_supply = 16, cumulative_gas_minted = 17,
+; cumulative_gas_consumed = 18, gas_rate = 19, emission_ema = 20, reserve_rate_votes = 21,
+; cumulative_gas_refunded = 22, identity_registry = 23, clock_genesis_unix_ms = 24,
+; last_block_timestamp_ms = 25, staking_rewards = 26, pending_system_ops = 27).
 ```
 
 ---
@@ -247,6 +306,14 @@ devnet-keys-file = {
 | `400` | `urn:ietf:params:acme:error:alreadyRevoked` | Certificate or `PQ-ICCSA` URI already revoked |
 | `403` | `urn:ietf:params:acme:error:badCSR` | Invalid `ML-DSA-65` PoP, mismatched SANs/CN, or forbidden email/URI SAN |
 | `403` | `urn:ietf:params:acme:error:unauthorized` | Invalid signature, cross-account access, SSRF port override, `pq_lock` rejection, forged cert revocation, invalid `PQ-vetKD` ZK proof, invalid EAB, `INSUFFICIENT_GAS`, `INSUFFICIENT_MINTED_GAS`, `GAS_WINDOW_MINT_CAP_EXCEEDED`, `INSUFFICIENT_LIQUID_QTN`, `INVALID_RESERVE_RATE_VOTE`, or `INSUFFICIENT_VALIDATOR_STAKE` |
+| `403` | `urn:ietf:params:acme:error:caa` | RFC 8659 CAA forbids `quantumtrust.network`, or the CAA check is older than 8 h at finalize |
+| `403` | `urn:ietf:params:acme:error:unauthorized` | Identity registry: `IDENTITY_DNS_PROOF_REQUIRED`, `IDENTITY_OWNED_BY_ANOTHER_ACCOUNT`, `IDENTITY_ACCOUNT_SCOPE_MISMATCH`, `INVALID_IDENTITY_URI` |
 | `409` | `urn:ietf:params:acme:error:conflict` | `keyChange` target key already belongs to another account |
+| `429` | `urn:ietf:params:acme:error:rateLimited` | `BLOCK_RATE_LIMITED` (block production > 300 slots ahead of the wall clock) or `SYSTEM_OP_BACKLOG` |
 | `413` | `urn:ietf:params:acme:error:malformed` | HTTP body exceeds `2 MiB` |
 | `503` | *(empty body)* | Concurrency limit (`128` active connections) exceeded |
+
+Chain transaction errors (`POST /chain/tx`, JSON `{"error": …}`) use stable prefixes, e.g.
+`NO_STAKING_REWARDS`, `REWARD_POOL_INSOLVENT`, `QUANTUM_RATCHET_REJECTED`, `DACME_QUORUM_REQUIRED`,
+`UNBOND_COOLDOWN_ACTIVE`, `INVALID_REVOCATION_REASON`, `INVALID_REVOCATION_TIME`,
+`BLOCK_RATE_LIMITED`, `ACCOUNT_ID_SYSTEM_RESERVED`.
