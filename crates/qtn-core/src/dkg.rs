@@ -25,7 +25,8 @@ use crate::ring::{
     power2round_vec, NttPoly, Poly, ETA, K, L, PK_BYTES, Q,
 };
 use crate::shamir::{
-    setup_pairwise_prf_network, share_poly_vec, NodeId, PairwisePrfBook,
+    lagrange_coefficients, setup_pairwise_prf_network, share_poly_vec, validate_signer_set, NodeId,
+    PairwisePrfBook,
 };
 use rand::{Rng, RngExt};
 use std::collections::BTreeMap;
@@ -271,4 +272,146 @@ pub fn proactive_refresh_shares<R: Rng>(
         transcript.s1_commitments.insert(id, comm);
     }
     transcript.generation += 1;
+}
+
+/// Committee redistribution (`Resharing` to a **new membership set**): converts the existing
+/// `t-of-n` Shamir shares of `s_1` and the Pedersen blinding vector into fresh `t'-of-n'` shares,
+/// while leaving `pk_bytes`, `rho`, `t_full`, `t1`, `t0`, `tr` and the Pedersen matrix `B`
+/// bit-for-bit unchanged.
+///
+/// Each dealer in `old_authorized_set` (exactly `transcript.threshold` members) samples a fresh
+/// degree-`(t' - 1)` polynomial per coefficient whose constant term is its current share, then
+/// sends one evaluation to every new member. New member `j` sums its evaluations with the old
+/// Lagrange coefficients `lambda_i` for `old_authorized_set`:
+///
+/// ```text
+/// s'_{1,j} = sum_{i in S_old} lambda_i * g_i(j),   g_i(0) = s_{1,i}
+/// ```
+///
+/// Any `t'` new shares therefore interpolate to
+/// `sum_i lambda_i * g_i(0) = sum_i lambda_i * s_{1,i} = s_1`, so the MLWE public key is preserved.
+/// The blind shares are redistributed identically, keeping `C_j = A * s'_{1,j} + B * blind'_j`
+/// consistent for the signing aggregate. Pairwise PRF books are freshly negotiated for the new
+/// committee only, so old masks and cross-epoch peer seeds cannot be reused.
+///
+/// > **Prototype boundary**: this is the in-process *ideal functionality* (trusted dealer /
+/// > single process), matching [`run_distributed_keygen`]. A multi-host version must add
+/// > encrypted point-to-point delivery, an authenticated dealer-set transcript, Feldman/Pedersen
+/// > VSS for each dealt polynomial, and identifiable-abort complaints. In particular the existing
+/// > `s1_commitments` hide `s_1` but are not binding on `s_1` alone (`B` is invertible), so a
+/// > malicious dealer could substitute a different `s_1` constant with a compensating blind;
+/// > production resharing needs a binding commitment to the old share or a post-reshare signature
+/// > self-test before the new epoch is activated.
+///
+/// Old shares are *not* erased by this function: the caller must wipe retired replicas/backups and
+/// must never keep a `t`-subset of any single epoch. The mobile-adversary guarantee is exactly the
+/// standard proactive-secret-sharing one: fewer than `t` old **and** fewer than `t'` new
+/// corruptions per epoch, with erased history.
+pub fn reshare_to_new_committee<R: Rng>(
+    transcript: &PqKeyTranscript,
+    old_replicas: &BTreeMap<NodeId, ReplicaState>,
+    old_authorized_set: &[NodeId],
+    new_threshold: usize,
+    new_num_parties: usize,
+    rng: &mut R,
+) -> Result<(PqKeyTranscript, BTreeMap<NodeId, ReplicaState>), String> {
+    validate_signer_set(old_authorized_set, transcript.threshold)?;
+    if new_threshold < 2 || new_threshold > new_num_parties {
+        return Err(format!(
+            "invalid new committee parameters: threshold {} / num_parties {}",
+            new_threshold, new_num_parties
+        ));
+    }
+    if new_num_parties == 0 || new_num_parties >= Q as usize {
+        return Err(format!(
+            "new_num_parties {} is outside the valid Shamir evaluation-point range",
+            new_num_parties
+        ));
+    }
+    for &id in old_authorized_set {
+        if !old_replicas.contains_key(&id) {
+            return Err(format!(
+                "resharing dealer {} is not a member of the old committee",
+                id
+            ));
+        }
+    }
+
+    let old_lambdas = lagrange_coefficients(old_authorized_set);
+    let new_prf_books = setup_pairwise_prf_network(new_num_parties, rng);
+
+    let mut new_s1: BTreeMap<NodeId, [Poly; L]> = (1..=new_num_parties as u32)
+        .map(|id| (id, [Poly::ZERO; L]))
+        .collect();
+    let mut new_blind: BTreeMap<NodeId, [Poly; K]> = (1..=new_num_parties as u32)
+        .map(|id| (id, [Poly::ZERO; K]))
+        .collect();
+
+    for &dealer_id in old_authorized_set {
+        let dealer = &old_replicas[&dealer_id];
+        let lam = old_lambdas[&dealer_id];
+
+        // g_i has degree (t' - 1) and g_i(0) == dealer's current share. Fresh random higher
+        // coefficients re-randomize every new share, so old and new epochs are unlinkable.
+        let mut dealt_s1 =
+            share_poly_vec(&dealer.s1_share, new_threshold, new_num_parties, rng);
+        let mut dealt_blind =
+            share_poly_vec(&dealer.s1_blind, new_threshold, new_num_parties, rng);
+
+        for id in 1..=(new_num_parties as u32) {
+            let s1_acc = new_s1.get_mut(&id).unwrap();
+            for (dst, src) in s1_acc.iter_mut().zip(dealt_s1[&id].iter()) {
+                let term = src.scale(lam);
+                *dst = dst.add(&term);
+            }
+            let b_acc = new_blind.get_mut(&id).unwrap();
+            for (dst, src) in b_acc.iter_mut().zip(dealt_blind[&id].iter()) {
+                let term = src.scale(lam);
+                *dst = dst.add(&term);
+            }
+        }
+
+        for arr in dealt_s1.values_mut() {
+            for p in arr {
+                p.zeroize();
+            }
+        }
+        for arr in dealt_blind.values_mut() {
+            for p in arr {
+                p.zeroize();
+            }
+        }
+    }
+
+    let mut s1_commitments = BTreeMap::new();
+    let mut new_replicas = BTreeMap::new();
+    for id in 1..=(new_num_parties as u32) {
+        let s1_share = new_s1.remove(&id).unwrap();
+        let s1_blind = new_blind.remove(&id).unwrap();
+        let c_a = mat_vec_mul(&transcript.a_hat, &s1_share);
+        let c_b = mat_vec_mul_k(&transcript.pedersen_b_hat, &s1_blind);
+        let comm: [Poly; K] = core::array::from_fn(|k_idx| c_a[k_idx].add(&c_b[k_idx]));
+        s1_commitments.insert(id, comm);
+        new_replicas.insert(
+            id,
+            ReplicaState {
+                node_id: id,
+                s1_share,
+                s1_blind,
+                prf_book: new_prf_books[&id].clone(),
+            },
+        );
+    }
+
+    let mut new_transcript = transcript.clone();
+    new_transcript.threshold = new_threshold;
+    new_transcript.num_parties = new_num_parties;
+    new_transcript.dealer_count = ((new_num_parties - new_threshold) + 1).max(2);
+    new_transcript.generation = transcript
+        .generation
+        .checked_add(1)
+        .ok_or("resharing generation overflow")?;
+    new_transcript.s1_commitments = s1_commitments;
+
+    Ok((new_transcript, new_replicas))
 }
