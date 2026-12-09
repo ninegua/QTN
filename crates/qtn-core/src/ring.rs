@@ -658,3 +658,296 @@ pub fn compute_c_tilde(mu: &[u8; 64], w1_bytes: &[u8; W1_BYTES]) -> [u8; CTILDE_
     xof.read(&mut c_tilde);
     c_tilde
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::RngExt;
+
+    fn random_poly(rng: &mut ChaCha20Rng) -> Poly {
+        Poly(core::array::from_fn(|_| rng.random_range(0..Q)))
+    }
+
+    /// Schoolbook negacyclic product in `Z_q[X]/(X^256 + 1)` (reference for the NTT path).
+    fn schoolbook_mul(a: &Poly, b: &Poly) -> Poly {
+        let q = Q as i64;
+        let mut acc = [0i64; 256];
+        for i in 0..256 {
+            for j in 0..256 {
+                let prod = a.0[i] as i64 * b.0[j] as i64 % q;
+                if i + j < 256 {
+                    acc[i + j] = (acc[i + j] + prod) % q;
+                } else {
+                    acc[i + j - 256] = (acc[i + j - 256] - prod) % q;
+                }
+            }
+        }
+        Poly(core::array::from_fn(|k| mod_q(acc[k])))
+    }
+
+    /// FIPS 204 `BitUnpack` helper (little-endian bit order, `width` bits per value).
+    fn unpack(bytes: &[u8], width: u32, count: usize) -> Vec<u32> {
+        let (mut acc, mut bits, mut idx) = (0u64, 0u32, 0usize);
+        (0..count)
+            .map(|_| {
+                while bits < width {
+                    acc |= (bytes[idx] as u64) << bits;
+                    idx += 1;
+                    bits += 8;
+                }
+                let v = (acc & ((1u64 << width) - 1)) as u32;
+                acc >>= width;
+                bits -= width;
+                v
+            })
+            .collect()
+    }
+
+    /// FIPS 204 Algorithm 40 `UseHint` for `GAMMA2 = (q - 1) / 32` (`m = 16`).
+    fn use_hint(h: i32, r: i32) -> i32 {
+        let (r1, r0) = decompose(r);
+        match (h, r0 > 0) {
+            (1, true) => (r1 + 1) & 15,
+            (1, false) => (r1 - 1) & 15,
+            _ => r1,
+        }
+    }
+
+    #[test]
+    fn modular_reductions_are_canonical_and_congruent() {
+        let q = Q as i64;
+        for a in [i64::from(i32::MIN), -3 * q - 5, -q, -1, 0, 1, q - 1, q, 7 * q + 3, i64::from(i32::MAX)] {
+            let r = mod_q(a);
+            assert!((0..Q).contains(&r), "mod_q({a}) = {r}");
+            assert_eq!((a - r as i64).rem_euclid(q), 0);
+            let c = center_mod(r);
+            assert!(c.abs() <= (Q - 1) / 2);
+            assert_eq!((c as i64 - a).rem_euclid(q), 0);
+        }
+        for a in [0, 1, 2, 12_345, Q - 1] {
+            assert_eq!(mod_q(mont_reduce(to_mont_scalar(a) as i64) as i64), a);
+        }
+    }
+
+    #[test]
+    fn ntt_roundtrips_and_matches_schoolbook_negacyclic_product() {
+        let mut rng = ChaCha20Rng::seed_from_u64(1);
+        for _ in 0..3 {
+            let (a, b) = (random_poly(&mut rng), random_poly(&mut rng));
+            assert_eq!(a.ntt().inv_ntt(), a);
+            assert_eq!(poly_mul(&a, &b), schoolbook_mul(&a, &b));
+        }
+        // X * X^255 = X^256 = -1 in R_q.
+        let (mut x, mut x255, mut minus_one) = (Poly::ZERO, Poly::ZERO, Poly::ZERO);
+        x.0[1] = 1;
+        x255.0[255] = 1;
+        minus_one.0[0] = Q - 1;
+        assert_eq!(poly_mul(&x, &x255), minus_one);
+    }
+
+    #[test]
+    fn matrix_products_agree_with_their_ntt_domain_entries() {
+        let a_hat = expand_a(&[3u8; 32]);
+        let b_hat = expand_invertible_k_ntt(&[4u8; 32], b"unit/");
+        for col in 0..L {
+            let mut unit = [Poly::ZERO; L];
+            unit[col].0[0] = 1;
+            let out = mat_vec_mul(&a_hat, &unit);
+            for row in 0..K {
+                assert_eq!(out[row], a_hat[row][col].inv_ntt());
+            }
+        }
+        for col in 0..K {
+            let mut unit = [Poly::ZERO; K];
+            unit[col].0[0] = 1;
+            let out = mat_vec_mul_k(&b_hat, &unit);
+            for row in 0..K {
+                assert_eq!(out[row], b_hat[row][col].inv_ntt());
+            }
+        }
+    }
+
+    #[test]
+    fn expand_a_is_deterministic_canonical_and_seed_bound() {
+        let a = expand_a(&[1u8; 32]);
+        assert_eq!(a, expand_a(&[1u8; 32]));
+        assert_ne!(a, expand_a(&[2u8; 32]));
+        assert!(a.iter().flatten().all(|p| p.0.iter().all(|&c| (0..Q).contains(&c))));
+        assert_ne!(a[0][1], a[1][0], "row and column indices must both be absorbed");
+    }
+
+    #[test]
+    fn blinding_matrix_is_invertible_and_rank_check_catches_singular_slots() {
+        let b = expand_invertible_k_ntt(&[7u8; 32], b"unit-domain/");
+        assert!(is_full_rank_k_ntt(&b));
+        assert_eq!(b, expand_invertible_k_ntt(&[7u8; 32], b"unit-domain/"));
+        assert_ne!(b, expand_invertible_k_ntt(&[7u8; 32], b"other-domain/"));
+        let mut duplicate_row = b;
+        duplicate_row[5] = duplicate_row[0];
+        assert!(!is_full_rank_k_ntt(&duplicate_row));
+        let mut one_bad_slot = b;
+        for col in 0..K {
+            one_bad_slot[2][col].0[100] = 0;
+        }
+        assert!(!is_full_rank_k_ntt(&one_bad_slot));
+    }
+
+    #[test]
+    fn decompose_matches_fips204_definition_for_every_residue() {
+        let alpha = 2 * GAMMA2;
+        for r in 0..Q {
+            let mut r0 = r % alpha;
+            if r0 > alpha / 2 {
+                r0 -= alpha;
+            }
+            let expected = if r - r0 == Q - 1 { (0, r0 - 1) } else { ((r - r0) / alpha, r0) };
+            assert_eq!(decompose(r), expected, "r = {r}");
+        }
+        assert_eq!(decompose(-1), decompose(Q - 1));
+    }
+
+    #[test]
+    fn power2round_matches_fips204_definition_for_every_residue() {
+        let mut t = [Poly::ZERO; K];
+        let mut next = 0i32;
+        while next < Q {
+            for p in &mut t {
+                for c in &mut p.0 {
+                    *c = next.min(Q - 1);
+                    next += 1;
+                }
+            }
+            let (t1, t0) = power2round_vec(&t);
+            for i in 0..K {
+                for n in 0..256 {
+                    let r = t[i].0[n];
+                    let mut r0 = r % (1 << D);
+                    if r0 > 1 << (D - 1) {
+                        r0 -= 1 << D;
+                    }
+                    assert_eq!(t1[i].0[n], (r - r0) >> D, "r = {r}");
+                    assert_eq!(t0[i].0[n], mod_q(r0 as i64), "r = {r}");
+                    assert!(t1[i].0[n] < 1 << 10);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sample_in_ball_has_exact_weight_unit_coefficients_and_small_products() {
+        let short = Poly(core::array::from_fn(|i| mod_q((i % 9) as i64 - 4)));
+        for seed in 0..8u8 {
+            let c_tilde = [seed; CTILDE_BYTES];
+            let c = sample_in_ball(&c_tilde);
+            let nonzero: Vec<i32> = c.0.iter().copied().filter(|&v| v != 0).collect();
+            assert_eq!(nonzero.len(), TAU);
+            assert!(nonzero.iter().all(|&v| v == 1 || v == Q - 1));
+            assert_eq!(c, sample_in_ball(&c_tilde));
+            // ||c * s||_inf <= TAU * ETA = BETA for any s with ||s||_inf <= ETA.
+            assert!(poly_mul(&c, &short).inf_norm() <= BETA);
+        }
+        assert_ne!(sample_in_ball(&[1; CTILDE_BYTES]), sample_in_ball(&[2; CTILDE_BYTES]));
+    }
+
+    #[test]
+    fn make_hint_lets_use_hint_recover_the_shifted_high_bits() {
+        let mut rng = ChaCha20Rng::seed_from_u64(9);
+        let r: [Poly; K] = core::array::from_fn(|_| random_poly(&mut rng));
+        let z: [Poly; K] = core::array::from_fn(|_| {
+            Poly(core::array::from_fn(|_| mod_q(rng.random_range(-GAMMA2..=GAMMA2) as i64)))
+        });
+        let (h, weight) = make_hint_vec(&z, &r);
+        let mut ones = 0usize;
+        for i in 0..K {
+            for n in 0..256 {
+                let target = decompose(mod_q(r[i].0[n] as i64 + z[i].0[n] as i64)).0;
+                assert_eq!(use_hint(h[i].0[n], r[i].0[n]), target);
+                ones += h[i].0[n] as usize;
+            }
+        }
+        assert_eq!(weight, ones);
+        assert_eq!(make_hint_vec(&[Poly::ZERO; K], &r).1, 0);
+    }
+
+    #[test]
+    fn encodings_follow_fips204_byte_layouts() {
+        let mut rng = ChaCha20Rng::seed_from_u64(10);
+        // pkEncode: rho || 6 x 320-byte polynomials of 10-bit t1 coefficients.
+        let rho = [0xA7u8; 32];
+        let t1: [Poly; K] = core::array::from_fn(|_| Poly(core::array::from_fn(|_| rng.random_range(0..1024))));
+        let pk = pk_encode(&rho, &t1);
+        assert_eq!(&pk[..32], &rho);
+        for i in 0..K {
+            let v = unpack(&pk[32 + i * 320..32 + (i + 1) * 320], 10, 256);
+            assert!(v.iter().zip(t1[i].0.iter()).all(|(&a, &b)| a as i32 == b));
+        }
+        // w1Encode: 4-bit nibbles, low nibble first.
+        let w1: [Poly; K] = core::array::from_fn(|_| Poly(core::array::from_fn(|_| rng.random_range(0..16))));
+        let enc = w1_encode(&w1);
+        for i in 0..K {
+            for n in 0..256 {
+                let byte = enc[i * 128 + n / 2];
+                let nibble = if n % 2 == 0 { byte & 0x0F } else { byte >> 4 };
+                assert_eq!(nibble as i32, w1[i].0[n]);
+            }
+        }
+        // sigEncode: c_tilde || z (20-bit `gamma1 - z`) || hint positions + cumulative counts.
+        let c_tilde = [0x3Cu8; CTILDE_BYTES];
+        let z: [Poly; L] = core::array::from_fn(|_| {
+            Poly(core::array::from_fn(|_| mod_q(rng.random_range(-(GAMMA1 - 1)..=GAMMA1) as i64)))
+        });
+        let mut h = [Poly::ZERO; K];
+        for (i, n) in [(0usize, 3usize), (0, 200), (2, 0), (5, 255)] {
+            h[i].0[n] = 1;
+        }
+        let sig = sig_encode(&c_tilde, &z, &h);
+        assert_eq!(&sig[..CTILDE_BYTES], &c_tilde);
+        for j in 0..L {
+            let start = CTILDE_BYTES + j * 640;
+            let v = unpack(&sig[start..start + 640], 20, 256);
+            assert!(v.iter().zip(z[j].0.iter()).all(|(&p, &c)| GAMMA1 - p as i32 == center_mod(c)));
+        }
+        let hints = &sig[CTILDE_BYTES + L * 640..];
+        assert_eq!(hints.len(), OMEGA + K);
+        assert_eq!(&hints[..4], &[3, 200, 0, 255]);
+        assert!(hints[4..OMEGA].iter().all(|&b| b == 0));
+        assert_eq!(&hints[OMEGA..], &[2, 2, 3, 3, 3, 4]);
+    }
+
+    #[test]
+    fn mu_and_challenge_are_bound_to_key_context_and_commitment() {
+        let tr = compute_tr(&[5u8; PK_BYTES]);
+        assert_eq!(tr, compute_tr(&[5u8; PK_BYTES]));
+        assert_ne!(tr, compute_tr(&[6u8; PK_BYTES]));
+        let mu = compute_mu(&tr, b"bc", b"a");
+        assert_ne!(mu, compute_mu(&tr, b"c", b"ab"), "context must be length-prefixed");
+        assert_ne!(mu, compute_mu(&tr, b"bc", b""));
+        assert_ne!(mu, compute_mu(&compute_tr(&[6u8; PK_BYTES]), b"bc", b"a"));
+        assert_ne!(compute_c_tilde(&mu, &[0u8; W1_BYTES]), compute_c_tilde(&mu, &[1u8; W1_BYTES]));
+        let _max_ctx = compute_mu(&tr, b"m", &[0u8; 255]);
+    }
+
+    #[test]
+    #[should_panic(expected = "FIPS 204 context must be <= 255 bytes")]
+    fn mu_rejects_oversized_context() {
+        let _ = compute_mu(&[0u8; 64], b"m", &[0u8; 256]);
+    }
+
+    #[test]
+    fn seed_derivation_is_domain_separated_and_hedged_rng_is_fresh() {
+        let master = [9u8; 32];
+        assert_eq!(derive_subseed(&master, "a"), derive_subseed(&master, "a"));
+        assert_ne!(derive_subseed(&master, "a"), derive_subseed(&master, "b"));
+        assert_ne!(derive_subseed(&master, "a"), derive_subseed(&[8u8; 32], "a"));
+        let draw = |mut r: ChaCha20Rng| {
+            let mut b = [0u8; 32];
+            r.fill(&mut b);
+            b
+        };
+        assert_eq!(draw(subseed_rng(&master, "k")), draw(subseed_rng(&master, "k")));
+        assert_ne!(draw(hedged_rng("nonce", b"secret")), draw(hedged_rng("nonce", b"secret")));
+        assert!(ct_eq_bytes(b"abc", b"abc"));
+        assert!(!ct_eq_bytes(b"abc", b"abd"));
+        assert!(!ct_eq_bytes(b"abc", b"ab"));
+    }
+}

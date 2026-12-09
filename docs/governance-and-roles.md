@@ -97,6 +97,8 @@ L2 Signers custody shares of the `11-of-16` Root, `9-of-13` Issuing CA (`ML-DSA-
 
 L1 Validators drive the `43-of-64` lattice BFT finality plane (`2.0 s` wall-clock slots) and execute Multi-Perspective Issuance Corroboration (MPIC) domain validation.
 
+> **Prototype status (`v0.5.0`)**: L1 validators do not run network daemons yet, so the 13 devnet replica daemons stand in as dACME attestors (signing with their P2P node-auth keys from one host behind one resolver) and earn nothing from `VALIDATOR_POOL` for it. The attestor role is already separate in code: every DNS name needs its own BFT quorum of distinct attestors (`dacme_quorum()` = `n − ⌊(n − 1)/3⌋`, i.e. `9` of `13`), and the ICA signing quorum is never drawn from the attestors. Handing attestation to L1 validators at independent ASNs is a Phase 1 deliverable.
+
 - **Core Rights**:
   1. **Consensus & Validation Rewards**: Receives pro-rata `35%` `VALIDATOR_POOL` rewards across `locked_bond + delegated` stake, with transparent validator commission rates.
   2. **On-Chain Reserve `Gas` Rate Voting**: Votes continuously via Passkey-signed `SetReserveGasRateVote { reserve_rate_uqtn }` transactions to set the network's stake-weighted **50% median** `Gas` reserve floor (`r_reserve`, updated every 24h epoch within `±12.5%` bounds), protecting infrastructure solvency without external fiat oracles.

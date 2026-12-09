@@ -33,7 +33,7 @@
 git clone https://github.com/quantumtrust-network/qtn.git
 cd qtn
 
-# 1. 运行全部 48 项密码学、经济模型、重放、模糊、DNS-01 与持久化测试
+# 1. 运行全部 119 项密码学、经济模型、重放、模糊、DNS-01 与持久化测试
 cargo test --release --workspace --all-targets
 
 # 2. 编译两个二进制文件：节点 qtn-core 与命令行工具 qtn-cli
@@ -440,7 +440,7 @@ PK_DIGEST=$(curl -s http://127.0.0.1:18880/chain/status | python3 -c 'import jso
 ### 7.3 原型边界与主网路线图
 
 以下能力在 `v0.5.0` 中**尚未达到生产标准**，将在后续版本推进：
-1. **门限签名的信任模型**：DKG 与 nonce 预处理由进程内可信发牌方完成，网关被攻破即等于私钥泄露；副本不独立核对所签内容；承诺对恶意发牌方不具绑定性、无可识别中止。主网需替换为可抵御恶意参与方的交互式 MPC，并完成外部密码学审计与可复现的安全参数估算。
+1. **门限签名的信任模型**：DKG 与 nonce 预处理由进程内可信发牌方完成，网关被攻破即等于私钥泄露；副本不独立核对所签内容；承诺对恶意发牌方或恶意副本均不具绑定性、无完备可识别中止。主网需替换为可抵御恶意参与方的交互式 MPC，并完成外部密码学审计与可复现的安全参数估算。
 2. **多主机真分布式网络**：当前 13 个副本与 64 验证者快速平面运行在同一进程内；主网需接入 Malachite / CometBFT BFT 引擎与独立进程/跨机部署。快速平面为单 nonce 结构，对 ROS 类并发攻击的抵抗性未经证明。
 3. **P2P 传输层加密**：TCP RPC 已有 `ML-DSA-65` `COSE_Sign1` 鉴权与防重放，但载荷为明文 CBOR；主网需包裹 mTLS / `X25519MLKEM768`。
 4. **HSM 与公共根库（Track A）**：需集成 PKCS#11 / KMIP FIPS 140-3 Level 3 HSM、多视点（多 ASN）DNS / HTTP / **CAA** 交叉核验（当前为单一解析器）、**`TLS-ALPN-01`**、IETF PLANTS 追加型稠密默克尔树与 WebTrust / ETSI 审计。

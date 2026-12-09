@@ -16,6 +16,10 @@
 //!    disputed `(bundle_id, slot_idx)` zero-sum mask vectors — NEVER long-term pairwise PRF seeds.
 //! 6. **Zero-panic wire deserialization**, OS CSPRNG (`os_seeded_rng()`), HTTP-01 CRLF/path
 //!    injection defense, `8 KiB` response cap, socket timeouts, and concurrency cap.
+//! 7. **Live quorum selection**: transport failures mark a replica suspected for
+//!    [`REPLICA_SUSPECT_TTL`]; signers are picked among live holders ([`choose_live_signers`]),
+//!    and a round that hits an unreachable replica is retried with a fresh pre-signature bundle
+//!    or vetKD session id ([`VETKD_RETRY_SHIFT`]), never by re-sending a spent one elsewhere.
 //!
 //! > **Prototype Transport Notice**: Single-host prototype uses local TCP (`127.0.0.1`) with
 //! > `ML-DSA-65` envelope authentication. Multi-host production deployments MUST add transport
@@ -46,9 +50,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 /// Gateway-originated `PQ-vetKD` session IDs live in the upper half of the `u64` space
@@ -61,6 +65,11 @@ const VETKD_SHARE_SIG_CTX: &[u8] = b"qtn-vetkd-share-auth-v3";
 const MAX_RPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 const MAX_HTTP01_RESPONSE_BYTES: u64 = 8 * 1024;
 const MAX_REPLICA_CONNS: usize = 64;
+/// Upper bound on unconsumed pre-signature bundles retained in each replica's in-memory
+/// `nonce_vault` (~200 KiB per bundle). Replicas outside a round's `t`-subset never sign that
+/// bundle; evicting the oldest ID prevents unbounded RAM growth.
+pub const MAX_REPLICA_NONCE_VAULT: usize = 256;
+const MISSING_BUNDLE_ERR_PREFIX: &str = "missing bundle_id ";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct WirePoly(pub Vec<i32>);
@@ -463,27 +472,89 @@ pub enum P2pRpcResponse {
     Error(String),
 }
 
-fn send_frame<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<(), String> {
+enum RpcCallError {
+    /// Local signing, serialization or outbound size failure (never touched the network).
+    Local(String),
+    /// Transport-level failure (connect, write/read I/O, timeout or premature EOF).
+    Transport(String),
+    /// Peer returned an out-of-bounds length prefix or invalid CBOR response frame.
+    Protocol(String),
+}
+
+impl RpcCallError {
+    fn into_string(self) -> String {
+        match self {
+            Self::Local(e) | Self::Transport(e) | Self::Protocol(e) => e,
+        }
+    }
+}
+
+fn encode_frame<T: Serialize>(msg: &T) -> Result<Vec<u8>, String> {
     let payload = cbor2::to_vec(msg).map_err(|e| e.to_string())?;
     if payload.len() > MAX_RPC_FRAME_BYTES {
         return Err("RPC outbound CBOR frame exceeds 32 MiB limit".into());
     }
+    Ok(payload)
+}
+
+fn write_encoded_frame(stream: &mut TcpStream, payload: &[u8]) -> Result<(), String> {
     let len = (payload.len() as u32).to_be_bytes();
     stream.write_all(&len).map_err(|e| e.to_string())?;
-    stream.write_all(&payload).map_err(|e| e.to_string())?;
+    stream.write_all(payload).map_err(|e| e.to_string())?;
     stream.flush().map_err(|e| e.to_string())
 }
 
-fn recv_frame<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Result<T, String> {
+fn send_frame<T: Serialize>(stream: &mut TcpStream, msg: &T) -> Result<(), String> {
+    let payload = encode_frame(msg)?;
+    write_encoded_frame(stream, &payload)
+}
+
+fn recv_frame_classified<T: for<'de> Deserialize<'de>>(
+    stream: &mut TcpStream,
+) -> Result<T, RpcCallError> {
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).map_err(|e| e.to_string())?;
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|e| RpcCallError::Transport(e.to_string()))?;
     let len = u32::from_be_bytes(len_buf) as usize;
     if len == 0 || len > MAX_RPC_FRAME_BYTES {
-        return Err("RPC CBOR frame size out of bounds (max 32 MiB)".into());
+        return Err(RpcCallError::Protocol(
+            "RPC CBOR frame size out of bounds (max 32 MiB)".into(),
+        ));
     }
     let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).map_err(|e| e.to_string())?;
-    cbor2::from_slice(&buf).map_err(|e| e.to_string())
+    stream
+        .read_exact(&mut buf)
+        .map_err(|e| RpcCallError::Transport(e.to_string()))?;
+    cbor2::from_slice(&buf).map_err(|e| RpcCallError::Protocol(e.to_string()))
+}
+
+fn recv_frame<T: for<'de> Deserialize<'de>>(stream: &mut TcpStream) -> Result<T, String> {
+    recv_frame_classified(stream).map_err(RpcCallError::into_string)
+}
+
+fn call_p2p_rpc_raw_classified(
+    addr: SocketAddr,
+    env: &AuthenticatedP2pRpcEnvelope,
+) -> Result<P2pRpcResponse, RpcCallError> {
+    let payload = encode_frame(env).map_err(RpcCallError::Local)?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
+        .map_err(|e| RpcCallError::Transport(e.to_string()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    write_encoded_frame(&mut stream, &payload).map_err(RpcCallError::Transport)?;
+    recv_frame_classified(&mut stream)
+}
+
+fn call_p2p_rpc_classified(
+    addr: SocketAddr,
+    coordinator_sk_bytes: &[u8; ml_dsa_65::SK_LEN],
+    rpc_nonce: u64,
+    req: &P2pRpcRequest,
+) -> Result<P2pRpcResponse, RpcCallError> {
+    let env = AuthenticatedP2pRpcEnvelope::sign(coordinator_sk_bytes, rpc_nonce, req)
+        .map_err(RpcCallError::Local)?;
+    call_p2p_rpc_raw_classified(addr, &env)
 }
 
 /// Sends a raw envelope over TCP (used internally and for negative unauthenticated tests).
@@ -491,12 +562,7 @@ pub fn call_p2p_rpc_raw(
     addr: SocketAddr,
     env: &AuthenticatedP2pRpcEnvelope,
 ) -> Result<P2pRpcResponse, String> {
-    let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_secs(5)).map_err(|e| e.to_string())?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    send_frame(&mut stream, env)?;
-    recv_frame(&mut stream)
+    call_p2p_rpc_raw_classified(addr, env).map_err(RpcCallError::into_string)
 }
 
 /// Sends an `ML-DSA-65` authenticated RPC request to a replica daemon.
@@ -506,8 +572,8 @@ pub fn call_p2p_rpc(
     rpc_nonce: u64,
     req: &P2pRpcRequest,
 ) -> Result<P2pRpcResponse, String> {
-    let env = AuthenticatedP2pRpcEnvelope::sign(coordinator_sk_bytes, rpc_nonce, req)?;
-    call_p2p_rpc_raw(addr, &env)
+    call_p2p_rpc_classified(addr, coordinator_sk_bytes, rpc_nonce, req)
+        .map_err(RpcCallError::into_string)
 }
 
 /// Validates RFC 1035 DNS names (blocks CRLF injection, whitespace, and control chars).
@@ -1328,7 +1394,22 @@ pub fn spawn_replica_tcp_daemon_on(
                                 "SECURITY_ABORT: cannot overwrite existing provisioned bundle_id"
                                     .into(),
                             )
+                        } else if v.nonce_vault.len() >= MAX_REPLICA_NONCE_VAULT
+                            && v.nonce_vault
+                                .first_key_value()
+                                .is_some_and(|(&oldest, _)| native.bundle_id <= oldest)
+                        {
+                            P2pRpcResponse::Error(
+                                "replica nonce_vault full; cannot insert older bundle_id".into(),
+                            )
                         } else {
+                            while v.nonce_vault.len() >= MAX_REPLICA_NONCE_VAULT {
+                                if let Some((evicted_id, _)) = v.nonce_vault.pop_first() {
+                                    // Mark evicted IDs consumed in memory so they cannot be re-provisioned;
+                                    // the dropped ReplicaNonceBundleShare zeroizes itself.
+                                    v.consumed_bundle_ids.insert(evicted_id);
+                                }
+                            }
                             v.nonce_vault.insert(native.bundle_id, native);
                             P2pRpcResponse::Ack
                         }
@@ -1463,8 +1544,8 @@ pub fn spawn_replica_tcp_daemon_on(
                                 let _ = send_frame(
                                     &mut stream,
                                     &P2pRpcResponse::Error(format!(
-                                        "missing bundle_id {} on replica #{}",
-                                        pub_bundle.bundle_id, node_id
+                                        "{}{} on replica #{}",
+                                        MISSING_BUNDLE_ERR_PREFIX, pub_bundle.bundle_id, node_id
                                     )),
                                 );
                                 return;
@@ -1629,11 +1710,109 @@ impl Drop for ConnGuard {
     }
 }
 
+/// A replica whose last RPC failed at the transport level (connect, I/O or timeout) is skipped by
+/// signer selection and pre-signature provisioning for this long, then tried again.
+/// Sized to `4 ×` the 30 s worst-case single-RPC timeout (5 s connect + 10 s write + 15 s read) so
+/// sequential timeouts across `f = 4` stalled replicas do not expire earlier suspects prematurely;
+/// retry loops additionally keep a per-call exclusion set.
+pub const REPLICA_SUSPECT_TTL: Duration = Duration::from_secs(120);
+
+/// A retried `PQ-vetKD` derivation carries its attempt number in bits `56..=62` of the session id,
+/// so it never reuses an id that answering replicas have already tombstoned. The origin bit `63`
+/// ([`GATEWAY_VETKD_SESSION_NAMESPACE`]) and the low 56 bits of the original id are kept.
+pub const VETKD_RETRY_SHIFT: u32 = 56;
+/// Exclusive upper bound on un-namespaced base `PQ-vetKD` session IDs and on-chain syscall
+/// `call_id`s so neither overlaps the retry bits (`56..=62`) nor the gateway namespace bit (`63`).
+pub const VETKD_BASE_SESSION_LIMIT: u64 = 1u64 << VETKD_RETRY_SHIFT;
+const VETKD_RETRY_MASK: u64 = 0x7f << VETKD_RETRY_SHIFT;
+const _: () = assert!(VETKD_RETRY_MASK & GATEWAY_VETKD_SESSION_NAMESPACE == 0);
+const _: () = assert!((VETKD_BASE_SESSION_LIMIT - 1) & (VETKD_RETRY_MASK | GATEWAY_VETKD_SESSION_NAMESPACE) == 0);
+
+/// Why one threshold RPC round (signature shares or vetKD shares) did not return a valid answer
+/// from every requested replica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReplicaRoundError {
+    /// Transport-level failure (connect, I/O or timeout) at these replicas. The round's
+    /// pre-signature bundle or vetKD session is spent at every replica that did answer, so a
+    /// retry needs a fresh one, sent to other replicas.
+    Unreachable(Vec<NodeId>),
+    /// These reachable replicas no longer hold the requested pre-signature `bundle_id` in memory
+    /// (e.g. after a single-replica restart or `nonce_vault` eviction). The bundle is spent at
+    /// every replica that did answer; callers prune these replicas from already-queued bundles and
+    /// retry with a fresh bundle.
+    MissingBundle(Vec<NodeId>),
+    /// A local encoding/signing error, malformed wire frame, or replica refusal occurred; retrying
+    /// elsewhere does not fix that.
+    Rejected(String),
+}
+
+impl std::fmt::Display for ReplicaRoundError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(ids) => write!(f, "REPLICAS_UNREACHABLE: {:?}", ids),
+            Self::MissingBundle(ids) => write!(f, "REPLICAS_MISSING_BUNDLE: {:?}", ids),
+            Self::Rejected(e) => f.write_str(e),
+        }
+    }
+}
+
+/// One replica's answer within a round.
+enum RpcOutcome<T> {
+    Answered(T),
+    /// Request failed locally before touching the network (do not alter replica reachability).
+    LocalFailure(String),
+    Unreachable,
+    MissingBundle,
+    Refused(String),
+}
+
+/// Picks `threshold` signers among `holders` (the replicas holding the bundle's nonce share or
+/// the key share): members of `preferred` first, then the lowest other ids. Replicas in `suspects`
+/// are used only when too few others remain. Returns the set in ascending order, or `None` when
+/// fewer than `threshold` replicas hold the material.
+///
+/// Off-consensus: every `threshold`-subset of a bundle yields the same FIPS 204 signature (the
+/// shares reconstruct the same `z = y + c * s_1`), so the choice only affects liveness.
+pub fn choose_live_signers(
+    preferred: &[NodeId],
+    holders: &BTreeSet<NodeId>,
+    suspects: &BTreeSet<NodeId>,
+    threshold: usize,
+) -> Option<Vec<NodeId>> {
+    if threshold == 0 || holders.len() < threshold {
+        return None;
+    }
+    let preferred: BTreeSet<NodeId> = preferred
+        .iter()
+        .copied()
+        .filter(|id| holders.contains(id))
+        .collect();
+    let (preferred_live, preferred_suspect): (Vec<NodeId>, Vec<NodeId>) =
+        preferred.iter().copied().partition(|id| !suspects.contains(id));
+    let (others_live, others_suspect): (Vec<NodeId>, Vec<NodeId>) = holders
+        .iter()
+        .copied()
+        .filter(|id| !preferred.contains(id))
+        .partition(|id| !suspects.contains(id));
+    let mut chosen: Vec<NodeId> = preferred_live
+        .into_iter()
+        .chain(others_live)
+        .chain(preferred_suspect)
+        .chain(others_suspect)
+        .take(threshold)
+        .collect();
+    chosen.sort_unstable();
+    Some(chosen)
+}
+
 pub struct NetworkedP2pCluster {
     pub node_addrs: BTreeMap<NodeId, SocketAddr>,
     pub node_auth_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     pub coordinator_sk_bytes: [u8; ml_dsa_65::SK_LEN],
     pub next_rpc_nonce: AtomicU64,
+    /// Replicas whose last RPC failed at the transport level, with the time of that failure.
+    /// Off-consensus liveness hints for signer selection and provisioning only.
+    suspected_down: Mutex<BTreeMap<NodeId, Instant>>,
 }
 
 impl Drop for NetworkedP2pCluster {
@@ -1653,6 +1832,7 @@ impl NetworkedP2pCluster {
             node_auth_pks,
             coordinator_sk_bytes,
             next_rpc_nonce: AtomicU64::new(1),
+            suspected_down: Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -1660,26 +1840,164 @@ impl NetworkedP2pCluster {
         self.next_rpc_nonce.fetch_add(1, Ordering::AcqRel)
     }
 
+    /// Replicas whose last RPC failed at the transport level less than [`REPLICA_SUSPECT_TTL`] ago.
+    pub fn suspected_replicas(&self) -> BTreeSet<NodeId> {
+        let now = Instant::now();
+        let mut down = self.suspected_down.lock().unwrap_or_else(PoisonError::into_inner);
+        down.retain(|_, since| now.duration_since(*since) < REPLICA_SUSPECT_TTL);
+        down.keys().copied().collect()
+    }
+
+    fn note_reachability(&self, node_id: NodeId, reachable: bool) {
+        let mut down = self.suspected_down.lock().unwrap_or_else(PoisonError::into_inner);
+        if reachable {
+            down.remove(&node_id);
+        } else {
+            down.insert(node_id, Instant::now());
+        }
+    }
+
+    fn round_targets(&self, signer_set: &[NodeId]) -> Result<Vec<(NodeId, SocketAddr)>, ReplicaRoundError> {
+        signer_set
+            .iter()
+            .map(|&id| {
+                self.node_addrs
+                    .get(&id)
+                    .map(|&a| (id, a))
+                    .ok_or_else(|| ReplicaRoundError::Rejected(format!("missing node_id {} in cluster", id)))
+            })
+            .collect()
+    }
+
+    /// Records every replica's reachability (ignoring local pre-network failures) and folds a
+    /// round: any local failure or refusal wins, otherwise transport failure, otherwise missing
+    /// pre-signature bundle, otherwise all answers in request order.
+    fn settle_round<T>(&self, outcomes: Vec<(NodeId, RpcOutcome<T>)>) -> Result<Vec<T>, ReplicaRoundError> {
+        let mut answers = Vec::with_capacity(outcomes.len());
+        let mut unreachable = Vec::new();
+        let mut missing_bundle = Vec::new();
+        let mut refusal = None;
+        for (node_id, outcome) in outcomes {
+            match outcome {
+                RpcOutcome::LocalFailure(e) => {
+                    if refusal.is_none() {
+                        refusal = Some(e);
+                    }
+                }
+                RpcOutcome::Answered(a) => {
+                    self.note_reachability(node_id, true);
+                    answers.push(a);
+                }
+                RpcOutcome::Unreachable => {
+                    self.note_reachability(node_id, false);
+                    unreachable.push(node_id);
+                }
+                RpcOutcome::MissingBundle => {
+                    self.note_reachability(node_id, true);
+                    missing_bundle.push(node_id);
+                }
+                RpcOutcome::Refused(e) => {
+                    self.note_reachability(node_id, true);
+                    if refusal.is_none() {
+                        refusal = Some(e);
+                    }
+                }
+            }
+        }
+        if let Some(e) = refusal {
+            return Err(ReplicaRoundError::Rejected(e));
+        }
+        if !unreachable.is_empty() {
+            return Err(ReplicaRoundError::Unreachable(unreachable));
+        }
+        if !missing_bundle.is_empty() {
+            return Err(ReplicaRoundError::MissingBundle(missing_bundle));
+        }
+        Ok(answers)
+    }
+
+    fn provision_nonce_share_outcome(
+        &self,
+        node_id: NodeId,
+        share: &ReplicaNonceBundleShare,
+    ) -> RpcOutcome<()> {
+        let Some(&addr) = self.node_addrs.get(&node_id) else {
+            return RpcOutcome::LocalFailure(format!("unknown node_id {}", node_id));
+        };
+        match call_p2p_rpc_classified(
+            addr,
+            &self.coordinator_sk_bytes,
+            self.alloc_nonce(),
+            &P2pRpcRequest::ProvisionNonceShare(WireNonceShare::from(share)),
+        ) {
+            Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+            Err(RpcCallError::Transport(_)) => {
+                self.note_reachability(node_id, false);
+                RpcOutcome::Unreachable
+            }
+            Err(RpcCallError::Protocol(e)) => {
+                self.note_reachability(node_id, true);
+                RpcOutcome::Refused(e)
+            }
+            Ok(P2pRpcResponse::Ack) => {
+                self.note_reachability(node_id, true);
+                RpcOutcome::Answered(())
+            }
+            Ok(P2pRpcResponse::Error(e)) => {
+                self.note_reachability(node_id, true);
+                RpcOutcome::Refused(e)
+            }
+            Ok(_) => {
+                self.note_reachability(node_id, true);
+                RpcOutcome::Refused("unexpected RPC response to ProvisionNonceShare".into())
+            }
+        }
+    }
+
     pub fn provision_nonce_share(
         &self,
         node_id: NodeId,
         share: &ReplicaNonceBundleShare,
     ) -> Result<(), String> {
-        let addr = *self
-            .node_addrs
-            .get(&node_id)
-            .ok_or_else(|| format!("unknown node_id {}", node_id))?;
-        let resp = call_p2p_rpc(
-            addr,
-            &self.coordinator_sk_bytes,
-            self.alloc_nonce(),
-            &P2pRpcRequest::ProvisionNonceShare(WireNonceShare::from(share)),
-        )?;
-        match resp {
-            P2pRpcResponse::Ack => Ok(()),
-            P2pRpcResponse::Error(e) => Err(e),
-            _ => Err("unexpected RPC response to ProvisionNonceShare".into()),
+        match self.provision_nonce_share_outcome(node_id, share) {
+            RpcOutcome::Answered(()) => Ok(()),
+            RpcOutcome::Unreachable => Err(format!("replica #{} unreachable during ProvisionNonceShare", node_id)),
+            RpcOutcome::LocalFailure(e) | RpcOutcome::Refused(e) => Err(e),
+            RpcOutcome::MissingBundle => unreachable!(),
         }
+    }
+
+    /// Sends `ProvisionNonceShare` to every target in parallel. Returns `(delivered, unreachable)`.
+    /// Local signing/encoding errors fail immediately without marking replicas suspected.
+    pub(crate) fn provision_nonce_shares_parallel(
+        &self,
+        targets: &[(NodeId, ReplicaNonceBundleShare)],
+    ) -> Result<(BTreeSet<NodeId>, Vec<NodeId>), String> {
+        let results: Vec<(NodeId, RpcOutcome<()>)> = targets
+            .par_iter()
+            .map(|(id, share)| (*id, self.provision_nonce_share_outcome(*id, share)))
+            .collect();
+        let mut delivered = BTreeSet::new();
+        let mut unreachable = Vec::new();
+        let mut local_err = None;
+        for (id, outcome) in results {
+            match outcome {
+                RpcOutcome::Answered(()) => {
+                    delivered.insert(id);
+                }
+                RpcOutcome::Unreachable => unreachable.push(id),
+                RpcOutcome::LocalFailure(e) => {
+                    if local_err.is_none() {
+                        local_err = Some(e);
+                    }
+                }
+                RpcOutcome::Refused(_) | RpcOutcome::MissingBundle => {}
+            }
+        }
+        if let Some(e) = local_err {
+            return Err(e);
+        }
+        Ok((delivered, unreachable))
     }
 
     pub fn broadcast_verify_http01(
@@ -1709,12 +2027,37 @@ impl NetworkedP2pCluster {
         expected_key_auth: &str,
         allow_loopback: bool,
     ) -> Vec<SignedNodeAcmeAttestation> {
-        let peers: Vec<(NodeId, SocketAddr)> =
-            self.node_addrs.iter().map(|(&id, &a)| (id, a)).collect();
+        self.broadcast_verify_http01_for(
+            &self.node_auth_pks,
+            order_id,
+            domain,
+            http_target_addr,
+            token,
+            expected_key_auth,
+            allow_loopback,
+        )
+    }
+
+    /// Queries only the `dACME` attestors present in `allowed_attestors` (with matching socket
+    /// addresses in `node_addrs`) and verifies each attestation against `allowed_attestors[&id]`.
+    pub fn broadcast_verify_http01_for(
+        &self,
+        allowed_attestors: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+        order_id: &str,
+        domain: &str,
+        http_target_addr: &str,
+        token: &str,
+        expected_key_auth: &str,
+        allow_loopback: bool,
+    ) -> Vec<SignedNodeAcmeAttestation> {
+        let peers: Vec<(NodeId, SocketAddr, [u8; PK_BYTES])> = allowed_attestors
+            .iter()
+            .filter_map(|(&id, &pk)| self.node_addrs.get(&id).map(|&a| (id, a, pk)))
+            .collect();
 
         peers
             .into_par_iter()
-            .filter_map(|(id, addr)| {
+            .filter_map(|(id, addr, pk_bytes)| {
                 let req = P2pRpcRequest::VerifyHttp01 {
                     order_id: order_id.to_string(),
                     domain: domain.to_string(),
@@ -1725,7 +2068,6 @@ impl NetworkedP2pCluster {
                 };
                 match call_p2p_rpc(addr, &self.coordinator_sk_bytes, self.alloc_nonce(), &req) {
                     Ok(P2pRpcResponse::Http01Verified(att)) if att.node_id == id => {
-                        let pk_bytes = self.node_auth_pks[&id];
                         let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes).ok()?;
                         let sig_vec = hex::decode(&att.node_sig_hex).ok()?;
                         let sig_arr: [u8; SIG_BYTES] = sig_vec.as_slice().try_into().ok()?;
@@ -1754,12 +2096,33 @@ impl NetworkedP2pCluster {
         resolver_addr: &str,
         expected_txt_digest: &str,
     ) -> Vec<SignedNodeAcmeAttestation> {
-        let peers: Vec<(NodeId, SocketAddr)> =
-            self.node_addrs.iter().map(|(&id, &a)| (id, a)).collect();
+        self.broadcast_verify_dns01_for(
+            &self.node_auth_pks,
+            order_id,
+            domain,
+            resolver_addr,
+            expected_txt_digest,
+        )
+    }
+
+    /// Queries only the `dACME` attestors present in `allowed_attestors` for `dns-01` and verifies
+    /// each attestation against `allowed_attestors[&id]`.
+    pub fn broadcast_verify_dns01_for(
+        &self,
+        allowed_attestors: &BTreeMap<NodeId, [u8; PK_BYTES]>,
+        order_id: &str,
+        domain: &str,
+        resolver_addr: &str,
+        expected_txt_digest: &str,
+    ) -> Vec<SignedNodeAcmeAttestation> {
+        let peers: Vec<(NodeId, SocketAddr, [u8; PK_BYTES])> = allowed_attestors
+            .iter()
+            .filter_map(|(&id, &pk)| self.node_addrs.get(&id).map(|&a| (id, a, pk)))
+            .collect();
 
         peers
             .into_par_iter()
-            .filter_map(|(id, addr)| {
+            .filter_map(|(id, addr, pk_bytes)| {
                 let req = P2pRpcRequest::VerifyDns01 {
                     order_id: order_id.to_string(),
                     domain: domain.to_string(),
@@ -1768,7 +2131,6 @@ impl NetworkedP2pCluster {
                 };
                 match call_p2p_rpc(addr, &self.coordinator_sk_bytes, self.alloc_nonce(), &req) {
                     Ok(P2pRpcResponse::Http01Verified(att)) if att.node_id == id => {
-                        let pk_bytes = self.node_auth_pks[&id];
                         let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes).ok()?;
                         let sig_vec = hex::decode(&att.node_sig_hex).ok()?;
                         let sig_arr: [u8; SIG_BYTES] = sig_vec.as_slice().try_into().ok()?;
@@ -1788,24 +2150,18 @@ impl NetworkedP2pCluster {
             .collect()
     }
 
+    /// Collects every signer's share bundle for `pub_bundle` in parallel. Replicas that cannot be
+    /// reached come back as [`ReplicaRoundError::Unreachable`]; the bundle is then spent at the
+    /// replicas that answered, so callers retry with a fresh bundle and other signers.
     pub fn request_threshold_shares(
         &self,
         pub_bundle: &PreSignatureBundlePublic,
         signer_set: &[NodeId],
         tbs_der: &[u8],
-    ) -> Result<Vec<ThresholdSigShareBundle>, String> {
+    ) -> Result<Vec<ThresholdSigShareBundle>, ReplicaRoundError> {
         let wire_pub = WirePublicBundle::from(pub_bundle);
-        let targets: Vec<(NodeId, SocketAddr)> = signer_set
-            .iter()
-            .map(|&id| {
-                self.node_addrs
-                    .get(&id)
-                    .map(|&a| (id, a))
-                    .ok_or_else(|| format!("missing node_id {} in cluster", id))
-            })
-            .collect::<Result<_, _>>()?;
-
-        targets
+        let targets = self.round_targets(signer_set)?;
+        let outcomes = targets
             .into_par_iter()
             .map(|(expected_id, addr)| {
                 let req = P2pRpcRequest::SignThresholdTbs {
@@ -1813,19 +2169,30 @@ impl NetworkedP2pCluster {
                     signer_set: signer_set.to_vec(),
                     tbs_der: ByteBuf::from(tbs_der.to_vec()),
                 };
-                match call_p2p_rpc(addr, &self.coordinator_sk_bytes, self.alloc_nonce(), &req)? {
-                    P2pRpcResponse::ThresholdSigShare(w) => {
-                        let native = w.try_into_native()?;
-                        if native.node_id != expected_id {
-                            return Err("replica returned mismatched node_id".into());
-                        }
-                        Ok(native)
+                let outcome = match call_p2p_rpc_classified(
+                    addr,
+                    &self.coordinator_sk_bytes,
+                    self.alloc_nonce(),
+                    &req,
+                ) {
+                    Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                    Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
+                    Err(RpcCallError::Protocol(e)) => RpcOutcome::Refused(e),
+                    Ok(P2pRpcResponse::ThresholdSigShare(w)) => match w.try_into_native() {
+                        Ok(native) if native.node_id == expected_id => RpcOutcome::Answered(native),
+                        Ok(_) => RpcOutcome::Refused("replica returned mismatched node_id".into()),
+                        Err(e) => RpcOutcome::Refused(e),
+                    },
+                    Ok(P2pRpcResponse::Error(e)) if e.starts_with(MISSING_BUNDLE_ERR_PREFIX) => {
+                        RpcOutcome::MissingBundle
                     }
-                    P2pRpcResponse::Error(e) => Err(e),
-                    _ => Err("unexpected RPC variant".into()),
-                }
+                    Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
+                    Ok(_) => RpcOutcome::Refused("unexpected RPC variant".into()),
+                };
+                (expected_id, outcome)
             })
-            .collect()
+            .collect();
+        self.settle_round(outcomes)
     }
 
     /// Collects single-use ephemeral mask openings for a disputed `(bundle_id, slot_idx)`.
@@ -1860,6 +2227,8 @@ impl NetworkedP2pCluster {
 
     /// Dispatches `DeriveEncryptedVetKdShare` over TCP, verifies every replica's `ML-DSA-65`
     /// share authentication signature, and homomorphically aggregates the encrypted shares.
+    /// Replicas that cannot be reached come back as [`ReplicaRoundError::Unreachable`]; the
+    /// session is then spent at the replicas that answered.
     pub fn request_vetkd_aggregated_share(
         &self,
         session_id: u64,
@@ -1868,18 +2237,9 @@ impl NetworkedP2pCluster {
         signer_set: &[NodeId],
         ciphertext: &PqVetKdCiphertext,
         tpk: &PqTransportPublicKey,
-    ) -> Result<AggregatedEncryptedVetKdShare, String> {
-        let targets: Vec<(NodeId, SocketAddr)> = signer_set
-            .iter()
-            .map(|&id| {
-                self.node_addrs
-                    .get(&id)
-                    .map(|&a| (id, a))
-                    .ok_or_else(|| format!("missing node_id {} in cluster", id))
-            })
-            .collect::<Result<_, _>>()?;
-
-        let enc_shares: Result<Vec<ReplicaEncryptedVetKdShare>, String> = targets
+    ) -> Result<AggregatedEncryptedVetKdShare, ReplicaRoundError> {
+        let targets = self.round_targets(signer_set)?;
+        let outcomes = targets
             .into_par_iter()
             .map(|(expected_id, addr)| {
                 let req = P2pRpcRequest::DeriveEncryptedVetKdShare {
@@ -1890,36 +2250,129 @@ impl NetworkedP2pCluster {
                     ciphertext: ciphertext.clone(),
                     tpk: tpk.clone(),
                 };
-                match call_p2p_rpc(addr, &self.coordinator_sk_bytes, self.alloc_nonce(), &req)? {
-                    P2pRpcResponse::VetKdEncryptedShare(s) => {
-                        if s.node_id != expected_id || s.session_id != session_id {
-                            return Err("vetKD share node_id/session_id mismatch".into());
+                let outcome = match call_p2p_rpc_classified(
+                    addr,
+                    &self.coordinator_sk_bytes,
+                    self.alloc_nonce(),
+                    &req,
+                ) {
+                    Err(RpcCallError::Local(e)) => RpcOutcome::LocalFailure(e),
+                    Err(RpcCallError::Transport(_)) => RpcOutcome::Unreachable,
+                    Err(RpcCallError::Protocol(e)) => RpcOutcome::Refused(e),
+                    Ok(P2pRpcResponse::VetKdEncryptedShare(s)) => {
+                        match self.check_vetkd_share(&s, expected_id, session_id, enforced_scope, enforced_identity) {
+                            Ok(()) => RpcOutcome::Answered(s),
+                            Err(e) => RpcOutcome::Refused(e),
                         }
-                        let pk_bytes = self.node_auth_pks[&expected_id];
-                        let pk = ml_dsa_65::PublicKey::try_from_bytes(pk_bytes)
-                            .map_err(|_| "invalid replica auth PK".to_string())?;
-                        let sig_vec = hex::decode(&s.replica_sig_hex)
-                            .map_err(|_| "invalid vetKD share signature hex".to_string())?;
-                        let sig_arr: [u8; SIG_BYTES] = sig_vec
-                            .as_slice()
-                            .try_into()
-                            .map_err(|_| "invalid vetKD share ML-DSA-65 sig length".to_string())?;
-                        let msg = s.signing_bytes(enforced_scope, enforced_identity);
-                        if !pk.verify(&msg, &sig_arr, VETKD_SHARE_SIG_CTX) {
-                            return Err(format!(
-                                "replica #{} vetKD share ML-DSA-65 signature invalid",
-                                expected_id
-                            ));
-                        }
-                        Ok(s)
                     }
-                    P2pRpcResponse::Error(e) => Err(e),
-                    _ => Err("unexpected RPC variant".into()),
-                }
+                    Ok(P2pRpcResponse::Error(e)) => RpcOutcome::Refused(e),
+                    Ok(_) => RpcOutcome::Refused("unexpected RPC variant".into()),
+                };
+                (expected_id, outcome)
             })
             .collect();
+        let shares = self.settle_round(outcomes)?;
+        aggregate_encrypted_vetkd_shares(&shares, signer_set.len()).map_err(ReplicaRoundError::Rejected)
+    }
 
-        aggregate_encrypted_vetkd_shares(&enc_shares?, signer_set.len())
+    /// Checks that a vetKD share answers this session and carries a valid `ML-DSA-65`
+    /// authentication signature from the replica it claims to come from.
+    fn check_vetkd_share(
+        &self,
+        s: &ReplicaEncryptedVetKdShare,
+        expected_id: NodeId,
+        session_id: u64,
+        enforced_scope: &str,
+        enforced_identity: &str,
+    ) -> Result<(), String> {
+        if s.node_id != expected_id || s.session_id != session_id {
+            return Err("vetKD share node_id/session_id mismatch".into());
+        }
+        let pk_bytes = self
+            .node_auth_pks
+            .get(&expected_id)
+            .ok_or_else(|| format!("no auth PK for replica #{}", expected_id))?;
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(*pk_bytes)
+            .map_err(|_| "invalid replica auth PK".to_string())?;
+        let sig_vec = hex::decode(&s.replica_sig_hex)
+            .map_err(|_| "invalid vetKD share signature hex".to_string())?;
+        let sig_arr: [u8; SIG_BYTES] = sig_vec
+            .as_slice()
+            .try_into()
+            .map_err(|_| "invalid vetKD share ML-DSA-65 sig length".to_string())?;
+        let msg = s.signing_bytes(enforced_scope, enforced_identity);
+        if !pk.verify(&msg, &sig_arr, VETKD_SHARE_SIG_CTX) {
+            return Err(format!(
+                "replica #{} vetKD share ML-DSA-65 signature invalid",
+                expected_id
+            ));
+        }
+        Ok(())
+    }
+
+    /// [`Self::request_vetkd_aggregated_share`] over a live quorum of `threshold` replicas:
+    /// suspected replicas are skipped, and when a replica turns out to be unreachable the
+    /// derivation is retried with other replicas under a fresh session id (see
+    /// [`VETKD_RETRY_SHIFT`]). Every attempt that reaches a replica counts towards that replica's
+    /// per-key derivation cap.
+    pub fn derive_vetkd_with_live_quorum(
+        &self,
+        session_id: u64,
+        enforced_scope: &str,
+        enforced_identity: &str,
+        threshold: usize,
+        ciphertext: &PqVetKdCiphertext,
+        tpk: &PqTransportPublicKey,
+    ) -> Result<AggregatedEncryptedVetKdShare, String> {
+        if session_id & VETKD_RETRY_MASK != 0 {
+            return Err(format!("vetKD session id {:#x} overlaps the retry bits", session_id));
+        }
+        let members: BTreeSet<NodeId> = self.node_addrs.keys().copied().collect();
+        if threshold == 0 || members.len() < threshold {
+            return Err(format!(
+                "vetKD needs {} replicas, the cluster has {}",
+                threshold,
+                members.len()
+            ));
+        }
+        let attempts = (members.len().saturating_sub(threshold) + 1).min(0x80) as u64;
+        // Per-call exclusion: never re-pick a replica already confirmed unreachable during this
+        // call, even if `REPLICA_SUSPECT_TTL` ticks over between slow timeouts.
+        let mut call_suspects: BTreeSet<NodeId> = BTreeSet::new();
+        let mut last_unreachable = Vec::new();
+        let mut tried = 0u64;
+        for attempt in 0..attempts {
+            let eligible: BTreeSet<NodeId> =
+                members.difference(&call_suspects).copied().collect();
+            let Some(signers) =
+                choose_live_signers(&[], &eligible, &self.suspected_replicas(), threshold)
+            else {
+                break;
+            };
+            tried = attempt + 1;
+            match self.request_vetkd_aggregated_share(
+                session_id | (attempt << VETKD_RETRY_SHIFT),
+                enforced_scope,
+                enforced_identity,
+                &signers,
+                ciphertext,
+                tpk,
+            ) {
+                Ok(agg) => return Ok(agg),
+                Err(ReplicaRoundError::Unreachable(ids)) => {
+                    call_suspects.extend(&ids);
+                    last_unreachable = ids;
+                }
+                Err(ReplicaRoundError::MissingBundle(ids)) => {
+                    return Err(format!("REPLICAS_MISSING_BUNDLE: {:?}", ids));
+                }
+                Err(ReplicaRoundError::Rejected(e)) => return Err(e),
+            }
+        }
+        Err(format!(
+            "VETKD_QUORUM_UNREACHABLE: no live {}-replica quorum after {} attempts (last unreachable: {:?})",
+            threshold, tried, last_unreachable
+        ))
     }
 
     pub fn query_cluster_health(&self) -> Vec<NodeHealthInfo> {
@@ -1937,5 +2390,83 @@ impl NetworkedP2pCluster {
                 }
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn live_signer_selection_prefers_the_quorum_and_skips_suspects() {
+        let all: BTreeSet<NodeId> = (1..=13).collect();
+        let none = BTreeSet::new();
+        let preferred: Vec<NodeId> = (1..=9).collect();
+        // Everyone reachable: the preferred quorum is used as is.
+        assert_eq!(choose_live_signers(&preferred, &all, &none, 9), Some(preferred.clone()));
+        // A suspected member is replaced by the lowest reachable non-member.
+        let s3: BTreeSet<NodeId> = [3].into();
+        assert_eq!(
+            choose_live_signers(&preferred, &all, &s3, 9),
+            Some(vec![1, 2, 4, 5, 6, 7, 8, 9, 10])
+        );
+        // Only replicas holding the bundle are eligible.
+        let holders: BTreeSet<NodeId> = all.iter().copied().filter(|&id| id != 2).collect();
+        assert_eq!(
+            choose_live_signers(&preferred, &holders, &s3, 9),
+            Some(vec![1, 4, 5, 6, 7, 8, 9, 10, 11])
+        );
+        // Suspects are used only when too few others remain.
+        let s4: BTreeSet<NodeId> = [1, 2, 3, 4].into();
+        assert_eq!(choose_live_signers(&preferred, &all, &s4, 9), Some((5..=13).collect()));
+        let s5: BTreeSet<NodeId> = [1, 2, 3, 4, 5].into();
+        assert_eq!(
+            choose_live_signers(&preferred, &all, &s5, 9),
+            Some(vec![1, 6, 7, 8, 9, 10, 11, 12, 13])
+        );
+        // Fewer holders than the threshold: no quorum.
+        let few: BTreeSet<NodeId> = (1..=8).collect();
+        assert_eq!(choose_live_signers(&preferred, &few, &none, 9), None);
+        assert_eq!(choose_live_signers(&[], &all, &none, 0), None);
+        // Unknown preferred ids never sneak in, and the result is sorted.
+        assert_eq!(choose_live_signers(&[13, 999, 12], &all, &none, 3), Some(vec![1, 12, 13]));
+    }
+
+    #[test]
+    fn local_rpc_failure_is_rejected_without_suspecting_replicas() {
+        let mut addrs = BTreeMap::new();
+        let mut pks = BTreeMap::new();
+        let dummy_addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        addrs.insert(1, dummy_addr);
+        pks.insert(1, [0u8; PK_BYTES]);
+        // All-0xFF secret key bytes fail FIPS 204 `BitUnpack` locally before any socket is opened.
+        let bad_sk = [0xffu8; ml_dsa_65::SK_LEN];
+        let cluster = NetworkedP2pCluster::new(addrs, pks, bad_sk);
+        let pub_b = PreSignatureBundlePublic {
+            bundle_id: 1,
+            bundle_width: 1,
+            slots_w1_encoded: vec![[0u8; W1_BYTES]],
+            slots_w1_polys: Vec::new(),
+            y_commitments: Vec::new(),
+        };
+        match cluster.request_threshold_shares(&pub_b, &[1], b"tbs") {
+            Err(ReplicaRoundError::Rejected(msg)) => {
+                assert!(msg.contains("COSE_Sign1") || msg.contains("coordinator"), "{msg}");
+            }
+            Err(other) => panic!("expected local failure to return Rejected, got {other:?}"),
+            Ok(_) => panic!("expected local failure to return Rejected, got Ok"),
+        }
+        assert!(
+            cluster.suspected_replicas().is_empty(),
+            "local failures must not mark replicas suspected"
+        );
+        // Empty allowed_attestors map returns zero attestations without touching the network.
+        let empty = BTreeMap::new();
+        assert!(cluster
+            .broadcast_verify_http01_for(&empty, "ord", "example.com", "127.0.0.1:9", "tok", "ka", true)
+            .is_empty());
+        assert!(cluster
+            .broadcast_verify_dns01_for(&empty, "ord", "example.com", "127.0.0.1:9", "digest")
+            .is_empty());
     }
 }

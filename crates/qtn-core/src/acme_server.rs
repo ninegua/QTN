@@ -60,7 +60,7 @@ use crate::mtc_cqrp::{
 };
 use crate::p2p_node::{
     check_caa_issuance, is_safe_acme_dns_identifier, system_dns_resolver, CAA_ISSUER_DOMAIN, spawn_replica_tcp_daemon, NetworkedP2pCluster,
-    SignedNodeAcmeAttestation, GATEWAY_VETKD_SESSION_NAMESPACE,
+    SignedNodeAcmeAttestation, GATEWAY_VETKD_SESSION_NAMESPACE, VETKD_BASE_SESSION_LIMIT,
 };
 use crate::pki_chain::{PkiBlockHeader, QuantumTrustPkiBlockchain, ThresholdCaCommittee};
 use crate::pq_vetkd::{run_pq_vetkd_dkg, PqTransportPublicKey, PqVetKdCiphertext};
@@ -1051,6 +1051,7 @@ impl AcmeGatewayState {
             crl_number,
             &revoked_entries,
         );
+        // Preferred quorum; unreachable members are swapped for live replicas.
         let signer_set: Vec<NodeId> = (1..=self.chain.ica_transcript.threshold as u32).collect();
         let (crl_sig, _) = self.p2p_threshold_sign_tbs(&signer_set, &tbs_crl)?;
         self.latest_crl_der = assemble_x509_crl_der(&tbs_crl, &crl_sig);
@@ -1230,6 +1231,7 @@ impl AcmeGatewayState {
         let fast = FastConsensusPlane::bootstrap(43, 64, &mut self.rng);
         let smt = std::mem::take(&mut self.chain.smt_ct);
         let bundles = std::mem::take(&mut self.chain.public_bundle_queue);
+        let holders = std::mem::take(&mut self.chain.presig_holders);
         let next_bid = self.chain.next_bundle_id;
         let mut c = QuantumTrustChain::new(
             smt,
@@ -1243,6 +1245,7 @@ impl AcmeGatewayState {
             self.chain.vetkd_mpk.clone(),
             bundles,
         );
+        c.presig_holders = holders;
         c.next_bundle_id = next_bid;
         c
     }
@@ -3480,11 +3483,21 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &e);
                 return;
             }
+            // Gateway sessions occupy bit 63 (`GATEWAY_VETKD_SESSION_NAMESPACE`); bits 56..=62 are
+            // reserved for retry attempts (`VETKD_RETRY_SHIFT`), so base IDs stay in `1..2^56`.
+            if st.next_vetkd_session == 0 || st.next_vetkd_session >= VETKD_BASE_SESSION_LIMIT {
+                send_acme_problem(
+                    &mut stream,
+                    &mut st,
+                    500,
+                    "urn:ietf:params:acme:error:serverInternal",
+                    "VETKD_SESSION_SPACE_EXHAUSTED: gateway vetKD session counter overlaps retry/namespace bits",
+                );
+                return;
+            }
             *st.inflight_vetkd_gas.entry(billed_account).or_insert(0) += GAS_COST_PQ_VETKD;
-            // Gateway sessions live in the upper half of the u64 space; on-chain call IDs in the
-            // lower half, so replicas' session tombstones never collide across origins.
-            let sid = GATEWAY_VETKD_SESSION_NAMESPACE | (st.next_vetkd_session & !GATEWAY_VETKD_SESSION_NAMESPACE);
-            st.next_vetkd_session = st.next_vetkd_session.saturating_add(1);
+            let sid = GATEWAY_VETKD_SESSION_NAMESPACE | st.next_vetkd_session;
+            st.next_vetkd_session += 1;
             (acct, billed_account, sid, scope, bound_id, vreq)
         };
         let (acct, billed_account, session_id, enforced_scope, enforced_identity, vreq) = parsed;
@@ -3495,14 +3508,17 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             released: false,
         };
 
-        let signer_set: Vec<NodeId> = (1..=9).collect();
         // Replica RPCs run WITHOUT the gateway lock (session id + Gas reservation already held).
-        let cluster = Arc::clone(&shared_state.lock().unwrap().chain.p2p_cluster);
-        let agg_res = cluster.request_vetkd_aggregated_share(
+        // A live quorum is chosen per attempt; unreachable replicas are replaced.
+        let (cluster, threshold) = {
+            let st = shared_state.lock().unwrap();
+            (Arc::clone(&st.chain.p2p_cluster), st.chain.vetkd_mpk.threshold)
+        };
+        let agg_res = cluster.derive_vetkd_with_live_quorum(
             session_id,
             &enforced_scope,
             &enforced_identity,
-            &signer_set,
+            threshold,
             &vreq.ciphertext,
             &vreq.transport_public_key,
         );
@@ -4366,7 +4382,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 expected_ka: String,
                 target_addr: String,
                 allow_loopback: bool,
-                threshold: usize,
+                attestor_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
             },
             Dns01 {
                 order_id: String,
@@ -4375,7 +4391,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 token: String,
                 resolver_addr: String,
                 expected_txt: String,
-                threshold: usize,
+                attestor_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
             },
         }
 
@@ -4431,7 +4447,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             let expected_account = acct.account_id;
             let expected_thumbprint = acct.thumbprint.clone();
             let ka = format!("{}.{}", authz.token, acct.thumbprint);
-            let threshold = st.chain.ica_transcript.threshold;
+            let attestor_pks = st.chain.dacme_attestor_pks.clone();
             let task = if ctype == "dns-01" {
                 let Some(resolver_addr) = st.config.dns_resolver.clone() else {
                     send_acme_problem(
@@ -4451,7 +4467,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     token: authz.token,
                     resolver_addr,
                     expected_txt,
-                    threshold,
+                    attestor_pks,
                 }
             } else {
                 let p_json: Value = serde_json::from_slice(&payload).unwrap_or_else(|_| json!({}));
@@ -4494,7 +4510,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                     expected_ka: ka,
                     target_addr,
                     allow_loopback,
-                    threshold,
+                    attestor_pks,
                 }
             };
             if let Some(az) = st.authzs.get_mut(&aid) {
@@ -4515,7 +4531,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             }
         };
 
-        let (order_id, authz_id, domain, token, ctype_str, threshold, attestations) = match task {
+        let (order_id, authz_id, domain, token, ctype_str, attestor_pks, attestations) = match task {
             ChallengeTask::Http01 {
                 order_id,
                 authz_id,
@@ -4524,13 +4540,14 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 expected_ka,
                 target_addr,
                 allow_loopback,
-                threshold,
+                attestor_pks,
             } => {
-                // Network-bound (13 validators fetch an attacker-controlled URL): run it WITHOUT
+                // Network-bound (attestors fetch an attacker-controlled URL): run it WITHOUT
                 // holding the gateway lock so one slow target can not stall every request.
                 let cluster = Arc::clone(&shared_state.lock().unwrap().chain.p2p_cluster);
                 let atts = caa_check(&domain).map(|_| {
-                    cluster.broadcast_verify_http01_mode(
+                    cluster.broadcast_verify_http01_for(
+                        &attestor_pks,
                         &order_id,
                         &domain,
                         &target_addr,
@@ -4539,7 +4556,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                         allow_loopback,
                     )
                 });
-                (order_id, authz_id, domain, token, "http-01", threshold, atts)
+                (order_id, authz_id, domain, token, "http-01", attestor_pks, atts)
             }
             ChallengeTask::Dns01 {
                 order_id,
@@ -4548,13 +4565,19 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 token,
                 resolver_addr,
                 expected_txt,
-                threshold,
+                attestor_pks,
             } => {
                 let cluster = Arc::clone(&shared_state.lock().unwrap().chain.p2p_cluster);
                 let atts = caa_check(&domain).map(|_| {
-                    cluster.broadcast_verify_dns01(&order_id, &domain, &resolver_addr, &expected_txt)
+                    cluster.broadcast_verify_dns01_for(
+                        &attestor_pks,
+                        &order_id,
+                        &domain,
+                        &resolver_addr,
+                        &expected_txt,
+                    )
                 });
-                (order_id, authz_id, domain, token, "dns-01", threshold, atts)
+                (order_id, authz_id, domain, token, "dns-01", attestor_pks, atts)
             }
         };
 
@@ -4597,10 +4620,24 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             );
             return;
         }
-        let (attestations, caa_error) = match attestations {
+        let (raw_attestations, caa_error) = match attestations {
             Ok(a) => (a, None),
             Err(e) => (Vec::new(), Some(e)),
         };
+        // Re-check against the CURRENT `dacme_attestor_pks` & `dacme_quorum()` after re-acquiring
+        // the lock so an empty set always fails closed and removed/rotated attestors never count.
+        let threshold = st.chain.dacme_quorum();
+        let mut seen_attestors = BTreeSet::new();
+        let attestations: Vec<SignedNodeAcmeAttestation> = raw_attestations
+            .into_iter()
+            .filter(|a| {
+                st.chain
+                    .dacme_attestor_pks
+                    .get(&a.node_id)
+                    .is_some_and(|cur_pk| attestor_pks.get(&a.node_id) == Some(cur_pk))
+                    && seen_attestors.insert(a.node_id)
+            })
+            .collect();
         if caa_error.is_some() || attestations.len() < threshold {
             if let Some(az) = st.authzs.get_mut(&authz_id) {
                 az.status = "invalid".into();
@@ -4624,7 +4661,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 403,
                 "urn:ietf:params:acme:error:unauthorized",
                 &format!(
-                    "dACME {} consensus failed for '{}': only {}/{} nodes verified",
+                    "dACME {} consensus failed for '{}': only {}/{} attestors verified",
                     ctype_str,
                     domain,
                     attestations.len(),
@@ -4849,10 +4886,11 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             common_name: cn,
         };
 
-        // Require overlapping validator quorum across ALL order DNS SANs
+        // Every order SAN must hold its own dACME attestor quorum (re-checked here as defence in
+        // depth; challenge validation only marks an authz valid once the quorum is reached).
         let caa_enforced = st.caa_resolver().is_some();
         let now_unix = unix_now_secs();
-        let mut common_nodes: Option<BTreeSet<NodeId>> = None;
+        let quorum = st.chain.dacme_quorum();
         for aid in &order.authz_ids {
             let az = &st.authzs[aid];
             if az.status != "valid" {
@@ -4868,25 +4906,27 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:caa", &detail);
                 return;
             }
-            let set: BTreeSet<NodeId> = az.attestations.iter().map(|a| a.node_id).collect();
-            common_nodes = Some(match common_nodes {
-                None => set,
-                Some(prev) => prev.intersection(&set).copied().collect(),
-            });
+            let attestors: BTreeSet<NodeId> = az
+                .attestations
+                .iter()
+                .map(|a| a.node_id)
+                .filter(|id| st.chain.dacme_attestor_pks.contains_key(id))
+                .collect();
+            if attestors.len() < quorum {
+                let detail = format!(
+                    "authorization for '{}' holds only {}/{} dACME attestor confirmations",
+                    az.domain,
+                    attestors.len(),
+                    quorum
+                );
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &detail);
+                return;
+            }
         }
-        let overlap = common_nodes.unwrap_or_default();
-        let threshold = st.chain.ica_transcript.threshold;
-        if overlap.len() < threshold {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                403,
-                "urn:ietf:params:acme:error:unauthorized",
-                "insufficient overlapping dACME validator quorum across all order SANs",
-            );
-            return;
-        }
-        let signer_set: Vec<NodeId> = overlap.into_iter().take(threshold).collect();
+        // Attestors corroborate domain control; the ICA committee signs, chosen independently of
+        // which attestors answered (as for CRLs and MTC certificates). This is the preferred
+        // quorum: `p2p_threshold_sign` swaps unreachable members for live replicas.
+        let signer_set: Vec<NodeId> = (1..=st.chain.ica_transcript.threshold as u32).collect();
 
         // Ordering (all-or-nothing): build the TBS against a STAGED SMT-CT at the explicit
         // target height -> read-only fee preflight -> threshold-sign -> only then commit the SMT

@@ -230,8 +230,9 @@ pub struct IssuedPkiCertificate {
 /// Width (number of parallel nonce slots) of every pre-signature bundle.
 pub const PRESIG_BUNDLE_WIDTH: usize = 18;
 /// Upper bound on pre-signature bundles consumed by ONE signing request before giving up.
-/// With `B = 18` slots the per-bundle all-reject probability is `~1.4%`, so exhausting 32
-/// bundles (`~10^-59`) only happens under a fault/attack — never loop forever while holding locks.
+/// With `B = 18` slots the per-bundle all-reject probability is `~2%` (`ML-DSA-65` needs `~5.1`
+/// attempts per signature), so exhausting 32 bundles (`~10^-55`) only happens under a
+/// fault/attack — never loop forever while holding locks.
 pub const MAX_THRESHOLD_SIGN_ATTEMPTS: usize = 32;
 
 /// In-process trusted-dealer threshold CA committee (devnet Root CA and simulations).

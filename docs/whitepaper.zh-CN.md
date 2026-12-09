@@ -148,13 +148,14 @@ QTN 在核心信任平面彻底淘汰对大整数分解、椭圆曲线离散对�
 
 ### 4.1 门限 `ML-DSA-65`（零修改兼容 NIST FIPS 204）
 
-在多项式环 $R_q = \mathbb{Z}_q[X]/(X^{256}+1)$（$q = 8{,}380{,}417$）上，分布式 `ML-DSA-65` 必须在执行拒绝采样（校验 $z = y + c \cdot s_1$ 无穷范数与低位进位提示 Hint）时保证中止轮次不泄露私钥分片相关性。QTN 设计了五重硬化机制：
+在多项式环 $R_q = \mathbb{Z}_q[X]/(X^{256}+1)$（$q = 8{,}380{,}417$）上，分布式 `ML-DSA-65` 必须在执行拒绝采样（校验 $z = y + c \cdot s_1$ 无穷范数与低位进位提示 Hint）时保证中止轮次不泄露私钥分片相关性。QTN 设计了六重硬化机制：
 
 1. **$f+1$ 独立均匀源模 9 求和分片**：由至少 $f+1$ 个参与方（`9-of-13` 为 5 个，`11-of-16` 为 6 个）采样均匀 $\mathcal{U}[-4, 4]$ 多项式并模 9 求和，精确恢复标准 FIPS 204 秘密分布。
 2. **满秩 $6 \times 6$ Pedersen 承诺盲化**：预处理盲化矩阵满足可证明可逆满秩条件（$\ker(B^\top) = \{0\}$），消除左核代数消元泄露。
 3. **严格截断仅导出高位 $w_1 = \mathsf{HighBits}(Ay)$**：预处理边界绝不输出原始未截断向量 $w$ 或低位残差 $w_0$，封堵格基舍入侧信道。
 4. **对冲随机源（Hedged Nonces）、即时清零（`zeroize`）与单槽追责**：任一被拒绝采样的候选槽位在内存中即刻 `zeroize` 擦除；若检测到拜占庭恶意分片，仅需开启争议单槽的一次性掩码即可定位作恶节点，绝不暴露长期 PRF 种子。
 5. **每副本独立 `fsync` 预写式墓碑日志（`wal/replica-*.wal`）**：副本在释放任何部分签名分片前必须将单调递增的 `bundle_id` 墓碑物理 `fsync` 落盘，彻底阻断进程崩溃或快照回滚引发的随机数重用（Nonce Reuse）。
+6. **独立验签放行与存活副本选人**：聚合出的签名必须先通过独立的 FIPS 204 实现（`fips204` crate）按委员会公钥验签，才能对外发布；运算、Hint 或编码出错（包括故障注入）产生的签名会被扣下，不会流出。签名人从持有该预签名包且当前可达的副本中选取；某一轮遇到不可达副本时，换一个新的预签名包、换上存活副本重试，绝不把用过的包发给另一组签名人。
 
 ### 4.2 `43-of-64` 两轮快速格基 BFT 终局平面
 
@@ -246,7 +247,7 @@ $$\mathsf{AccountId} = \mathsf{SHA3\text{-}256}\big(\texttt{"QTN-ACCOUNT-ID|"} \
 QTN 原生暴露完整的 **RFC 8555（ACME v2）** 与 **RFC 9773（ARI）** 网关（共 14 条 ACME 路由），现有主流 ACME 客户端（如 Certbot、Caddy、Traefik、Lego 及 Kubernetes `cert-manager`）无需修改协议流即可直接申请后量子证书：
 
 - **四种精细化证书 Profile**：Track A 提供纯 `serverAuth` 的 `tls-server`（90 天）与 `shortlived`（7 天短期 + 动态 ARI）；Track B 提供纯 `clientAuth` 的 `tls-client` 与支持 SPIFFE / URI SAN 的双向认证 `mtls`。
-- **多节点并发挑战与 MPIC 演进**：网关先执行带 CNAME 链追踪的 RFC 8659 `CAA` 授权核验与私网 IP SSRF 阻断，再由 dACME 副本并发校验 `HTTP-01` 或纯 Rust RFC 1035 `DNS-01`（支持 `*.example.com` 通配符域名），要求所有目标 DNS SAN 均取得跨节点的法定重叠多数签名见证（`DACME_QUORUM_REQUIRED`），并在主网阶段扩展为跨自治系统（Multi-ASN）的多视角交叉核验（MPIC）。
+- **多节点并发挑战与 MPIC 演进**：网关先执行带 CNAME 链追踪的 RFC 8659 `CAA` 授权核验与私网 IP SSRF 阻断，再由 dACME 证明者并发校验 `HTTP-01` 或纯 Rust RFC 1035 `DNS-01`（支持 `*.example.com` 通配符域名）。每个目标 DNS SAN 都须各自取得不同证明者的 BFT 法定数见证（`dacme_quorum()` = `n − ⌊(n − 1)/3⌋`，devnet 为 13 个证明者中的 9 个；不足则返回 `DACME_QUORUM_REQUIRED`），该法定数独立于 `9-of-13` ICA 签名委员会，签名组也不从证明者中选取。devnet 上由副本守护进程兼任证明者，同一主机、同一解析器；主网将改由 L1 验证者以跨自治系统（Multi-ASN）的多视角交叉核验（MPIC）出具证明。
 
 ### 7.2 链上主权身份注册表与 `PQ-ICCSA` 跨网智能体凭证
 
@@ -376,11 +377,11 @@ $$P_{\text{stock}} = \begin{cases} 0 & \text{若 } \mathsf{TotalGas} \le 24 C_{\
 
 `qtn v0.5.0` 是面向协议联调与集成验证的**单机持久化本地测试网原型**，在上线主网前必须逐项跨越以下安全门控：
 
-1. **进程内可信发牌方（Trusted Dealer）→ 抗恶意无发牌方交互式 MPC DKG**：`v0.5.0` 在单一网关进程内执行分片生成与预处理协调（`11-of-16` / `9-of-13` 拆分目前仅防御副本失陷，无法防御网关进程自身被攻破，且盲化承诺对恶意发牌方无绑定性）；主网必须落地带可识别中止（Identifiable Abort）的抗恶意分布式 MPC DKG 与份额刷新。
+1. **进程内可信发牌方（Trusted Dealer）→ 抗恶意无发牌方交互式 MPC DKG**：`v0.5.0` 在单一网关进程内执行分片生成与预处理协调（`11-of-16` / `9-of-13` 拆分目前仅防御副本失陷，无法防御网关进程自身被攻破，且基于公开可逆方阵 `B` 的盲化承诺对恶意发牌方或恶意副本均无绑定性）；主网必须落地带可识别中止（Identifiable Abort）的抗恶意分布式 MPC DKG 与份额刷新。
 2. **单机进程内共识与明文回环传输 → 多机 BFT 共识与后量子加密传输**：当前 64 验证者快速平面与 13 副本运行在同一宿主机（`127.0.0.1` 上为带 `COSE_Sign1` 鉴权的明文 CBOR）；主网需集成 Malachite / CometBFT 独立验证者进程并启用 `X25519MLKEM768` mTLS 1.3 加密传输。
 3. **运维方授权 `SystemOp` → 全量去中心化多签/用户签名交易**：当前网关侧生成的 `SystemOp` 由网关运维方授权封入区块（水龙头与欢迎赠送默认关闭，仅 `--dev` 开启），且内存仅保留最近 `128` 个完整区块体；主网须消除运维方特权铸币并配套持久化区块归档导出层。
-4. **单解析器域名校验 → 多自治系统（Multi-ASN）MPIC 交叉核验**：当前 `HTTP-01`、`DNS-01` 与 `CAA` 经单一网络视角发起查询；主网须满足 CA/B Forum 多网络视角交叉核验（MPIC）及 `TLS-ALPN-01` 支持。
-5. **格密码形式化证明与外部审计**：两轮快速格签名为单 Nonce 结构（对 ROS/Wagner 类并发攻击的形式化归约尚未证明，协议中通过严格串行化高度/视图槽位规避并发暴露）；`PQ-vetKD` 当前为松弛验证界（`2^20`）的密文绑定实验性构造（单密钥限 `2^20` 次派生），Phase 2 将升级至 **MP12 格陷门高斯采样（`Amber / BCHK+`，IACR ePrint 2026/021）** 并接受独立密码学审计。
+4. **单解析器域名校验 → 多自治系统（Multi-ASN）MPIC 交叉核验**：当前 `HTTP-01`、`DNS-01` 与 `CAA` 经单一网络视角发起查询，并由 devnet 副本守护进程临时充当证明者；主网须由 L1 验证者满足 CA/B Forum 多网络视角交叉核验（MPIC），并支持 `TLS-ALPN-01`。
+5. **格密码形式化证明与外部审计**：两轮快速格签名为单 Nonce 结构（对 ROS/Wagner 类并发攻击的形式化归约尚未证明，协议中通过严格串行化高度/视图槽位规避并发暴露）；`PQ-vetKD` 当前为实验性密文绑定构造，其松弛 `2^20` ZK 证明无法在零掩码证明或离线挑战碰撞下紧约束 `||(r, e_1)||_∞`（每副本 `2^20` 次派生上限仅为运维限制而非安全证明），Phase 2 将升级至 **MP12 格陷门高斯采样（`Amber / BCHK+`，IACR ePrint 2026/021）** 并接受独立密码学审计。
 6. **Track A 认证 HSM、稠密 PLANTS MTC 与浏览器合规审计**：当前 Track A 运行于软件原型（`fips_140_3_l3_hsm_attested = false`）与稀疏默克尔树；正式申请浏览器入根前须切换至认证 **FIPS 140-3 Level 3 HSM**、IETF PLANTS 追加稠密默克尔树格式及独立 WebTrust / ETSI 年度审计，并补齐浏览器原生 WebAuthn 断言验签与守护人时间锁多签恢复交易。
 
 ---
@@ -391,7 +392,7 @@ QTN 拒绝以营销日历倒推安全发布，严格按**可公开复核的安�
 
 | 演进阶段 | 核心工程范围 | 准出安全门控（Mandatory Exit Gate） |
 | :--- | :--- | :--- |
-| **Phase 0：V7 确定性单机原型**<br>*（当前已交付 — `qtn v0.5.0`）* | 开源 `qtn-core` 与 `qtn-cli`、39 路由 HTTP/CBOR/COSE 网关、统一 16B `AccountId`、门限 `ML-DSA-65`、`43-of-64` 快速格终局、实验性 `PQ-vetKD`、动态 ARI、双层 CRL、可重放 V7 状态根与纯整数 E-RoT 经济内核 | 48 项 release 工作区测试、OpenSSL 4.1+ 独立 X.509v3/CRL 核验与含冷重启的 16 阶段实机 ACME E2E 全绿通过 |
+| **Phase 0：V7 确定性单机原型**<br>*（当前已交付 — `qtn v0.5.0`）* | 开源 `qtn-core` 与 `qtn-cli`、39 路由 HTTP/CBOR/COSE 网关、统一 16B `AccountId`、门限 `ML-DSA-65`、`43-of-64` 快速格终局、实验性 `PQ-vetKD`、动态 ARI、双层 CRL、可重放 V7 状态根与纯整数 E-RoT 经济内核 | 119 项 release 工作区测试、OpenSSL 4.1+ 独立 X.509v3/CRL 核验与含冷重启的 16 阶段实机 ACME E2E 全绿通过 |
 | **Phase 1：多机激励测试网与无发牌方 MPC**<br>*（Multi-Host Incentivized Testnet）* | Malachite / CometBFT 跨机 BFT 网络 + `X25519MLKEM768` mTLS、带可识别中止的抗恶意无发牌方 MPC DKG、多 ASN 视角 MPIC 域名校验网络、持久化全历史区块归档及首轮独立密码学审计 | 跨云独立验证者与门限签名集群经混沌故障注入持续零分叉运行，全部严重/高危密码审计发现项闭环修复 |
 | **Phase 2：Track B 主权主网上线与 MP12 `PQ-vetKD`**<br>*（Track B Sovereign Mainnet）* | QTN 主网创世启动（`100M QTN` + `5M INSURANCE_POOL` 首日种子）；Track B 正式投产服务 `PQ-ICCSA` AI 智能体、`dMsg 端密` 加密工作台与多云零信任 `mTLS`；上线 MP12 陷门可重用身份密钥 `PQ-vetKD` 与多语言轻客户端 SDK | 无发牌方创世仪式公开可复核存证发布，链上双层汇率控制器、L2 节点准入与五池奖励结算稳定运行 |
 | **Phase 3：Track A HSM 硬件仪式与公共根库准入**<br>*（Public WebPKI & `CQRP` Inclusion）* | `QuantumTrust Authority` 在经认证的跨司法辖区 FIPS 140-3 Level 3 HSM 集群上执行见证仪式，上线 IETF PLANTS 稠密 MTC 编码，完成 WebTrust / ETSI 年度审计并向 Chrome `CQRP`、Mozilla 与 Apple 提交根库申请 | 取得无保留意见 WebTrust / ETSI 审计报告，正式进入主流公共浏览器抗量子信任锚列表 |
