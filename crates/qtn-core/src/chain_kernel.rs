@@ -1962,6 +1962,18 @@ pub const MAX_PASSKEY_CREDENTIALS: usize = 16;
 /// Maximum `dACME` attestations accepted in one transaction payload.
 pub const MAX_DACME_ATTESTATIONS_PER_TX: usize = 64;
 
+/// BFT quorum of an `n`-member committee: `n - f` with `f = floor((n - 1) / 3)`, i.e. `2f + 1`
+/// when `n = 3f + 1` (`9` of `13`, `11` of `16`, `43` of `64`). Any two quorums share at least
+/// `f + 1` members, so at least one honest one, and a quorum stays reachable with `f` members
+/// offline. An empty committee yields `1`, so an unconfigured attestor set fails closed.
+pub const fn bft_quorum(n: usize) -> usize {
+    if n == 0 {
+        1
+    } else {
+        n - (n - 1) / 3
+    }
+}
+
 /// Structural credential validation: `cred_id` is `1..=128` visible ASCII bytes and the public
 /// key is canonically encoded for its COSE algorithm.
 pub fn validate_passkey_credential(cred: &PasskeyCredential) -> Result<(), String> {
@@ -2192,7 +2204,11 @@ pub struct QuantumTrustChain {
     pub used_dacme_attestations: BTreeMap<Hash256, u64>,
     pub smt_ct: SparseMerklePkiTree,
     pub fast_consensus: FastConsensusPlane,
-    /// L1 PoS multi-vantage dACME validator ML-DSA-65 identity public keys.
+    /// `dACME` attestor ML-DSA-65 identity keys. Attestors corroborate domain control under their
+    /// own quorum ([`Self::dacme_quorum`]) and never choose the signers: a role separate from the
+    /// ICA signing committee. Target: L1 validators corroborating from independent ASNs (MPIC).
+    /// Devnet: the 13 replica daemons double as attestors with their P2P node-auth keys, all on
+    /// one host behind one resolver.
     pub dacme_attestor_pks: BTreeMap<NodeId, [u8; PK_BYTES]>,
     /// Shared (`Arc`) so gateway handlers can run network-bound RPCs (challenge validation,
     /// vetKD) WITHOUT holding the global gateway lock. All methods take `&self`.
@@ -3215,6 +3231,13 @@ impl QuantumTrustChain {
         .0
     }
 
+    /// Distinct `dACME` attestors that must corroborate each DNS name before it counts as
+    /// validated: the [`bft_quorum`] of [`Self::dacme_attestor_pks`] (`9` of the `13` devnet
+    /// attestors). Deliberately independent of the ICA signing threshold.
+    pub fn dacme_quorum(&self) -> usize {
+        bft_quorum(self.dacme_attestor_pks.len())
+    }
+
     /// Read-only affordability check for a gateway operation (`payer` prepaid `Gas`, or an EAB
     /// sponsor's `Gas` + on-demand `QTN -> Gas` burn capacity). Run it BEFORE asking replicas to do
     /// expensive work so unfunded callers can not consume threshold resources for free.
@@ -4100,7 +4123,7 @@ impl QuantumTrustChain {
             }
 
             // Pre-validate contract / business invariants before debiting energy/QTN
-            let mut validated_x509_quorum: Vec<NodeId> = Vec::new();
+            let mut x509_signer_quorum: Vec<NodeId> = Vec::new();
             match &tx.payload {
                 SystemPrimitivePayload::CallAppVaultDerive {
                     identity_suffix,
@@ -4385,7 +4408,9 @@ impl QuantumTrustChain {
                         .map_err(|_| "malformed subject ML-DSA-65 PK")?;
                     let spki_sha256: Hash256 =
                         <Sha256 as sha2::Digest>::digest(encode_spki_ml_dsa_65(subject_pk)).into();
-                    let mut common_set: Option<BTreeSet<NodeId>> = None;
+                    // Each SAN needs its own attestor quorum. Attestors only corroborate domain
+                    // control; they do not become the signers.
+                    let quorum = self.dacme_quorum();
                     let mut norm_sans = Vec::with_capacity(dns_sans.len());
                     let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
                     for raw_dom in dns_sans {
@@ -4401,35 +4426,26 @@ impl QuantumTrustChain {
                             new_height,
                             dacme_attestations,
                         );
-                        if valid_ids.len() < self.ica_transcript.threshold {
+                        if valid_ids.len() < quorum {
                             return Err(format!(
-                                "DACME_QUORUM_REQUIRED: domain '{}' has only {}/{} fresh account-bound signed validator attestations",
+                                "DACME_QUORUM_REQUIRED: domain '{}' has only {}/{} fresh account-bound attestations from distinct dACME attestors",
                                 dom,
                                 valid_ids.len(),
-                                self.ica_transcript.threshold
+                                quorum
                             ));
                         }
                         consumed_for_tx.extend(used_pairs);
-                        common_set = Some(match common_set {
-                            None => valid_ids,
-                            Some(prev) => prev.intersection(&valid_ids).copied().collect(),
-                        });
                         norm_sans.push(dom);
                     }
                     if !common_name.is_empty() && !norm_sans.contains(&common_name.to_lowercase()) {
                         return Err("subject CN must match an authorized DNS SAN".into());
                     }
-                    let overlap = common_set.unwrap_or_default();
-                    if overlap.len() < self.ica_transcript.threshold {
-                        return Err("DACME_QUORUM_REQUIRED: insufficient overlapping validator set".into());
-                    }
                     for (d, exp) in consumed_for_tx {
                         staged_used_dacme.insert(d, exp);
                     }
-                    validated_x509_quorum = overlap
-                        .into_iter()
-                        .take(self.ica_transcript.threshold)
-                        .collect();
+                    // The ICA committee signs, chosen independently of which attestors answered
+                    // (as for CRLs and MTC certificates).
+                    x509_signer_quorum = (1..=self.ica_transcript.threshold as u32).collect();
                 }
                 SystemPrimitivePayload::TransferQtn { to, .. } => {
                     if to.is_system_reserved() {
@@ -4457,7 +4473,7 @@ impl QuantumTrustChain {
                             MAX_DACME_ATTESTATIONS_PER_TX
                         ));
                     }
-                    let threshold = self.ica_transcript.threshold;
+                    let quorum = self.dacme_quorum();
                     let mut consumed_for_tx: Vec<(Hash256, u64)> = Vec::new();
                     authorize_identity_claim(&staged_identities, identity_uri, tx.sender, |host| {
                         let (ids, used_pairs) = self.collect_valid_dacme_attestations(
@@ -4468,14 +4484,14 @@ impl QuantumTrustChain {
                             new_height,
                             dacme_attestations,
                         );
-                        if ids.len() >= threshold {
+                        if ids.len() >= quorum {
                             consumed_for_tx.extend(used_pairs);
                             Ok(())
                         } else {
                             Err(format!(
-                                "DACME_QUORUM_REQUIRED: {}/{} fresh account-bound signed validator attestations",
+                                "DACME_QUORUM_REQUIRED: {}/{} fresh account-bound attestations from distinct dACME attestors",
                                 ids.len(),
-                                threshold
+                                quorum
                             ))
                         }
                     })?;
@@ -4965,7 +4981,7 @@ impl QuantumTrustChain {
                         call_id,
                         enqueued_height: new_height,
                         caller_account: tx.sender,
-                        signer_quorum: validated_x509_quorum,
+                        signer_quorum: x509_signer_quorum,
                         serial_be: ByteBuf::from(serial_be),
                         tbs_der: ByteBuf::from(tbs_der),
                         paid_gas: gas_cost,

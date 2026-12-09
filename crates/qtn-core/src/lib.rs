@@ -156,6 +156,102 @@ mod tests {
         (chain, sks)
     }
 
+    /// dACME attestors corroborate domain control under their OWN quorum and never pick the
+    /// signers: shrinking the attestor set to 7 lowers the per-SAN quorum to 5 while the 9-of-13
+    /// ICA committee still signs, and two SANs no longer need a common attestor subset.
+    #[test]
+    fn test_dacme_attestor_quorum_is_independent_of_the_ica_signing_committee() {
+        use crate::chain_kernel::{bft_quorum, QueuedThresholdSyscall};
+
+        // `n - floor((n - 1) / 3)`: `2f + 1` for `n = 3f + 1`; an empty set fails closed.
+        for (n, q) in [(0, 1), (1, 1), (3, 3), (4, 3), (7, 5), (13, 9), (14, 10), (16, 11), (64, 43)] {
+            assert_eq!(bft_quorum(n), q, "bft_quorum({n})");
+            if n > 0 {
+                let f = (n - 1) / 3;
+                assert!(2 * q >= n + f + 1, "n = {n}: two quorums must share f + 1 members");
+                assert!(q + f <= n, "n = {n}: a quorum must survive f silent members");
+            }
+        }
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0xDAC3_0001);
+        let (mut chain, attestor_sks) = boot_test_sovereign_chain();
+        assert_eq!((chain.dacme_quorum(), chain.ica_transcript.threshold), (9, 9));
+        chain.dacme_attestor_pks.retain(|id, _| *id <= 7);
+        assert_eq!((chain.dacme_quorum(), chain.ica_transcript.threshold), (5, 9));
+
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "a1", 0);
+        chain
+            .faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000)
+            .unwrap();
+        let (sub_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let sub_pk_b = sub_pk.into_bytes();
+        let spki_h: [u8; 32] = Sha256::digest(encode_spki_ml_dsa_65(&sub_pk_b)).into();
+        let at = chain.height;
+        let attest = |domain: &str, ids: &[u32], tag: u64| -> Vec<DAcmeReplicaAttestation> {
+            ids.iter()
+                .map(|&id| {
+                    DAcmeReplicaAttestation::sign_bound(
+                        id,
+                        domain.into(),
+                        true,
+                        true,
+                        spki_h,
+                        alice,
+                        at,
+                        at + 100,
+                        tag * 100 + u64::from(id),
+                        &attestor_sks[&id],
+                    )
+                })
+                .collect()
+        };
+        let request = |atts: Vec<DAcmeReplicaAttestation>| {
+            sign_passkey_tx(
+                alice,
+                "a1",
+                1,
+                SystemPrimitivePayload::RequestThresholdX509Cert {
+                    common_name: "a.dmsg.net".into(),
+                    dns_sans: vec!["a.dmsg.net".into(), "b.dmsg.net".into()],
+                    subject_pk: sub_pk_b.into(),
+                    dacme_attestations: atts,
+                    shortlived: false,
+                },
+                Some(&alice_sk),
+                None,
+            )
+        };
+
+        // 4 member attestors for one SAN fall short of 5; ex-attestors 8 and 9 do not count.
+        let mut short = attest("a.dmsg.net", &[1, 2, 3, 4, 8, 9], 1);
+        short.extend(attest("b.dmsg.net", &[3, 4, 5, 6, 7], 2));
+        let err = chain
+            .produce_and_finalize_block(proposer, vec![request(short)])
+            .unwrap_err();
+        assert!(err.contains("DACME_QUORUM_REQUIRED") && err.contains("4/5"), "{err}");
+
+        // 5 attestors per SAN suffice although only {3, 4, 5} vouched for both SANs, and the
+        // queued signing quorum is the ICA committee's own, not a subset of the attestors.
+        let mut ok = attest("a.dmsg.net", &[1, 2, 3, 4, 5], 3);
+        ok.extend(attest("b.dmsg.net", &[3, 4, 5, 6, 7], 4));
+        chain.produce_and_finalize_block(proposer, vec![request(ok)]).unwrap();
+        match chain.pending_syscalls.last() {
+            Some(QueuedThresholdSyscall::ThresholdX509Sign { signer_quorum, .. }) => {
+                assert_eq!(*signer_quorum, (1..=9).collect::<Vec<NodeId>>());
+            }
+            other => panic!("expected a queued ThresholdX509Sign, got {other:?}"),
+        }
+
+        // Stage 2: the 9-of-13 ICA replicas sign the certificate.
+        chain.produce_and_finalize_block(proposer, vec![]).unwrap();
+        assert!(chain.pending_syscalls.is_empty());
+        assert!(chain
+            .completed_receipts
+            .values()
+            .any(|r| matches!(r, ThresholdSyscallReceipt::X509CertificateIssued { .. })));
+    }
+
     #[test]
     fn test_9_of_13_threshold_mldsa65_full_rank_blinding_and_fips204() {
         let mut rng = ChaCha20Rng::seed_from_u64(20261206);

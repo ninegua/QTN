@@ -3495,9 +3495,12 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             released: false,
         };
 
-        let signer_set: Vec<NodeId> = (1..=9).collect();
         // Replica RPCs run WITHOUT the gateway lock (session id + Gas reservation already held).
-        let cluster = Arc::clone(&shared_state.lock().unwrap().chain.p2p_cluster);
+        let (cluster, signer_set) = {
+            let st = shared_state.lock().unwrap();
+            let signer_set: Vec<NodeId> = (1..=st.chain.vetkd_mpk.threshold as u32).collect();
+            (Arc::clone(&st.chain.p2p_cluster), signer_set)
+        };
         let agg_res = cluster.request_vetkd_aggregated_share(
             session_id,
             &enforced_scope,
@@ -4431,7 +4434,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             let expected_account = acct.account_id;
             let expected_thumbprint = acct.thumbprint.clone();
             let ka = format!("{}.{}", authz.token, acct.thumbprint);
-            let threshold = st.chain.ica_transcript.threshold;
+            let threshold = st.chain.dacme_quorum();
             let task = if ctype == "dns-01" {
                 let Some(resolver_addr) = st.config.dns_resolver.clone() else {
                     send_acme_problem(
@@ -4624,7 +4627,7 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 403,
                 "urn:ietf:params:acme:error:unauthorized",
                 &format!(
-                    "dACME {} consensus failed for '{}': only {}/{} nodes verified",
+                    "dACME {} consensus failed for '{}': only {}/{} attestors verified",
                     ctype_str,
                     domain,
                     attestations.len(),
@@ -4849,10 +4852,11 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             common_name: cn,
         };
 
-        // Require overlapping validator quorum across ALL order DNS SANs
+        // Every order SAN must hold its own dACME attestor quorum (re-checked here as defence in
+        // depth; challenge validation only marks an authz valid once the quorum is reached).
         let caa_enforced = st.caa_resolver().is_some();
         let now_unix = unix_now_secs();
-        let mut common_nodes: Option<BTreeSet<NodeId>> = None;
+        let quorum = st.chain.dacme_quorum();
         for aid in &order.authz_ids {
             let az = &st.authzs[aid];
             if az.status != "valid" {
@@ -4868,25 +4872,21 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
                 send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:caa", &detail);
                 return;
             }
-            let set: BTreeSet<NodeId> = az.attestations.iter().map(|a| a.node_id).collect();
-            common_nodes = Some(match common_nodes {
-                None => set,
-                Some(prev) => prev.intersection(&set).copied().collect(),
-            });
+            let attestors: BTreeSet<NodeId> = az.attestations.iter().map(|a| a.node_id).collect();
+            if attestors.len() < quorum {
+                let detail = format!(
+                    "authorization for '{}' holds only {}/{} dACME attestor confirmations",
+                    az.domain,
+                    attestors.len(),
+                    quorum
+                );
+                send_acme_problem(&mut stream, &mut st, 403, "urn:ietf:params:acme:error:unauthorized", &detail);
+                return;
+            }
         }
-        let overlap = common_nodes.unwrap_or_default();
-        let threshold = st.chain.ica_transcript.threshold;
-        if overlap.len() < threshold {
-            send_acme_problem(
-                &mut stream,
-                &mut st,
-                403,
-                "urn:ietf:params:acme:error:unauthorized",
-                "insufficient overlapping dACME validator quorum across all order SANs",
-            );
-            return;
-        }
-        let signer_set: Vec<NodeId> = overlap.into_iter().take(threshold).collect();
+        // Attestors corroborate domain control; the ICA committee signs, chosen independently of
+        // which attestors answered (as for CRLs and MTC certificates).
+        let signer_set: Vec<NodeId> = (1..=st.chain.ica_transcript.threshold as u32).collect();
 
         // Ordering (all-or-nothing): build the TBS against a STAGED SMT-CT at the explicit
         // target height -> read-only fee preflight -> threshold-sign -> only then commit the SMT

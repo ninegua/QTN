@@ -218,7 +218,7 @@ $$\text{外部真实付费流入（法币 / USDC} \rightarrow \text{QTN 买入�
 | **传输层机密性** | `127.0.0.1` 上已鉴权的 CBOR/`COSE_Sign1` | 跨主机 mTLS 1.3（`X25519MLKEM768`）/ Noise_PQ 加密通道 |
 | **持久化与防重放墓碑** | `--data-dir` 原子规范 CBOR 快照（`state.cbor`）+ 每副本 `fsync` 磁盘 WAL 墓碑日志（tombstone） | 持久化 KV/Merkle 数据库（RocksDB/MDBX）+ 独立 HSM 单调计数器 |
 | **MTC 树结构** | 256 层 SHA3-256 稀疏默克尔树 + 自动滚动窗口树头（JSON & CBOR） | IETF PLANTS 追加型稠密默克尔树 + TLS `TrustAnchorIdentifier` 传输编码 |
-| **dACME 域名核验** | 默认公网 DNS `HTTP-01`（私网 SSRF 屏蔽；回环模式仅限 `--dev`）+ 加固的 `dns-01`（泛域名、TC→TCP、CNAME）+ 经单一解析器的 RFC 8659 `CAA` | 多视点（多 ASN）DNS / HTTP / CAA 交叉核验与 `TLS-ALPN-01` |
+| **dACME 域名核验** | 默认公网 DNS `HTTP-01`（私网 SSRF 屏蔽；回环模式仅限 `--dev`）+ 加固的 `dns-01`（泛域名、TC→TCP、CNAME）+ 经单一解析器的 RFC 8659 `CAA`；副本守护进程兼任证明者，每个名称各自达到独立法定数（13 个中的 9 个），与 ICA 签名者分离 | 由分布在独立 ASN 的 L1 验证者出具证明：多视点 DNS / HTTP / CAA 交叉核验与 `TLS-ALPN-01` |
 | **区块重放与归档** | 基于内存中保留的完整区块（最近 128 个）的 `replay_block` | 持久化区块体归档、导出格式与独立重放节点 |
 | **网关系统操作** | 由运营方授权、写入区块的 `SystemOp`（水龙头 / 欢迎赠送仅限 devnet 且默认关闭） | 所有状态变更均为用户或验证者签名的交易；不再由运营方铸造 QTN |
 | **L2 签名者层级** | 在创世 / 测试中指定（尚无加入交易） | 带 HSM 证明的链上 L2 签名者注册 |
