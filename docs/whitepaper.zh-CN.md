@@ -148,13 +148,14 @@ QTN 在核心信任平面彻底淘汰对大整数分解、椭圆曲线离散对�
 
 ### 4.1 门限 `ML-DSA-65`（零修改兼容 NIST FIPS 204）
 
-在多项式环 $R_q = \mathbb{Z}_q[X]/(X^{256}+1)$（$q = 8{,}380{,}417$）上，分布式 `ML-DSA-65` 必须在执行拒绝采样（校验 $z = y + c \cdot s_1$ 无穷范数与低位进位提示 Hint）时保证中止轮次不泄露私钥分片相关性。QTN 设计了五重硬化机制：
+在多项式环 $R_q = \mathbb{Z}_q[X]/(X^{256}+1)$（$q = 8{,}380{,}417$）上，分布式 `ML-DSA-65` 必须在执行拒绝采样（校验 $z = y + c \cdot s_1$ 无穷范数与低位进位提示 Hint）时保证中止轮次不泄露私钥分片相关性。QTN 设计了六重硬化机制：
 
 1. **$f+1$ 独立均匀源模 9 求和分片**：由至少 $f+1$ 个参与方（`9-of-13` 为 5 个，`11-of-16` 为 6 个）采样均匀 $\mathcal{U}[-4, 4]$ 多项式并模 9 求和，精确恢复标准 FIPS 204 秘密分布。
 2. **满秩 $6 \times 6$ Pedersen 承诺盲化**：预处理盲化矩阵满足可证明可逆满秩条件（$\ker(B^\top) = \{0\}$），消除左核代数消元泄露。
 3. **严格截断仅导出高位 $w_1 = \mathsf{HighBits}(Ay)$**：预处理边界绝不输出原始未截断向量 $w$ 或低位残差 $w_0$，封堵格基舍入侧信道。
 4. **对冲随机源（Hedged Nonces）、即时清零（`zeroize`）与单槽追责**：任一被拒绝采样的候选槽位在内存中即刻 `zeroize` 擦除；若检测到拜占庭恶意分片，仅需开启争议单槽的一次性掩码即可定位作恶节点，绝不暴露长期 PRF 种子。
 5. **每副本独立 `fsync` 预写式墓碑日志（`wal/replica-*.wal`）**：副本在释放任何部分签名分片前必须将单调递增的 `bundle_id` 墓碑物理 `fsync` 落盘，彻底阻断进程崩溃或快照回滚引发的随机数重用（Nonce Reuse）。
+6. **独立验签放行与存活副本选人**：聚合出的签名必须先通过独立的 FIPS 204 实现（`fips204` crate）按委员会公钥验签，才能对外发布；运算、Hint 或编码出错（包括故障注入）产生的签名会被扣下，不会流出。签名人从持有该预签名包且当前可达的副本中选取；某一轮遇到不可达副本时，换一个新的预签名包、换上存活副本重试，绝不把用过的包发给另一组签名人。
 
 ### 4.2 `43-of-64` 两轮快速格基 BFT 终局平面
 
@@ -391,7 +392,7 @@ QTN 拒绝以营销日历倒推安全发布，严格按**可公开复核的安�
 
 | 演进阶段 | 核心工程范围 | 准出安全门控（Mandatory Exit Gate） |
 | :--- | :--- | :--- |
-| **Phase 0：V7 确定性单机原型**<br>*（当前已交付 — `qtn v0.5.0`）* | 开源 `qtn-core` 与 `qtn-cli`、39 路由 HTTP/CBOR/COSE 网关、统一 16B `AccountId`、门限 `ML-DSA-65`、`43-of-64` 快速格终局、实验性 `PQ-vetKD`、动态 ARI、双层 CRL、可重放 V7 状态根与纯整数 E-RoT 经济内核 | 106 项 release 工作区测试、OpenSSL 4.1+ 独立 X.509v3/CRL 核验与含冷重启的 16 阶段实机 ACME E2E 全绿通过 |
+| **Phase 0：V7 确定性单机原型**<br>*（当前已交付 — `qtn v0.5.0`）* | 开源 `qtn-core` 与 `qtn-cli`、39 路由 HTTP/CBOR/COSE 网关、统一 16B `AccountId`、门限 `ML-DSA-65`、`43-of-64` 快速格终局、实验性 `PQ-vetKD`、动态 ARI、双层 CRL、可重放 V7 状态根与纯整数 E-RoT 经济内核 | 110 项 release 工作区测试、OpenSSL 4.1+ 独立 X.509v3/CRL 核验与含冷重启的 16 阶段实机 ACME E2E 全绿通过 |
 | **Phase 1：多机激励测试网与无发牌方 MPC**<br>*（Multi-Host Incentivized Testnet）* | Malachite / CometBFT 跨机 BFT 网络 + `X25519MLKEM768` mTLS、带可识别中止的抗恶意无发牌方 MPC DKG、多 ASN 视角 MPIC 域名校验网络、持久化全历史区块归档及首轮独立密码学审计 | 跨云独立验证者与门限签名集群经混沌故障注入持续零分叉运行，全部严重/高危密码审计发现项闭环修复 |
 | **Phase 2：Track B 主权主网上线与 MP12 `PQ-vetKD`**<br>*（Track B Sovereign Mainnet）* | QTN 主网创世启动（`100M QTN` + `5M INSURANCE_POOL` 首日种子）；Track B 正式投产服务 `PQ-ICCSA` AI 智能体、`dMsg 端密` 加密工作台与多云零信任 `mTLS`；上线 MP12 陷门可重用身份密钥 `PQ-vetKD` 与多语言轻客户端 SDK | 无发牌方创世仪式公开可复核存证发布，链上双层汇率控制器、L2 节点准入与五池奖励结算稳定运行 |
 | **Phase 3：Track A HSM 硬件仪式与公共根库准入**<br>*（Public WebPKI & `CQRP` Inclusion）* | `QuantumTrust Authority` 在经认证的跨司法辖区 FIPS 140-3 Level 3 HSM 集群上执行见证仪式，上线 IETF PLANTS 稠密 MTC 编码，完成 WebTrust / ETSI 年度审计并向 Chrome `CQRP`、Mozilla 与 Apple 提交根库申请 | 取得无保留意见 WebTrust / ETSI 审计报告，正式进入主流公共浏览器抗量子信任锚列表 |

@@ -66,7 +66,10 @@ pub use crate::block::{
 use crate::block::{account_leaves, block_tx_digests, hash_digest_list, replay_mismatch};
 use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
-use crate::p2p_node::{is_safe_dns_name, NetworkedP2pCluster, GATEWAY_VETKD_SESSION_NAMESPACE};
+use crate::p2p_node::{
+    choose_live_signers, is_safe_dns_name, NetworkedP2pCluster, ReplicaRoundError,
+    GATEWAY_VETKD_SESSION_NAMESPACE,
+};
 use crate::pki_chain::{
     DAcmeReplicaAttestation, RootTrack, DEFAULT_PUBLIC_CRL_URL, DEFAULT_PUBLIC_ICA_URL,
 };
@@ -75,7 +78,7 @@ use crate::pq_vetkd::{
     PqVetKdCiphertext, PqVetKdMasterPublicKey,
 };
 use crate::ring::{os_seeded_rng, PK_BYTES, SIG_BYTES};
-use crate::shamir::NodeId;
+use crate::shamir::{validate_signer_set, NodeId};
 use crate::signer::{aggregate_bundle_and_finalize, ThresholdSignError};
 use crate::smt_ct::{
     cert_smt_key, CertLifecycleStatus, CtCertRecord, Hash256, SmtTreeSnapshot, SparseMerklePkiTree,
@@ -2220,6 +2223,9 @@ pub struct QuantumTrustChain {
     pub ica_cert_der: Vec<u8>,
     pub vetkd_mpk: PqVetKdMasterPublicKey,
     pub public_bundle_queue: VecDeque<PreSignatureBundlePublic>,
+    /// Replicas holding the nonce share of each queued bundle that did not reach every replica
+    /// (no entry: all replicas hold it). Runtime-only, like the queue: not persisted, not hashed.
+    pub presig_holders: BTreeMap<u64, BTreeSet<NodeId>>,
     /// Monotonic pre-signature bundle ID counter for automatic pool replenishment (never reuses WAL IDs).
     pub next_bundle_id: u64,
     /// Requests committed in finalized Block `h`, executed post-finality in Block `h + 1`!
@@ -2327,6 +2333,7 @@ impl QuantumTrustChain {
             ica_cert_der,
             vetkd_mpk,
             public_bundle_queue,
+            presig_holders: BTreeMap::new(),
             next_bundle_id: max_existing_bundle.saturating_add(1).max(1),
             pending_syscalls: Vec::new(),
             completed_receipts: BTreeMap::new(),
@@ -2826,6 +2833,10 @@ impl QuantumTrustChain {
     /// over authenticated CBOR / `COSE_Sign1` TCP RPC whenever available bundles drop below
     /// `min_available`. Guarantees continuous issuance without ever stalling after 15 certs!
     ///
+    /// Unreachable replicas do not block the refill: each bundle goes to every replica it can
+    /// reach (suspected ones only if needed) and is queued once at least `threshold` hold it; its
+    /// holders are recorded in [`Self::presig_holders`] so signer selection stays within them.
+    ///
     /// Trust boundary: this gateway process is the in-process nonce dealer. It samples every
     /// bundle's `y` and briefly holds all replicas' nonce shares, which together with any
     /// published signature reveal the ICA signing key (see
@@ -2853,9 +2864,40 @@ impl QuantumTrustChain {
                 },
                 &mut self.rng,
             );
+            // A replica that misses this bundle merely cannot sign with it. Shares that are not
+            // delivered are zeroized on drop.
+            let threshold = self.ica_transcript.threshold;
+            let suspects = self.p2p_cluster.suspected_replicas();
+            let mut holders = BTreeSet::new();
+            let mut deferred = Vec::new();
             for id in 1..=(self.ica_transcript.num_parties as u32) {
-                let secret_nonce = shares.remove(&id).unwrap();
-                self.p2p_cluster.provision_nonce_share(id, &secret_nonce)?;
+                let secret_nonce = shares
+                    .remove(&id)
+                    .ok_or("pre-signature nonce share missing for a replica")?;
+                if suspects.contains(&id) {
+                    deferred.push((id, secret_nonce));
+                } else if self.p2p_cluster.provision_nonce_share(id, &secret_nonce).is_ok() {
+                    holders.insert(id);
+                }
+            }
+            if holders.len() < threshold {
+                for (id, secret_nonce) in deferred {
+                    if self.p2p_cluster.provision_nonce_share(id, &secret_nonce).is_ok() {
+                        holders.insert(id);
+                    }
+                }
+            }
+            if holders.len() < threshold {
+                return Err(format!(
+                    "PRESIG_PROVISIONING_FAILED: bundle {} reached only {}/{} replicas (signing needs {})",
+                    bid,
+                    holders.len(),
+                    self.ica_transcript.num_parties,
+                    threshold
+                ));
+            }
+            if holders.len() < self.ica_transcript.num_parties {
+                self.presig_holders.insert(bid, holders);
             }
             self.public_bundle_queue.push_back(pub_b);
             generated += 1;
@@ -3301,30 +3343,61 @@ impl QuantumTrustChain {
 
     /// Threshold-signs `msg` (X.509 `TBSCertificate`/`TBSCertList`, RFC 9881 `ctx = b""`) over the
     /// authenticated P2P replica cluster. Shared by block execution and the ACME gateway:
+    /// - `preferred` is the requested quorum (exactly `threshold` cluster members). Each bundle is
+    ///   signed by live holders of that bundle, `preferred` members first: a replica that cannot
+    ///   be reached is suspected and replaced, and the round is retried with a FRESH bundle (the
+    ///   failed one is spent at every replica that answered; a bundle is never re-sent to a
+    ///   different signer set). The signature does not depend on which replicas sign,
     /// - pre-signature bundles are replenished on demand (fresh OS-entropy nonces),
-    /// - FIPS 204 rejection retries are bounded by [`MAX_P2P_SIGN_ATTEMPTS`],
+    /// - FIPS 204 rejection and unreachable-replica retries are bounded by [`MAX_P2P_SIGN_ATTEMPTS`],
     /// - a failed share-commitment check aborts immediately, listing the replicas whose shares
     ///   contradict their own commitments. Attribution is best effort (see
     ///   [`ThresholdSignError::MaliciousShareDetected`]): a compensated tamper is not attributed
     ///   and only surfaces as rejected bundles.
     pub fn p2p_threshold_sign(
         &mut self,
-        signer_set: &[NodeId],
+        preferred: &[NodeId],
         msg: &[u8],
     ) -> Result<([u8; SIG_BYTES], usize), String> {
+        let threshold = self.ica_transcript.threshold;
+        let members: BTreeSet<NodeId> = self.p2p_cluster.node_addrs.keys().copied().collect();
+        validate_signer_set(preferred, threshold)?;
+        if let Some(id) = preferred.iter().find(|id| !members.contains(id)) {
+            return Err(format!("missing node_id {} in cluster", id));
+        }
+        let mut last_unreachable: Vec<NodeId> = Vec::new();
         for _ in 0..MAX_P2P_SIGN_ATTEMPTS {
             self.ensure_presig_bundles(2, 4)?;
             let pub_b = self
                 .public_bundle_queue
                 .pop_front()
                 .ok_or("no pre-signature bundle available")?;
-            let shares = self
+            let holders = self
+                .presig_holders
+                .remove(&pub_b.bundle_id)
+                .unwrap_or_else(|| members.clone());
+            let suspects = self.p2p_cluster.suspected_replicas();
+            let Some(signer_set) = choose_live_signers(preferred, &holders, &suspects, threshold)
+            else {
+                continue; // fewer than `threshold` replicas hold this bundle: drop it unused
+            };
+            let shares = match self
                 .p2p_cluster
-                .request_threshold_shares(&pub_b, signer_set, msg)?;
+                .request_threshold_shares(&pub_b, &signer_set, msg)
+            {
+                Ok(shares) => shares,
+                // The bundle is spent at every replica that answered (WAL tombstone): retry with a
+                // fresh one. The unreachable replicas are now suspected and skipped.
+                Err(ReplicaRoundError::Unreachable(ids)) => {
+                    last_unreachable = ids;
+                    continue;
+                }
+                Err(ReplicaRoundError::Rejected(e)) => return Err(e),
+            };
             match aggregate_bundle_and_finalize(
                 &self.ica_transcript,
                 &pub_b,
-                signer_set,
+                &signer_set,
                 &shares,
                 None,
                 None,
@@ -3337,12 +3410,12 @@ impl QuantumTrustChain {
                     let openings = self.p2p_cluster.request_disputed_slot_masks(
                         pub_b.bundle_id,
                         disputed_slot,
-                        signer_set,
+                        &signer_set,
                     );
                     let audited = aggregate_bundle_and_finalize(
                         &self.ica_transcript,
                         &pub_b,
-                        signer_set,
+                        &signer_set,
                         &shares,
                         Some(&openings),
                         None,
@@ -3354,9 +3427,14 @@ impl QuantumTrustChain {
                 Err(e) => return Err(format!("threshold signing error: {:?}", e)),
             }
         }
+        let unreachable_note = if last_unreachable.is_empty() {
+            String::new()
+        } else {
+            format!(" (last unreachable replicas: {:?})", last_unreachable)
+        };
         Err(format!(
-            "THRESHOLD_SIGN_EXHAUSTED: no accepted slot after {} pre-signature bundles",
-            MAX_P2P_SIGN_ATTEMPTS
+            "THRESHOLD_SIGN_EXHAUSTED: no accepted slot after {} pre-signature bundles{}",
+            MAX_P2P_SIGN_ATTEMPTS, unreachable_note
         ))
     }
 
@@ -4444,7 +4522,8 @@ impl QuantumTrustChain {
                         staged_used_dacme.insert(d, exp);
                     }
                     // The ICA committee signs, chosen independently of which attestors answered
-                    // (as for CRLs and MTC certificates).
+                    // (as for CRLs and MTC certificates). This is the PREFERRED quorum: at
+                    // execution `p2p_threshold_sign` swaps unreachable members for live replicas.
                     x509_signer_quorum = (1..=self.ica_transcript.threshold as u32).collect();
                 }
                 SystemPrimitivePayload::TransferQtn { to, .. } => {
@@ -5007,7 +5086,6 @@ impl QuantumTrustChain {
         let ready_syscalls = std::mem::take(&mut self.pending_syscalls);
         let mut delivered_receipts = Vec::with_capacity(ready_syscalls.len());
         let mut block_gas_refunded = 0u64;
-        let default_vetkd_quorum: Vec<NodeId> = (1..=self.vetkd_mpk.threshold as u32).collect();
         // Replay: the threshold network is not re-queried; the recorded receipts (committed in
         // `receipts_root`) must answer exactly the queued calls, in order.
         let recorded_receipts = replay.map(|b| &b.delivered_receipts);
@@ -5092,11 +5170,11 @@ impl QuantumTrustChain {
                     ..
                 } => self
                     .p2p_cluster
-                    .request_vetkd_aggregated_share(
+                    .derive_vetkd_with_live_quorum(
                         *call_id,
                         enforced_scope,
                         identity,
-                        &default_vetkd_quorum,
+                        self.vetkd_mpk.threshold,
                         ciphertext,
                         tpk,
                     )

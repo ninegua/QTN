@@ -31,7 +31,7 @@ qtn/
 │   │       ├── fast_plane.rs  # 43-of-64 52-bit NTT lattice BFT finality & PQ-ICCSA
 │   │       ├── pq_vetkd.rs    # 9-of-13 ZK-bound threshold MLWE-KEM
 │   │       ├── smt_ct.rs / mtc_cqrp.rs / x509.rs / csr.rs / pki_chain.rs / time_util.rs
-│   │       ├── lib.rs         # Public module exports & integration test suite (106 workspace tests incl. per-module unit tests)
+│   │       ├── lib.rs         # Public module exports & integration test suite (110 workspace tests incl. per-module unit tests)
 │   │       └── main.rs        # Simulation exporter & `--serve` node entrypoint
 │   └── qtn-cli/               # Standalone zero-runtime-dependency CLI binary (`qtn-cli`)
 │       └── src/main.rs        # Uses only `qtn_core::*` public APIs
@@ -102,6 +102,7 @@ python3 -B scripts/verify_openssl.py
 5. **Security & zero-dependency discipline**:
    - Zeroize secret keys, nonces, rejected signing slots, and loaded genesis seeds on drop (`zeroize`).
    - Preserve per-replica `fsync`ed WAL tombstones, private-IP SSRF blocking for public HTTP-01 (the default; loopback only with `--loopback-http01` / `--dev`), minimal-DER CSR validation, and pure `serverAuth` EKU isolation on Track A profiles.
+   - Threshold signing: every threshold `ML-DSA-65` signature passes the release gate (independent `fips204` verification under the committee key) inside `aggregate_bundle_and_finalize` before it is returned. Pre-signature bundles and vetKD session ids are single-use: after a failed round, retry with a fresh bundle or session (`VETKD_RETRY_SHIFT`) and other replicas, never re-send one to a different signer set. Signer selection (`choose_live_signers`, suspected replicas) only affects liveness; replay checks the recorded receipts, not who signed.
    - Secure defaults: the faucet, ACME welcome grant, loopback HTTP-01 and the well-known devnet EAB key stay **off** unless `--dev` (or the individual flag) is passed.
    - WebPKI rules: RFC 8659 CAA is checked before the challenge and must be at most `CAA_MAX_AGE_SECS` (8 h) old at finalize; validity periods are inclusive (`notAfter = notBefore + days * 86_400 - 1`); serials derive from the proposer's CSPRNG `block_entropy` (never from public data); subscriber revocation reasons are limited to `0, 1, 3, 4, 5, 9` (`validate_subscriber_revocation_reason`) and revocation is never blocked by billing or the block rate; the ICA CRL is signed by the ICA and the ICA's own revocation status by the root (`/pki/root-crl.pem`); CRLs are re-signed on every revocation and, when served, once older than half of their 7-day validity, with strictly increasing `cRLNumber`s.
    - dACME attestors only corroborate domain control: every DNS name needs its own quorum of distinct attestors (`dacme_quorum()` = `bft_quorum(dacme_attestor_pks.len())`, `9` of `13` on the devnet). Never derive that quorum from a signing threshold, and never draw a signing quorum from the attestors.

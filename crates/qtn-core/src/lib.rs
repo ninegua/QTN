@@ -252,6 +252,169 @@ mod tests {
             .any(|r| matches!(r, ThresholdSyscallReceipt::X509CertificateIssued { .. })));
     }
 
+    /// Re-points the `dead` replicas of `chain`'s cluster at closed local ports (connection
+    /// refused), keeping keys and the RPC nonce counter so live replicas still accept requests.
+    fn with_unreachable_replicas(chain: &mut QuantumTrustChain, dead: &[NodeId]) {
+        let old = std::sync::Arc::clone(&chain.p2p_cluster);
+        let mut addrs = old.node_addrs.clone();
+        for id in dead {
+            // The listener is dropped at once, so nothing accepts on this port.
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            addrs.insert(*id, closed);
+        }
+        let cluster = crate::p2p_node::NetworkedP2pCluster::new(
+            addrs,
+            old.node_auth_pks.clone(),
+            old.coordinator_sk_bytes,
+        );
+        let next_nonce = old.next_rpc_nonce.load(std::sync::atomic::Ordering::SeqCst);
+        cluster.next_rpc_nonce.store(next_nonce, std::sync::atomic::Ordering::SeqCst);
+        chain.p2p_cluster = std::sync::Arc::new(cluster);
+    }
+
+    /// ICA signing survives an unreachable member of the preferred quorum: the round is retried
+    /// with a fresh bundle and a live replacement, refills skip the suspect, the on-chain X.509
+    /// syscall still issues its certificate, and too few live replicas end in a clean error.
+    #[test]
+    fn test_ica_threshold_signing_routes_around_unreachable_replicas() {
+        use crate::chain_kernel::QueuedThresholdSyscall;
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0x11FE_0001);
+        let (mut chain, attestor_sks) = boot_test_sovereign_chain();
+        let ica_pk = ml_dsa_65::PublicKey::try_from_bytes(chain.ica_transcript.pk_bytes).unwrap();
+        let preferred: Vec<NodeId> = (1..=9).collect();
+        with_unreachable_replicas(&mut chain, &[3]);
+
+        // 1. Direct signing, as used by ACME finalize and CRL re-signing.
+        let (sig, _) = chain.p2p_threshold_sign(&preferred, b"tbs-1").unwrap();
+        assert!(ica_pk.verify(b"tbs-1", &sig, b""));
+        assert!(chain.p2p_cluster.suspected_replicas().contains(&3));
+
+        // 2. A refill while replica 3 is suspected skips it and records the 12 holders.
+        chain.public_bundle_queue.clear();
+        chain.presig_holders.clear();
+        let (sig, _) = chain.p2p_threshold_sign(&preferred, b"tbs-2").unwrap();
+        assert!(ica_pk.verify(b"tbs-2", &sig, b""));
+        assert!(!chain.presig_holders.is_empty());
+        assert!(chain.presig_holders.values().all(|h| h.len() == 12 && !h.contains(&3)));
+
+        // 3. On-chain X.509: the committed quorum still names replica 3; execution signs without it.
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "a1", 0);
+        chain
+            .faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000)
+            .unwrap();
+        let (sub_pk, _) = keygen_ml_dsa_65(&mut rng);
+        let sub_pk_b = sub_pk.into_bytes();
+        let spki_h: [u8; 32] = Sha256::digest(encode_spki_ml_dsa_65(&sub_pk_b)).into();
+        let at = chain.height;
+        let atts: Vec<_> = (1..=9u32)
+            .map(|id| {
+                DAcmeReplicaAttestation::sign_bound(
+                    id,
+                    "live.dmsg.net".into(),
+                    true,
+                    true,
+                    spki_h,
+                    alice,
+                    at,
+                    at + 100,
+                    u64::from(id),
+                    &attestor_sks[&id],
+                )
+            })
+            .collect();
+        let req = sign_passkey_tx(
+            alice,
+            "a1",
+            1,
+            SystemPrimitivePayload::RequestThresholdX509Cert {
+                common_name: "live.dmsg.net".into(),
+                dns_sans: vec!["live.dmsg.net".into()],
+                subject_pk: sub_pk_b.into(),
+                dacme_attestations: atts,
+                shortlived: false,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        chain.produce_and_finalize_block(proposer, vec![req]).unwrap();
+        assert!(matches!(
+            chain.pending_syscalls.last(),
+            Some(QueuedThresholdSyscall::ThresholdX509Sign { signer_quorum, .. }) if signer_quorum.contains(&3)
+        ));
+        let blk = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
+        assert!(blk
+            .delivered_receipts
+            .iter()
+            .any(|r| matches!(r, ThresholdSyscallReceipt::X509CertificateIssued { .. })));
+
+        // 4. With 5 of 13 replicas down no 9-replica quorum exists: a clean error, never a panic.
+        with_unreachable_replicas(&mut chain, &[1, 2, 4, 5]);
+        let err = chain.p2p_threshold_sign(&preferred, b"tbs-3").unwrap_err();
+        assert!(
+            err.contains("THRESHOLD_SIGN_EXHAUSTED") || err.contains("PRESIG_PROVISIONING_FAILED"),
+            "{err}"
+        );
+    }
+
+    /// vetKD derivation survives unreachable replicas on both paths: the gateway call and the
+    /// on-chain syscall retry under a fresh session id with live replacements.
+    #[test]
+    fn test_vetkd_derivation_routes_around_unreachable_replicas() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x11FE_0002);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "a1", 0);
+        chain
+            .faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000)
+            .unwrap();
+        let scope = compute_kernel_vetkd_scope("dmsg-vault");
+        let identity = format!("{}:inbox/1", alice);
+        let threshold = chain.vetkd_mpk.threshold;
+
+        // 1. Gateway-style derivation: replica 2 belongs to the default quorum.
+        with_unreachable_replicas(&mut chain, &[2]);
+        let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &scope, &identity, b"vault secret", &mut rng);
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        let session = crate::p2p_node::GATEWAY_VETKD_SESSION_NAMESPACE | 7;
+        let agg = chain
+            .p2p_cluster
+            .derive_vetkd_with_live_quorum(session, &scope, &identity, threshold, &ct, &tpk)
+            .unwrap();
+        let opened = client_decrypt_with_vetkd_share(&chain.vetkd_mpk, &tsk, &ct, &agg).unwrap();
+        assert_eq!(opened.as_slice(), b"vault secret");
+        assert!(chain.p2p_cluster.suspected_replicas().contains(&2));
+
+        // 2. On-chain syscall: replica 4 goes down as well, unknown to the fresh coordinator view.
+        with_unreachable_replicas(&mut chain, &[4]);
+        let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &scope, &identity, b"inbox key", &mut rng);
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        let tx = sign_passkey_tx(
+            alice,
+            "a1",
+            1,
+            SystemPrimitivePayload::CallAppVaultDerive {
+                identity_suffix: "inbox/1".into(),
+                ciphertext: ct.clone(),
+                tpk,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        chain.produce_and_finalize_block(proposer, vec![tx]).unwrap();
+        let blk = chain.produce_and_finalize_block(proposer, vec![]).unwrap();
+        let Some(ThresholdSyscallReceipt::VetKdDerived { aggregated_share, .. }) =
+            blk.delivered_receipts.first()
+        else {
+            panic!("expected a VetKdDerived receipt, got {:?}", blk.delivered_receipts);
+        };
+        let opened =
+            client_decrypt_with_vetkd_share(&chain.vetkd_mpk, &tsk, &ct, aggregated_share).unwrap();
+        assert_eq!(opened.as_slice(), b"inbox key");
+        assert!(chain.p2p_cluster.suspected_replicas().is_superset(&[2, 4].into()));
+    }
+
     #[test]
     fn test_9_of_13_threshold_mldsa65_full_rank_blinding_and_fips204() {
         let mut rng = ChaCha20Rng::seed_from_u64(20261206);

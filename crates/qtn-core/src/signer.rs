@@ -15,6 +15,10 @@
 //!    > evaluation inside MPC before opening the winning `z_sum`. Today
 //!    > `replica_create_sig_share_bundle` answers ALL `B` slots at once, so whoever holds the
 //!    > `T` response bundles (the gateway) can recompute every slot's `z_sum`, rejected ones included.
+//! 5. **Release gate**: before a signature leaves [`aggregate_bundle_and_finalize`], the independent
+//!    `fips204` implementation must accept it under the committee public key. Arithmetic, hint or
+//!    encoding faults (and fault injection) therefore end in
+//!    [`ThresholdSignError::SelfVerificationFailed`] instead of a published invalid signature.
 //!
 //! > **Attribution Notice**: culprit identification is sound — a replica is listed only if its own
 //! > share contradicts its own commitment — but NOT complete. The full-rank commitments are
@@ -33,6 +37,8 @@ use crate::ring::{
 };
 use crate::shamir::{lagrange_coefficients, validate_signer_set, NodeId};
 use crate::stash::{PreSignatureBundlePublic, ReplicaNonceBundleShare};
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Verifier};
 use std::collections::{BTreeMap, BTreeSet};
 use zeroize::Zeroize;
 
@@ -98,6 +104,21 @@ pub enum ThresholdSignError {
         disputed_slot: usize,
         culprits: Vec<NodeId>,
     },
+    /// Release gate: the independent `fips204` implementation rejected the winning candidate of
+    /// `slot` under the committee public key. Points to an arithmetic, hint or encoding fault (or
+    /// fault injection); the candidate is zeroized and nothing is released.
+    SelfVerificationFailed { slot: usize },
+}
+
+/// Release gate: `true` iff the independent `fips204` implementation accepts `sig` on `msg` with
+/// context `ctx` under the committee public key.
+fn release_gate_accepts(
+    transcript: &PqKeyTranscript,
+    msg: &[u8],
+    ctx: &[u8],
+    sig: &[u8; SIG_BYTES],
+) -> bool {
+    ml_dsa_65::PublicKey::try_from_bytes(transcript.pk_bytes).is_ok_and(|pk| pk.verify(msg, sig, ctx))
 }
 
 /// Computes a single replica's masked response for one specific `slot` index.
@@ -249,7 +270,9 @@ pub fn replica_create_sig_share_bundle(
 
 /// Evaluates `T` shares against full-rank `6 x 6` Pedersen commitments and FIPS 204 rejection bounds.
 /// Any slot that fails rejection sampling has its `z_sum` and `blind_sum` immediately **zeroized**,
-/// so this function returns only the winning FIPS 204 signature. The caller still holds the raw
+/// so this function returns only the winning FIPS 204 signature, and only after the release gate:
+/// the independent `fips204` implementation must accept it under the committee public key (else
+/// [`ThresholdSignError::SelfVerificationFailed`]). The caller still holds the raw
 /// share bundles, from which every slot's `z_sum` (rejected ones included) can be recomputed —
 /// see the module-level MPC Boundary Notice.
 #[allow(clippy::too_many_arguments)]
@@ -407,9 +430,13 @@ pub fn aggregate_bundle_and_finalize(
             continue;
         }
 
-        let sig_bytes = sig_encode(&c_tilde, &z_sum, &h_vec);
+        let mut sig_bytes = sig_encode(&c_tilde, &z_sum, &h_vec);
         for p in &mut z_sum {
             p.zeroize();
+        }
+        if !release_gate_accepts(transcript, msg, ctx, &sig_bytes) {
+            sig_bytes.zeroize();
+            return Err(ThresholdSignError::SelfVerificationFailed { slot });
         }
         return Ok(CombinedThresholdSignature {
             signature: sig_bytes,
@@ -836,5 +863,37 @@ mod tests {
             signers.iter().fold(Poly::ZERO, |acc, id| acc.add(&reps[id].s1_share[j].scale(lam_s[id])))
         });
         assert_eq!(recovered, s1);
+    }
+
+    /// Release gate: an aggregator fault that slips past every internal check yields a candidate
+    /// the independent `fips204` verifier rejects, so it is withheld. Zeroing `t_0` is such a
+    /// fault: `t_0` only feeds rejection checks 3-4 (`||c * t_0|| = 0` passes, and every hint
+    /// vanishes), yet the hint-less signature fails verification.
+    #[test]
+    fn release_gate_withholds_a_faulty_candidate() {
+        let (tr, reps, mut rng) = committee(2, 3, 0x6A7E);
+        let set = [1, 3];
+        let msg = b"release gate";
+        let pk = ml_dsa_65::PublicKey::try_from_bytes(tr.pk_bytes).unwrap();
+        let (_, _, healthy) = sign(&tr, &reps, &set, msg, b"", &mut rng);
+        assert!(pk.verify(msg, &healthy.signature, b""));
+
+        let mut faulty = tr.clone();
+        for p in &mut faulty.t0 {
+            *p = Poly::ZERO;
+        }
+        for bundle_id in 100..116 {
+            let bundle = PqPreSignatureStash::generate_bundle_with_id(bundle_id, &tr, 18, MODE, &mut rng);
+            let shares = share_bundles(&tr, &reps, &bundle, &set, msg, b"");
+            match aggregate_bundle_and_finalize(&faulty, &bundle.0, &set, &shares, None, None, msg, b"") {
+                Err(ThresholdSignError::SelfVerificationFailed { slot }) => {
+                    assert!(slot < 18);
+                    return;
+                }
+                Err(ThresholdSignError::AllSlotsRejected { .. }) => continue,
+                other => panic!("a faulty aggregation must never be released: {other:?}"),
+            }
+        }
+        panic!("no candidate reached the release gate in 16 bundles");
     }
 }

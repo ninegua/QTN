@@ -1051,6 +1051,7 @@ impl AcmeGatewayState {
             crl_number,
             &revoked_entries,
         );
+        // Preferred quorum; unreachable members are swapped for live replicas.
         let signer_set: Vec<NodeId> = (1..=self.chain.ica_transcript.threshold as u32).collect();
         let (crl_sig, _) = self.p2p_threshold_sign_tbs(&signer_set, &tbs_crl)?;
         self.latest_crl_der = assemble_x509_crl_der(&tbs_crl, &crl_sig);
@@ -3496,16 +3497,16 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
         };
 
         // Replica RPCs run WITHOUT the gateway lock (session id + Gas reservation already held).
-        let (cluster, signer_set) = {
+        // A live quorum is chosen per attempt; unreachable replicas are replaced.
+        let (cluster, threshold) = {
             let st = shared_state.lock().unwrap();
-            let signer_set: Vec<NodeId> = (1..=st.chain.vetkd_mpk.threshold as u32).collect();
-            (Arc::clone(&st.chain.p2p_cluster), signer_set)
+            (Arc::clone(&st.chain.p2p_cluster), st.chain.vetkd_mpk.threshold)
         };
-        let agg_res = cluster.request_vetkd_aggregated_share(
+        let agg_res = cluster.derive_vetkd_with_live_quorum(
             session_id,
             &enforced_scope,
             &enforced_identity,
-            &signer_set,
+            threshold,
             &vreq.ciphertext,
             &vreq.transport_public_key,
         );
@@ -4885,7 +4886,8 @@ fn handle_http_connection(mut stream: TcpStream, shared_state: Arc<Mutex<AcmeGat
             }
         }
         // Attestors corroborate domain control; the ICA committee signs, chosen independently of
-        // which attestors answered (as for CRLs and MTC certificates).
+        // which attestors answered (as for CRLs and MTC certificates). This is the preferred
+        // quorum: `p2p_threshold_sign` swaps unreachable members for live replicas.
         let signer_set: Vec<NodeId> = (1..=st.chain.ica_transcript.threshold as u32).collect();
 
         // Ordering (all-or-nothing): build the TBS against a STAGED SMT-CT at the explicit
