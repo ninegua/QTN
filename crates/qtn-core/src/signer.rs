@@ -20,14 +20,18 @@
 //!    encoding faults (and fault injection) therefore end in
 //!    [`ThresholdSignError::SelfVerificationFailed`] instead of a published invalid signature.
 //!
-//! > **Attribution Notice**: culprit identification is sound — a replica is listed only if its own
-//! > share contradicts its own commitment — but NOT complete. The full-rank commitments are
-//! > perfectly hiding and therefore not binding, and mask openings are self-reported, so a replica
-//! > can compensate a tampered response through its blinding opening (`-B^{-1} A delta`) or through
-//! > its own mask opening and escape attribution; such sabotage surfaces only as
-//! > `AllSlotsRejected` or an empty culprit list (pinned by
-//! > `tests::compensated_tampering_evades_attribution`). Binding share verification
-//! > (BDLOP-style commitments or MACs) and cross-checked openings are required before slashing on it.
+//! > **Attribution Notice**: given authentic shares and mask openings, culprit identification is
+//! > sound — a replica is listed only if its own share contradicts its own commitment — but NOT
+//! > complete (and on the current single-host TCP RPC in `p2p_node.rs`, `ThresholdSigShare` and
+//! > `DisputedSlotMask` responses are not yet signed by replica identity keys, so there is no
+//! > non-repudiable wire transcript either). The full-rank commitments are perfectly hiding over
+//! > `R_q` with a publicly invertible `B`, and therefore NOT binding against any malicious dealer
+//! > or replica; mask openings are also self-reported, so a replica can compensate a tampered
+//! > response through its blinding opening (`-B^{-1} A delta`) or through its own mask opening and
+//! > escape attribution. Such sabotage surfaces only as `AllSlotsRejected` or an empty culprit list
+//! > (pinned by `tests::compensated_tampering_evades_attribution`). Binding share verification
+//! > (BDLOP-style commitments or MACs), cross-checked openings, and authenticated replica responses
+//! > are required before slashing on it.
 
 use crate::dkg::{PqKeyTranscript, ReplicaState};
 use crate::ring::{

@@ -33,7 +33,7 @@
 git clone https://github.com/quantumtrust-network/qtn.git
 cd qtn
 
-# 1. Run all 110 cryptography, tokenomics, replay, fuzzing, DNS-01 and persistence tests
+# 1. Run all 116 cryptography, tokenomics, replay, fuzzing, DNS-01 and persistence tests
 cargo test --release --workspace --all-targets
 
 # 2. Build both binaries: the qtn-core node and the qtn-cli tool
@@ -440,7 +440,7 @@ Global flag: `--url <URL>` (default `http://127.0.0.1:18880`). On Unix, key file
 ### 7.3 Prototype Boundaries & Mainnet Roadmap
 
 The following are **not production grade** in `v0.5.0` and are planned for later versions:
-1. **Threshold-signing trust model**: DKG and nonce preprocessing are done by an in-process trusted dealer, so compromising the gateway compromises the keys; replicas do not independently check what they sign; the commitments are not binding against a malicious dealer and there is no identifiable abort. Mainnet needs interactive malicious-secure MPC, an external cryptographic audit and reproducible security-parameter estimates.
+1. **Threshold-signing trust model**: DKG and nonce preprocessing are done by an in-process trusted dealer, so compromising the gateway compromises the keys; replicas do not independently check what they sign; the commitments are not binding against a malicious dealer or replica and there is no complete identifiable abort. Mainnet needs interactive malicious-secure MPC, an external cryptographic audit and reproducible security-parameter estimates.
 2. **Real multi-host networking**: the 13 replicas and the 64-validator fast plane run in one process; mainnet needs a Malachite / CometBFT BFT engine with separate processes / hosts. The fast plane uses a single-nonce construction whose resistance to ROS-style concurrent attacks is unproven.
 3. **P2P transport encryption**: the TCP RPC has `ML-DSA-65` `COSE_Sign1` authentication and replay protection, but payloads are plaintext CBOR; mainnet needs mTLS / `X25519MLKEM768`.
 4. **HSMs & public root stores (Track A)**: PKCS#11 / KMIP FIPS 140-3 Level 3 HSMs, multi-perspective (multi-ASN) DNS / HTTP / **CAA** corroboration (one resolver today), **`TLS-ALPN-01`**, IETF PLANTS append-only dense Merkle trees and WebTrust / ETSI audits.

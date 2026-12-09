@@ -68,7 +68,7 @@ use crate::csr::verify_and_extract_x509_cert_serial_and_pk;
 use crate::mtc_cqrp::{CHROME_CQRP_SHORTLIVED_BLOCKS, DEFAULT_LEAF_VALIDITY_BLOCKS};
 use crate::p2p_node::{
     choose_live_signers, is_safe_dns_name, NetworkedP2pCluster, ReplicaRoundError,
-    GATEWAY_VETKD_SESSION_NAMESPACE,
+    VETKD_BASE_SESSION_LIMIT,
 };
 use crate::pki_chain::{
     DAcmeReplicaAttestation, RootTrack, DEFAULT_PUBLIC_CRL_URL, DEFAULT_PUBLIC_ICA_URL,
@@ -2143,19 +2143,25 @@ pub fn validate_vetkd_request(
 }
 
 /// Allocates the next on-chain syscall `call_id`. On-chain call IDs share the replicas' vetKD
-/// session tombstone space with gateway sessions, which live in the disjoint upper half
-/// (`GATEWAY_VETKD_SESSION_NAMESPACE`), so the two can never collide.
+/// session tombstone space with gateway sessions (`GATEWAY_VETKD_SESSION_NAMESPACE`, bit 63) and
+/// leave bits `56..=62` free for retry attempts (`VETKD_RETRY_SHIFT`), so the two origins and
+/// their retries can never collide.
 fn allocate_call_id(next: &mut u64) -> Result<u64, String> {
     let id = *next;
-    if id == 0 || id >= GATEWAY_VETKD_SESSION_NAMESPACE {
+    if id == 0 || id >= VETKD_BASE_SESSION_LIMIT {
         return Err("CALL_ID_SPACE_EXHAUSTED: on-chain syscall id outside the chain namespace".into());
     }
     *next = id + 1;
     Ok(id)
 }
 
-/// Upper bound on pre-signature bundles consumed by one P2P threshold signing request.
-pub const MAX_P2P_SIGN_ATTEMPTS: usize = 8;
+/// Upper bound on pre-signature bundles consumed by one P2P threshold signing request
+/// (leaves 8 full FIPS 204 rejection attempts even after `f = 4` sequential replica failures).
+pub const MAX_P2P_SIGN_ATTEMPTS: usize = 12;
+
+/// Soft cap on queued pre-signature bundles when provisioning an extra fresh bundle past stale
+/// partial-holder bundles.
+const MAX_CACHED_PRESIG_BUNDLES: usize = 12;
 
 pub struct QuantumTrustChain {
     pub chain_id: String,
@@ -2841,69 +2847,92 @@ impl QuantumTrustChain {
     /// bundle's `y` and briefly holds all replicas' nonce shares, which together with any
     /// published signature reveal the ICA signing key (see
     /// [`PqPreSignatureStash::generate_bundle_with_id`]).
+    /// Generates and provisions one fresh pre-signature bundle in parallel to reachable replicas,
+    /// skipping `call_unreachable` and deferring TTL-suspected replicas unless needed to reach
+    /// `threshold`. Any transport-failed replica is added to `call_unreachable`.
+    fn provision_one_presig_bundle(
+        &mut self,
+        call_unreachable: &mut BTreeSet<NodeId>,
+    ) -> Result<(), String> {
+        let min_dealers = (self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1;
+        let bid = self.next_bundle_id;
+        self.next_bundle_id = self.next_bundle_id.checked_add(1).ok_or("bundle_id overflow")?;
+        let (pub_b, mut shares) = PqPreSignatureStash::generate_bundle_with_id(
+            bid,
+            &self.ica_transcript,
+            18,
+            NonceSamplingMode::MpcUniformDealerSum {
+                num_dealers: min_dealers,
+            },
+            &mut self.rng,
+        );
+        // A replica that misses this bundle merely cannot sign with it. Shares that are not
+        // delivered are zeroized on drop.
+        let threshold = self.ica_transcript.threshold;
+        let ttl_suspects = self.p2p_cluster.suspected_replicas();
+        let mut primary = Vec::with_capacity(self.ica_transcript.num_parties);
+        let mut deferred = Vec::new();
+        for id in 1..=(self.ica_transcript.num_parties as u32) {
+            let secret_nonce = shares
+                .remove(&id)
+                .ok_or("pre-signature nonce share missing for a replica")?;
+            if call_unreachable.contains(&id) {
+                continue;
+            } else if ttl_suspects.contains(&id) {
+                deferred.push((id, secret_nonce));
+            } else {
+                primary.push((id, secret_nonce));
+            }
+        }
+        let (mut holders, unreach) = self.p2p_cluster.provision_nonce_shares_parallel(&primary)?;
+        call_unreachable.extend(unreach);
+        if holders.len() < threshold && !deferred.is_empty() {
+            let (extra, unreach2) = self.p2p_cluster.provision_nonce_shares_parallel(&deferred)?;
+            holders.extend(extra);
+            call_unreachable.extend(unreach2);
+        }
+        if holders.len() < threshold {
+            return Err(format!(
+                "PRESIG_PROVISIONING_FAILED: bundle {} reached only {}/{} replicas (signing needs {})",
+                bid,
+                holders.len(),
+                self.ica_transcript.num_parties,
+                threshold
+            ));
+        }
+        if holders.len() < self.ica_transcript.num_parties {
+            self.presig_holders.insert(bid, holders);
+        }
+        self.public_bundle_queue.push_back(pub_b);
+        self.presig_bundles_generated = self.presig_bundles_generated.saturating_add(1);
+        Ok(())
+    }
+
+    fn ensure_presig_bundles_excluding(
+        &mut self,
+        min_available: usize,
+        refill_batch: usize,
+        call_unreachable: &mut BTreeSet<NodeId>,
+    ) -> Result<usize, String> {
+        if self.public_bundle_queue.len() >= min_available {
+            return Ok(0);
+        }
+        let to_generate = refill_batch.max(min_available - self.public_bundle_queue.len());
+        let mut generated = 0usize;
+        for _ in 0..to_generate {
+            self.provision_one_presig_bundle(call_unreachable)?;
+            generated += 1;
+        }
+        Ok(generated)
+    }
+
     pub fn ensure_presig_bundles(
         &mut self,
         min_available: usize,
         refill_batch: usize,
     ) -> Result<usize, String> {
-        if self.public_bundle_queue.len() >= min_available {
-            return Ok(0);
-        }
-        let min_dealers = (self.ica_transcript.num_parties - self.ica_transcript.threshold) + 1;
-        let to_generate = refill_batch.max(min_available - self.public_bundle_queue.len());
-        let mut generated = 0usize;
-        for _ in 0..to_generate {
-            let bid = self.next_bundle_id;
-            self.next_bundle_id = self.next_bundle_id.checked_add(1).ok_or("bundle_id overflow")?;
-            let (pub_b, mut shares) = PqPreSignatureStash::generate_bundle_with_id(
-                bid,
-                &self.ica_transcript,
-                18,
-                NonceSamplingMode::MpcUniformDealerSum {
-                    num_dealers: min_dealers,
-                },
-                &mut self.rng,
-            );
-            // A replica that misses this bundle merely cannot sign with it. Shares that are not
-            // delivered are zeroized on drop.
-            let threshold = self.ica_transcript.threshold;
-            let suspects = self.p2p_cluster.suspected_replicas();
-            let mut holders = BTreeSet::new();
-            let mut deferred = Vec::new();
-            for id in 1..=(self.ica_transcript.num_parties as u32) {
-                let secret_nonce = shares
-                    .remove(&id)
-                    .ok_or("pre-signature nonce share missing for a replica")?;
-                if suspects.contains(&id) {
-                    deferred.push((id, secret_nonce));
-                } else if self.p2p_cluster.provision_nonce_share(id, &secret_nonce).is_ok() {
-                    holders.insert(id);
-                }
-            }
-            if holders.len() < threshold {
-                for (id, secret_nonce) in deferred {
-                    if self.p2p_cluster.provision_nonce_share(id, &secret_nonce).is_ok() {
-                        holders.insert(id);
-                    }
-                }
-            }
-            if holders.len() < threshold {
-                return Err(format!(
-                    "PRESIG_PROVISIONING_FAILED: bundle {} reached only {}/{} replicas (signing needs {})",
-                    bid,
-                    holders.len(),
-                    self.ica_transcript.num_parties,
-                    threshold
-                ));
-            }
-            if holders.len() < self.ica_transcript.num_parties {
-                self.presig_holders.insert(bid, holders);
-            }
-            self.public_bundle_queue.push_back(pub_b);
-            generated += 1;
-            self.presig_bundles_generated = self.presig_bundles_generated.saturating_add(1);
-        }
-        Ok(generated)
+        let mut batch_unreachable = BTreeSet::new();
+        self.ensure_presig_bundles_excluding(min_available, refill_batch, &mut batch_unreachable)
     }
 
     /// Computes all `V7` roots from the COMMITTED ledger state, signs the block-finality statement
@@ -3341,13 +3370,58 @@ impl QuantumTrustChain {
         }
     }
 
+    fn pop_matching_bundle(
+        &mut self,
+        members: &BTreeSet<NodeId>,
+        excluded: &BTreeSet<NodeId>,
+        threshold: usize,
+    ) -> Option<(PreSignatureBundlePublic, BTreeSet<NodeId>)> {
+        let idx = self.public_bundle_queue.iter().position(|b| {
+            let h = self.presig_holders.get(&b.bundle_id).unwrap_or(members);
+            h.iter().filter(|id| !excluded.contains(id)).count() >= threshold
+        })?;
+        let pub_b = self.public_bundle_queue.remove(idx)?;
+        let holders = self
+            .presig_holders
+            .remove(&pub_b.bundle_id)
+            .unwrap_or_else(|| members.clone());
+        Some((pub_b, holders))
+    }
+
+    fn trim_stale_bundle_if_full(
+        &mut self,
+        members: &BTreeSet<NodeId>,
+        all_suspects: &BTreeSet<NodeId>,
+        threshold: usize,
+    ) {
+        if self.public_bundle_queue.len() < MAX_CACHED_PRESIG_BUNDLES {
+            return;
+        }
+        if let Some(idx) = self.public_bundle_queue.iter().position(|b| {
+            let h = self.presig_holders.get(&b.bundle_id).unwrap_or(members);
+            h.iter().filter(|id| !all_suspects.contains(id)).count() < threshold
+        }) {
+            if let Some(dropped) = self.public_bundle_queue.remove(idx) {
+                self.presig_holders.remove(&dropped.bundle_id);
+            }
+        }
+    }
+
     /// Threshold-signs `msg` (X.509 `TBSCertificate`/`TBSCertList`, RFC 9881 `ctx = b""`) over the
     /// authenticated P2P replica cluster. Shared by block execution and the ACME gateway:
     /// - `preferred` is the requested quorum (exactly `threshold` cluster members). Each bundle is
     ///   signed by live holders of that bundle, `preferred` members first: a replica that cannot
-    ///   be reached is suspected and replaced, and the round is retried with a FRESH bundle (the
-    ///   failed one is spent at every replica that answered; a bundle is never re-sent to a
-    ///   different signer set). The signature does not depend on which replicas sign,
+    ///   be reached is suspected and excluded for the remainder of this call (even if
+    ///   `REPLICA_SUSPECT_TTL` elapses between slow timeouts), and the round is retried with a
+    ///   FRESH bundle (the failed one is spent at every replica that answered; a bundle is never
+    ///   re-sent to a different signer set). The signature does not depend on which replicas sign,
+    /// - if queued bundles lack `threshold` non-suspect holders while the cluster itself has enough
+    ///   live replicas (e.g. a previously offline replica returned and others went down), a fresh
+    ///   bundle is provisioned instead of burning stale bundles against known-down replicas,
+    /// - if a reachable replica reports `missing bundle_id` (e.g. after restarting with an empty
+    ///   in-memory `nonce_vault`), it is pruned from already-queued bundles and retried with a
+    ///   fresh bundle; newly provisioned bundles still include it unless it reports missing again
+    ///   on a bundle provisioned during the same call,
     /// - pre-signature bundles are replenished on demand (fresh OS-entropy nonces),
     /// - FIPS 204 rejection and unreachable-replica retries are bounded by [`MAX_P2P_SIGN_ATTEMPTS`],
     /// - a failed share-commitment check aborts immediately, listing the replicas whose shares
@@ -3365,31 +3439,78 @@ impl QuantumTrustChain {
         if let Some(id) = preferred.iter().find(|id| !members.contains(id)) {
             return Err(format!("missing node_id {} in cluster", id));
         }
+        let call_start_next_bundle_id = self.next_bundle_id;
+        let mut call_suspects: BTreeSet<NodeId> = BTreeSet::new();
         let mut last_unreachable: Vec<NodeId> = Vec::new();
+        let mut last_missing: Vec<NodeId> = Vec::new();
+        let mut tried = 0usize;
         for _ in 0..MAX_P2P_SIGN_ATTEMPTS {
-            self.ensure_presig_bundles(2, 4)?;
-            let pub_b = self
-                .public_bundle_queue
-                .pop_front()
-                .ok_or("no pre-signature bundle available")?;
-            let holders = self
-                .presig_holders
-                .remove(&pub_b.bundle_id)
-                .unwrap_or_else(|| members.clone());
-            let suspects = self.p2p_cluster.suspected_replicas();
-            let Some(signer_set) = choose_live_signers(preferred, &holders, &suspects, threshold)
-            else {
-                continue; // fewer than `threshold` replicas hold this bundle: drop it unused
+            if members.difference(&call_suspects).count() < threshold {
+                break;
+            }
+            self.ensure_presig_bundles_excluding(2, 4, &mut call_suspects)?;
+            let ttl_suspects = self.p2p_cluster.suspected_replicas();
+            let mut all_suspects = ttl_suspects.clone();
+            all_suspects.extend(&call_suspects);
+
+            let picked = if let Some(b) =
+                self.pop_matching_bundle(&members, &all_suspects, threshold)
+            {
+                Some(b)
+            } else if members.difference(&all_suspects).count() >= threshold {
+                self.trim_stale_bundle_if_full(&members, &all_suspects, threshold);
+                self.provision_one_presig_bundle(&mut call_suspects)?;
+                self.pop_matching_bundle(&members, &call_suspects, threshold)
+            } else if let Some(b) = self.pop_matching_bundle(&members, &call_suspects, threshold) {
+                Some(b)
+            } else if members.difference(&call_suspects).count() >= threshold {
+                self.trim_stale_bundle_if_full(&members, &all_suspects, threshold);
+                self.provision_one_presig_bundle(&mut call_suspects)?;
+                self.pop_matching_bundle(&members, &call_suspects, threshold)
+            } else {
+                None
             };
+            let Some((pub_b, holders)) = picked else {
+                break;
+            };
+            let eligible: BTreeSet<NodeId> =
+                holders.difference(&call_suspects).copied().collect();
+            let Some(signer_set) =
+                choose_live_signers(preferred, &eligible, &ttl_suspects, threshold)
+            else {
+                continue;
+            };
+            tried += 1;
             let shares = match self
                 .p2p_cluster
                 .request_threshold_shares(&pub_b, &signer_set, msg)
             {
                 Ok(shares) => shares,
                 // The bundle is spent at every replica that answered (WAL tombstone): retry with a
-                // fresh one. The unreachable replicas are now suspected and skipped.
+                // fresh one. The unreachable replicas are suspected and excluded for this call.
                 Err(ReplicaRoundError::Unreachable(ids)) => {
+                    call_suspects.extend(&ids);
                     last_unreachable = ids;
+                    continue;
+                }
+                Err(ReplicaRoundError::MissingBundle(ids)) => {
+                    if pub_b.bundle_id >= call_start_next_bundle_id {
+                        // Replica ACKed provisioning in this call yet claimed the bundle is missing.
+                        call_suspects.extend(&ids);
+                    } else {
+                        // Prune restarted replicas from already-queued bundles so fresh bundles can
+                        // still re-include them while old bundles route around them.
+                        for queued in &self.public_bundle_queue {
+                            let entry = self
+                                .presig_holders
+                                .entry(queued.bundle_id)
+                                .or_insert_with(|| members.clone());
+                            for id in &ids {
+                                entry.remove(id);
+                            }
+                        }
+                    }
+                    last_missing = ids;
                     continue;
                 }
                 Err(ReplicaRoundError::Rejected(e)) => return Err(e),
@@ -3427,14 +3548,21 @@ impl QuantumTrustChain {
                 Err(e) => return Err(format!("threshold signing error: {:?}", e)),
             }
         }
-        let unreachable_note = if last_unreachable.is_empty() {
+        let mut notes = Vec::new();
+        if !last_unreachable.is_empty() {
+            notes.push(format!("last unreachable replicas: {:?}", last_unreachable));
+        }
+        if !last_missing.is_empty() {
+            notes.push(format!("last missing-bundle replicas: {:?}", last_missing));
+        }
+        let detail = if notes.is_empty() {
             String::new()
         } else {
-            format!(" (last unreachable replicas: {:?})", last_unreachable)
+            format!(" ({})", notes.join("; "))
         };
         Err(format!(
             "THRESHOLD_SIGN_EXHAUSTED: no accepted slot after {} pre-signature bundles{}",
-            MAX_P2P_SIGN_ATTEMPTS, unreachable_note
+            tried, detail
         ))
     }
 

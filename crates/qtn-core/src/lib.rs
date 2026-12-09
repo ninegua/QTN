@@ -415,6 +415,442 @@ mod tests {
         assert!(chain.p2p_cluster.suspected_replicas().is_superset(&[2, 4].into()));
     }
 
+    /// HTTP ACME `dACME` validation & finalize must strictly enforce `dacme_attestor_pks`:
+    /// - an empty `dacme_attestor_pks` fails closed (`0/1`) instead of accepting all 13 replicas;
+    /// - shrinking `dacme_attestor_pks` to `1..=7` counts only members (never `8..=13`);
+    /// - rotating `dacme_attestor_pks` away from the attestors stored on an already-valid authz
+    ///   blocks `/acme/finalize` (`0/5`).
+    #[test]
+    fn test_http_acme_dacme_filters_by_dacme_attestor_pks_and_fails_closed() {
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine;
+        use fips204::traits::Signer as _;
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        // Loopback HTTP-01 responder answering `200 OK` with whatever keyAuthorization is staged.
+        let http01_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let http01_port = http01_listener.local_addr().unwrap().port();
+        http01_listener.set_nonblocking(true).unwrap();
+        let staged_ka = Arc::new(Mutex::new(String::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        {
+            let staged_ka = Arc::clone(&staged_ka);
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match http01_listener.accept() {
+                        Ok((mut conn, _)) => {
+                            let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 1024];
+                            let _ = conn.read(&mut buf);
+                            let body = staged_ka.lock().unwrap().clone();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = conn.write_all(resp.as_bytes());
+                            let _ = conn.flush();
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
+
+        let (gw_addr, shared_st) = start_networked_qtn_acme_cluster("127.0.0.1:0", http01_port);
+        let base_url = format!("http://{}", gw_addr);
+        // Disable CAA lookups in this unit test so no external DNS is touched.
+        shared_st.lock().unwrap().config.dns_resolver = None;
+
+        let http_req = |method: &str, path: &str, body: &[u8]| -> (u16, String, String) {
+            let mut s = TcpStream::connect(gw_addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let req = format!(
+                "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/jose+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                method, path, gw_addr, body.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            s.write_all(body).unwrap();
+            s.flush().unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let (hdrs, resp_body) = text.split_once("\r\n\r\n").unwrap();
+            let code: u16 = hdrs
+                .lines()
+                .next()
+                .unwrap()
+                .split_whitespace()
+                .nth(1)
+                .unwrap()
+                .parse()
+                .unwrap();
+            (code, hdrs.to_string(), resp_body.to_string())
+        };
+        let get_nonce = || -> String {
+            let (code, hdrs, _) = http_req("HEAD", "/acme/new-nonce", b"");
+            assert!(code == 200 || code == 204, "new-nonce status {code}");
+            hdrs.lines()
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.eq_ignore_ascii_case("replay-nonce").then(|| v.trim().to_string())
+                })
+                .expect("Replay-Nonce header")
+        };
+
+        let mut rng = ChaCha20Rng::seed_from_u64(0xAC3E_0001);
+        let (acct_pk, acct_sk) = keygen_ml_dsa_65(&mut rng);
+        let pub_b64 = URL_SAFE_NO_PAD.encode(acct_pk.into_bytes());
+        let jwk = serde_json::json!({ "kty": "AKP", "alg": "ML-DSA-65", "pub": pub_b64 });
+        let sign_jws = |path: &str, kid: Option<&str>, payload_json: Option<&str>| -> Vec<u8> {
+            let nonce = get_nonce();
+            let url = format!("{}{}", base_url, path);
+            let prot = match kid {
+                Some(k) => serde_json::json!({ "alg": "ML-DSA-65", "kid": k, "nonce": nonce, "url": url }),
+                None => serde_json::json!({ "alg": "ML-DSA-65", "jwk": jwk, "nonce": nonce, "url": url }),
+            };
+            let prot_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&prot).unwrap());
+            let pay_b64 = match payload_json {
+                Some(p) => URL_SAFE_NO_PAD.encode(p.as_bytes()),
+                None => String::new(),
+            };
+            let input = format!("{}.{}", prot_b64, pay_b64);
+            let sig = acct_sk.try_sign(input.as_bytes(), b"").unwrap();
+            serde_json::to_vec(&serde_json::json!({
+                "protected": prot_b64,
+                "payload": pay_b64,
+                "signature": URL_SAFE_NO_PAD.encode(sig),
+            }))
+            .unwrap()
+        };
+
+        // Open an ACME account.
+        let (code, hdrs, body) = http_req(
+            "POST",
+            "/acme/new-account",
+            &sign_jws("/acme/new-account", None, Some(r#"{"termsOfServiceAgreed":true}"#)),
+        );
+        assert!(code == 200 || code == 201, "new-account {code}: {body}");
+        let kid = hdrs
+            .lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.eq_ignore_ascii_case("location").then(|| v.trim().to_string())
+            })
+            .expect("account Location header");
+        let thumbprint = {
+            let st = shared_st.lock().unwrap();
+            st.accounts.values().next().unwrap().thumbprint.clone()
+        };
+        let all_pks = shared_st.lock().unwrap().chain.dacme_attestor_pks.clone();
+        assert_eq!(all_pks.len(), 13);
+
+        let new_order_chall = |domain: &str| -> (String, String, String) {
+            let payload = format!(r#"{{"identifiers":[{{"type":"dns","value":"{}"}}]}}"#, domain);
+            let (c, _, b) = http_req("POST", "/acme/new-order", &sign_jws("/acme/new-order", Some(&kid), Some(&payload)));
+            assert_eq!(c, 201, "new-order {c}: {b}");
+            let v: serde_json::Value = serde_json::from_str(&b).unwrap();
+            let authz_path = v["authorizations"][0].as_str().unwrap().strip_prefix(&base_url).unwrap().to_string();
+            let finalize_path = v["finalize"].as_str().unwrap().strip_prefix(&base_url).unwrap().to_string();
+            let (c2, _, b2) = http_req("POST", &authz_path, &sign_jws(&authz_path, Some(&kid), None));
+            assert_eq!(c2, 200, "authz {c2}: {b2}");
+            let av: serde_json::Value = serde_json::from_str(&b2).unwrap();
+            let chall = av["challenges"].as_array().unwrap().iter().find(|x| x["type"] == "http-01").unwrap();
+            let chall_path = chall["url"].as_str().unwrap().strip_prefix(&base_url).unwrap().to_string();
+            let token = chall["token"].as_str().unwrap().to_string();
+            (chall_path, token, finalize_path)
+        };
+
+        // 1. Empty `dacme_attestor_pks` -> `dacme_quorum() == 1` MUST fail closed (`0/1`), NOT fail open!
+        shared_st.lock().unwrap().chain.dacme_attestor_pks.clear();
+        let (chall_empty, tok_empty, _) = new_order_chall("empty.dmsg.net");
+        *staged_ka.lock().unwrap() = format!("{}.{}", tok_empty, thumbprint);
+        let (c, _, b) = http_req("POST", &chall_empty, &sign_jws(&chall_empty, Some(&kid), Some("{}")));
+        assert_eq!(c, 403, "empty attestor set must fail closed: {b}");
+        assert!(b.contains("0/1 attestors verified"), "{b}");
+
+        // 2. Shrink `dacme_attestor_pks` to 1..=7 (quorum = 5): only those 7 attestors are counted.
+        shared_st.lock().unwrap().chain.dacme_attestor_pks =
+            all_pks.iter().filter(|(&id, _)| id <= 7).map(|(&id, &pk)| (id, pk)).collect();
+        let (chall_sub, tok_sub, finalize_sub) = new_order_chall("sub.dmsg.net");
+        *staged_ka.lock().unwrap() = format!("{}.{}", tok_sub, thumbprint);
+        let (c, _, b) = http_req("POST", &chall_sub, &sign_jws(&chall_sub, Some(&kid), Some("{}")));
+        assert_eq!(c, 200, "7-attestor challenge should succeed: {b}");
+        let cv: serde_json::Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(cv["qtnDacmeVerifiedNodes"].as_u64(), Some(7), "ex-attestors 8..=13 must not count: {b}");
+
+        // 3. Rotate `dacme_attestor_pks` to 8..=13 (quorum = 5): finalize must reject stored 1..=7 attestations!
+        shared_st.lock().unwrap().chain.dacme_attestor_pks =
+            all_pks.iter().filter(|(&id, _)| id >= 8).map(|(&id, &pk)| (id, pk)).collect();
+        let der_tlv = |tag: u8, content: &[u8]| -> Vec<u8> {
+            let mut out = vec![tag];
+            let len = content.len();
+            if len < 0x80 {
+                out.push(len as u8);
+            } else if len <= 0xff {
+                out.extend_from_slice(&[0x81, len as u8]);
+            } else {
+                out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+            }
+            out.extend_from_slice(content);
+            out
+        };
+        let (leaf_pk, leaf_sk) = keygen_ml_dsa_65(&mut rng);
+        let spki = encode_spki_ml_dsa_65(&leaf_pk.into_bytes());
+        // CN = sub.dmsg.net (OID 2.5.4.3 = 06 03 55 04 03)
+        let mut atv = vec![0x06, 0x03, 0x55, 0x04, 0x03];
+        atv.extend_from_slice(&der_tlv(0x0c, b"sub.dmsg.net"));
+        let subject = der_tlv(0x30, &der_tlv(0x31, &der_tlv(0x30, &atv)));
+        let mut cri_body = vec![0x02, 0x01, 0x00];
+        cri_body.extend_from_slice(&subject);
+        cri_body.extend_from_slice(&spki);
+        // PKCS#9 extensionRequest (1.2.840.113549.1.9.14) with subjectAltName (2.5.29.17) dNSName.
+        let san_val = der_tlv(0x30, &der_tlv(0x82, b"sub.dmsg.net"));
+        let mut ext = vec![0x06, 0x03, 0x55, 0x1d, 0x11];
+        ext.extend_from_slice(&der_tlv(0x04, &san_val));
+        let exts = der_tlv(0x30, &der_tlv(0x30, &ext));
+        let mut attr = vec![0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x09, 0x0e];
+        attr.extend_from_slice(&der_tlv(0x31, &exts));
+        cri_body.extend_from_slice(&der_tlv(0xa0, &der_tlv(0x30, &attr)));
+        let cri = der_tlv(0x30, &cri_body);
+        let csr_sig = leaf_sk.try_sign(&cri, b"").unwrap();
+        let mut sig_bs = Vec::with_capacity(1 + SIG_BYTES);
+        sig_bs.push(0x00);
+        sig_bs.extend_from_slice(&csr_sig);
+        let mut csr_body = cri;
+        // ML-DSA-65 AlgorithmIdentifier (OID 2.16.840.1.101.3.4.3.18)
+        csr_body.extend_from_slice(&[0x30, 0x0b, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12]);
+        csr_body.extend_from_slice(&der_tlv(0x03, &sig_bs));
+        let csr_der = der_tlv(0x30, &csr_body);
+        assert!(crate::csr::parse_and_verify_mldsa65_csr(&csr_der).is_ok());
+        let fin_payload = format!(r#"{{"csr":"{}"}}"#, URL_SAFE_NO_PAD.encode(&csr_der));
+        let (c, _, b) = http_req("POST", &finalize_sub, &sign_jws(&finalize_sub, Some(&kid), Some(&fin_payload)));
+        assert_eq!(c, 403, "rotated attestor set must block finalize: {b}");
+        assert!(b.contains("0/5 dACME attestor confirmations"), "{b}");
+
+        // 4. Gateway `/pki/vetkd/derive` also rejects `next_vetkd_session >= VETKD_BASE_SESSION_LIMIT`.
+        {
+            let mut st = shared_st.lock().unwrap();
+            st.next_vetkd_session = crate::p2p_node::VETKD_BASE_SESSION_LIMIT;
+            let aid = *st.accounts.keys().next().unwrap();
+            st.chain.faucet_credit_devnet(aid, None, 0, 500 * MICRO_QTN, 2_000).unwrap();
+        }
+        let mpk = shared_st.lock().unwrap().chain.vetkd_mpk.clone();
+        let aid = *shared_st.lock().unwrap().accounts.keys().next().unwrap();
+        let scope = "sys:vetkd::acme-gateway";
+        let ct = pq_vetkd_encrypt(&mpk, scope, &format!("{}:k1", aid), b"hi", &mut rng);
+        let (tpk, _) = generate_transport_keypair(&mut rng);
+        let vbody = serde_json::to_string(&serde_json::json!({
+            "identity_suffix": "k1",
+            "ciphertext": ct,
+            "transport_public_key": tpk,
+        }))
+        .unwrap();
+        let (c, _, b) = http_req("POST", "/pki/vetkd/derive", &sign_jws("/pki/vetkd/derive", Some(&kid), Some(&vbody)));
+        assert_eq!(c, 500, "expected session overflow rejection: {b}");
+        assert!(b.contains("VETKD_SESSION_SPACE_EXHAUSTED"), "{b}");
+        assert!(shared_st.lock().unwrap().inflight_vetkd_gas.values().all(|&g| g == 0));
+
+        stop.store(true, Ordering::Relaxed);
+    }
+
+    /// ICA signing must:
+    /// 1. Provision a fresh bundle past stale partial-holder bundles (instead of burning the whole
+    ///    queue against known-down replicas) when a previously offline replica recovers and `f = 4`
+    ///    others go down; and
+    /// 2. Recover cleanly when a reachable replica returns `missing bundle_id` (simulating a
+    ///    single-replica restart with an empty in-memory `nonce_vault`) without marking it down.
+    #[test]
+    fn test_ica_signing_provisions_past_stale_partial_bundles_and_handles_missing_bundle() {
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let live_addrs = chain.p2p_cluster.node_addrs.clone();
+        let ica_pk = ml_dsa_65::PublicKey::try_from_bytes(chain.ica_transcript.pk_bytes).unwrap();
+        let preferred: Vec<NodeId> = (1..=9).collect();
+
+        // 1. Replica 13 is down while 8 bundles are provisioned (`holders = {1..=12}`).
+        with_unreachable_replicas(&mut chain, &[13]);
+        chain.public_bundle_queue.clear();
+        chain.presig_holders.clear();
+        chain.ensure_presig_bundles(8, 8).unwrap();
+        assert_eq!(chain.public_bundle_queue.len(), 8);
+        assert!(chain.presig_holders.values().all(|h| h.len() == 12 && !h.contains(&13)));
+
+        // Replica 13 recovers, while 1, 2, 3, 4 go down (9 live: 5..=13).
+        let old = std::sync::Arc::clone(&chain.p2p_cluster);
+        let mut rotated = live_addrs.clone();
+        for dead in [1u32, 2, 3, 4] {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            rotated.insert(dead, closed);
+        }
+        let next_nonce = old.next_rpc_nonce.load(std::sync::atomic::Ordering::SeqCst);
+        let fresh_cluster = crate::p2p_node::NetworkedP2pCluster::new(
+            rotated,
+            old.node_auth_pks.clone(),
+            old.coordinator_sk_bytes,
+        );
+        fresh_cluster.next_rpc_nonce.store(next_nonce, std::sync::atomic::Ordering::SeqCst);
+        chain.p2p_cluster = std::sync::Arc::new(fresh_cluster);
+
+        // Even with 8 stale bundles (which used to exhaust all 8 retries!), signing succeeds by
+        // provisioning a fresh bundle that reaches replica 13 without draining the stale queue.
+        let (sig, _) = chain.p2p_threshold_sign(&preferred, b"past-stale").unwrap();
+        assert!(ica_pk.verify(b"past-stale", &sig, b""));
+        assert!(
+            chain.public_bundle_queue.len() >= 6,
+            "stale bundles must not all be burned (remaining: {})",
+            chain.public_bundle_queue.len()
+        );
+
+        // 2. Restore all 13 replicas; simulate replica 2 losing its in-memory share for existing
+        //    queued bundles (omit `presig_holders` so coordinator thinks replica 2 holds them).
+        let cur_nonce = chain.p2p_cluster.next_rpc_nonce.load(std::sync::atomic::Ordering::SeqCst);
+        let restored = crate::p2p_node::NetworkedP2pCluster::new(
+            live_addrs,
+            old.node_auth_pks.clone(),
+            old.coordinator_sk_bytes,
+        );
+        restored.next_rpc_nonce.store(cur_nonce, std::sync::atomic::Ordering::SeqCst);
+        chain.p2p_cluster = std::sync::Arc::new(restored);
+        chain.public_bundle_queue.clear();
+        chain.presig_holders.clear();
+        let bid_a = chain.next_bundle_id;
+        chain.next_bundle_id += 2;
+        for bid in [bid_a, bid_a + 1] {
+            let (pub_b, shares) = PqPreSignatureStash::generate_bundle_with_id(
+                bid,
+                &chain.ica_transcript,
+                18,
+                NonceSamplingMode::MpcUniformDealerSum { num_dealers: 5 },
+                &mut ChaCha20Rng::seed_from_u64(0xB007 + bid),
+            );
+            for (id, sh) in &shares {
+                if *id != 2 {
+                    chain.p2p_cluster.provision_nonce_share(*id, sh).unwrap();
+                }
+            }
+            chain.public_bundle_queue.push_back(pub_b);
+        }
+        // `presig_holders` intentionally empty -> replica 2 returns `missing bundle_id`.
+        let (sig, _) = chain.p2p_threshold_sign(&preferred, b"after-restart").unwrap();
+        assert!(ica_pk.verify(b"after-restart", &sig, b""));
+        assert!(
+            !chain.p2p_cluster.suspected_replicas().contains(&2),
+            "a reachable replica missing an old bundle must stay reachable for new bundles"
+        );
+    }
+
+    /// On-chain `allocate_call_id` stops strictly below `VETKD_BASE_SESSION_LIMIT` (`2^56`) so
+    /// syscall IDs can never overlap `VETKD_RETRY_SHIFT` (`56..=62`), and
+    /// `derive_vetkd_with_live_quorum` fast-fails once fewer than `threshold` replicas remain.
+    #[test]
+    fn test_vetkd_session_and_call_id_reject_retry_bit_overlap() {
+        let mut rng = ChaCha20Rng::seed_from_u64(0x5E55_0001);
+        let (mut chain, _) = boot_test_sovereign_chain();
+        let proposer = AccountId::GATEWAY_PROPOSER;
+        let (alice, alice_sk) = open_test_staker(&mut chain, &mut rng, "a1", 0);
+        chain.faucet_credit_devnet(alice, None, 0, 500 * MICRO_QTN, 2_000).unwrap();
+
+        let scope = compute_kernel_vetkd_scope("dmsg-vault");
+        let identity = format!("{}:inbox/1", alice);
+        let ct = pq_vetkd_encrypt(&chain.vetkd_mpk, &scope, &identity, b"secret", &mut rng);
+        let (tpk, _) = generate_transport_keypair(&mut rng);
+
+        // Retry-bit overlap rejected directly on `derive_vetkd_with_live_quorum`.
+        for bad in [
+            crate::p2p_node::VETKD_BASE_SESSION_LIMIT,
+            crate::p2p_node::GATEWAY_VETKD_SESSION_NAMESPACE | crate::p2p_node::VETKD_BASE_SESSION_LIMIT,
+        ] {
+            let err = chain
+                .p2p_cluster
+                .derive_vetkd_with_live_quorum(bad, &scope, &identity, chain.vetkd_mpk.threshold, &ct, &tpk)
+                .unwrap_err();
+            assert!(err.contains("overlaps the retry bits"), "{err}");
+        }
+
+        // With 5 of 13 replicas down in the initial quorum `1..=9`, `derive_vetkd_with_live_quorum`
+        // fast-fails after 1 attempt rather than burning all 5 retry slots on known-dead nodes.
+        with_unreachable_replicas(&mut chain, &[1, 2, 3, 4, 5]);
+        let err = chain
+            .p2p_cluster
+            .derive_vetkd_with_live_quorum(42, &scope, &identity, chain.vetkd_mpk.threshold, &ct, &tpk)
+            .unwrap_err();
+        assert!(err.contains("VETKD_QUORUM_UNREACHABLE") && err.contains("after 1 attempts"), "{err}");
+
+        // On-chain `CallAppVaultDerive` fails pre-finality at `next_call_id == 2^56`.
+        let mut snap = chain.export_ledger_snapshot();
+        snap.next_call_id = crate::p2p_node::VETKD_BASE_SESSION_LIMIT;
+        chain.restore_ledger_snapshot(snap).unwrap();
+        let tx = sign_passkey_tx(
+            alice,
+            "a1",
+            1,
+            SystemPrimitivePayload::CallAppVaultDerive {
+                identity_suffix: "inbox/1".into(),
+                ciphertext: ct,
+                tpk,
+            },
+            Some(&alice_sk),
+            None,
+        );
+        let err = chain.produce_and_finalize_block(proposer, vec![tx]).unwrap_err();
+        assert!(err.contains("CALL_ID_SPACE_EXHAUSTED"), "{err}");
+    }
+
+    /// Replica `nonce_vault` stays bounded by `MAX_REPLICA_NONCE_VAULT` (256), evicting the oldest
+    /// unconsumed bundle IDs and marking them consumed so they cannot be re-provisioned.
+    #[test]
+    fn test_replica_nonce_vault_evicts_oldest_when_full() {
+        use crate::p2p_node::{
+            spawn_replica_tcp_daemon, NetworkedP2pCluster, MAX_REPLICA_NONCE_VAULT,
+        };
+        let mut rng = ChaCha20Rng::seed_from_u64(0xBA01_7001);
+        let (tr, mut reps) = run_distributed_keygen("vault-cap", 2, 3, &mut rng);
+        let (coord_pk, coord_sk) = keygen_ml_dsa_65(&mut rng);
+        let (addr, auth_pk) = spawn_replica_tcp_daemon(
+            tr.clone(),
+            reps.remove(&1).unwrap(),
+            None,
+            coord_pk.into_bytes(),
+            None,
+        );
+        let mut addrs = BTreeMap::new();
+        let mut pks = BTreeMap::new();
+        addrs.insert(1, addr);
+        pks.insert(1, auth_pk);
+        let cluster = NetworkedP2pCluster::new(addrs, pks, coord_sk.into_bytes());
+
+        let (_, base_shares) = PqPreSignatureStash::generate_bundle_with_id(
+            1,
+            &tr,
+            1,
+            NonceSamplingMode::UniformFipsBaseline,
+            &mut rng,
+        );
+        let template = base_shares[&1].clone();
+        let total = (MAX_REPLICA_NONCE_VAULT + 3) as u64;
+        for bid in 1..=total {
+            let mut sh = template.clone();
+            sh.bundle_id = bid;
+            cluster.provision_nonce_share(1, &sh).unwrap();
+        }
+        let health = cluster.query_cluster_health();
+        assert_eq!(health[0].available_bundles, MAX_REPLICA_NONCE_VAULT);
+        assert_eq!(health[0].consumed_bundles, 3);
+        // Evicted bundle #1 cannot be re-provisioned or overwritten.
+        let mut old = template;
+        old.bundle_id = 1;
+        let err = cluster.provision_nonce_share(1, &old).unwrap_err();
+        assert!(err.contains("consumed bundle_id"), "{err}");
+    }
+
     #[test]
     fn test_9_of_13_threshold_mldsa65_full_rank_blinding_and_fips204() {
         let mut rng = ChaCha20Rng::seed_from_u64(20261206);
@@ -794,10 +1230,10 @@ mod tests {
         assert!(cross_err.contains("VETKD_ZK_REJECTED"));
 
         // 2. Regression (v0.2.1 15-query chosen-u master key extraction, `u = M * e_0`): a victim's
-        //    proof cannot be transplanted onto a chosen `u`. The proof is relaxed, though: a FRESH
-        //    proof for a moderately sized `u` (`|e_1|` up to ~2^18) does verify, and the `2^45`
-        //    smudging is what keeps that harmless (see `pq_vetkd::tests::
-        //    relaxed_proof_admits_oversized_witnesses_so_smudging_must_dominate`).
+        //    proof cannot be transplanted onto a chosen `u`. Note that the proof is *relaxed* and
+        //    does NOT tightly bound `||(r, e_1)||_∞`: zero-mask proofs accept `|e_1| = 2^20 - 181`
+        //    on the first try, and offline challenge grinding on cosine eigenvectors admits even
+        //    larger witnesses (`pq_vetkd::tests::relaxed_proof_admits_zero_mask_and_eigenvector_witnesses`).
         let mut chosen_ct = ct.clone();
         chosen_ct.u_vec = (0..K_IBE)
             .map(|i| {
