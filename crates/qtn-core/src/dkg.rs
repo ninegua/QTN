@@ -272,3 +272,138 @@ pub fn proactive_refresh_shares<R: Rng>(
     }
     transcript.generation += 1;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ring::{center_mod, is_full_rank_k_ntt};
+    use crate::shamir::lagrange_coefficients;
+    use fips204::ml_dsa_65;
+    use fips204::traits::SerDes;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    fn interpolate_s1(reps: &BTreeMap<NodeId, ReplicaState>, subset: &[NodeId]) -> [Poly; L] {
+        let lam = lagrange_coefficients(subset);
+        core::array::from_fn(|j| {
+            subset
+                .iter()
+                .fold(Poly::ZERO, |acc, id| acc.add(&reps[id].s1_share[j].scale(lam[id])))
+        })
+    }
+
+    fn commitment(tr: &PqKeyTranscript, rep: &ReplicaState) -> [Poly; K] {
+        let ca = mat_vec_mul(&tr.a_hat, &rep.s1_share);
+        let cb = mat_vec_mul_k(&tr.pedersen_b_hat, &rep.s1_blind);
+        core::array::from_fn(|k| ca[k].add(&cb[k]))
+    }
+
+    #[test]
+    fn transcript_is_a_consistent_fips204_public_key() {
+        let mut rng = ChaCha20Rng::seed_from_u64(1);
+        let (tr, reps) = run_distributed_keygen("unit-dkg", 3, 5, &mut rng);
+        assert_eq!((tr.threshold, tr.num_parties, tr.generation), (3, 5, 1));
+        assert_eq!(tr.dealer_count, 3, "f + 1 = (5 - 3) + 1 dealers");
+        assert_eq!((reps.len(), tr.s1_commitments.len()), (5, 5));
+        assert_eq!(power2round_vec(&tr.t_full), (tr.t1, tr.t0));
+        assert_eq!(tr.pk_bytes, pk_encode(&tr.rho, &tr.t1));
+        assert_eq!(tr.tr, compute_tr(&tr.pk_bytes));
+        assert_eq!(tr.a_hat, expand_a(&tr.rho));
+        assert!(is_full_rank_k_ntt(&tr.pedersen_b_hat));
+        assert!(ml_dsa_65::PublicKey::try_from_bytes(tr.pk_bytes).is_ok());
+        // The dealer quorum never drops below 2, even for n-of-n committees.
+        assert_eq!(run_distributed_keygen("n-of-n", 2, 2, &mut rng).0.dealer_count, 2);
+        assert_eq!(run_distributed_keygen("4-of-7", 4, 7, &mut rng).0.dealer_count, 4);
+    }
+
+    #[test]
+    fn any_quorum_reconstructs_the_same_short_secret_key() {
+        let mut rng = ChaCha20Rng::seed_from_u64(2);
+        let (tr, reps) = run_distributed_keygen("unit-dkg-secret", 4, 7, &mut rng);
+        let s1 = interpolate_s1(&reps, &[1, 2, 3, 4]);
+        assert_eq!(s1, interpolate_s1(&reps, &[7, 5, 3, 2]));
+        assert!(s1.iter().all(|p| p.inf_norm() <= ETA));
+        // t = A*s1 + s2 with a short s2 as well.
+        let as1 = mat_vec_mul(&tr.a_hat, &s1);
+        let s2: [Poly; K] = core::array::from_fn(|i| tr.t_full[i].sub(&as1[i]));
+        assert!(s2.iter().all(|p| p.inf_norm() <= ETA));
+        // Uniform over the FULL [-ETA, ETA] range (2,816 samples, ~313 expected per value).
+        let mut hist = [0usize; 9];
+        for p in s1.iter().chain(s2.iter()) {
+            for &c in &p.0 {
+                hist[(center_mod(c) + ETA) as usize] += 1;
+            }
+        }
+        assert!(hist.iter().all(|&h| h > 200), "{hist:?}");
+        // Fewer than `threshold` shares do not interpolate the key.
+        assert_ne!(interpolate_s1(&reps, &[1, 2, 3]), s1);
+    }
+
+    #[test]
+    fn commitments_open_to_every_replica_share() {
+        let mut rng = ChaCha20Rng::seed_from_u64(3);
+        let (tr, reps) = run_distributed_keygen("unit-dkg-comm", 3, 5, &mut rng);
+        for (id, rep) in &reps {
+            assert_eq!(rep.node_id, *id);
+            assert_eq!(tr.s1_commitments[id], commitment(&tr, rep));
+        }
+    }
+
+    #[test]
+    fn keygen_is_reproducible_only_from_the_same_seed() {
+        let pk = |seed| run_distributed_keygen("x", 2, 3, &mut ChaCha20Rng::seed_from_u64(seed)).0.pk_bytes;
+        assert_eq!(pk(5), pk(5));
+        assert_ne!(pk(5), pk(6));
+    }
+
+    #[test]
+    fn proactive_refresh_rotates_shares_but_preserves_the_key() {
+        let mut rng = ChaCha20Rng::seed_from_u64(4);
+        let (mut tr, mut reps) = run_distributed_keygen("unit-refresh", 3, 5, &mut rng);
+        let pk = tr.pk_bytes;
+        let secret = interpolate_s1(&reps, &[1, 2, 3]);
+        let old_shares: BTreeMap<NodeId, [Poly; L]> = reps.iter().map(|(&id, r)| (id, r.s1_share)).collect();
+        let old_comms = tr.s1_commitments.clone();
+
+        proactive_refresh_shares(&mut tr, &mut reps, &mut rng);
+
+        assert_eq!((tr.pk_bytes, tr.generation), (pk, 2));
+        assert_eq!(interpolate_s1(&reps, &[1, 2, 3]), secret);
+        assert_eq!(interpolate_s1(&reps, &[3, 4, 5]), secret);
+        for (id, rep) in &reps {
+            assert_ne!(rep.s1_share, old_shares[id]);
+            assert_ne!(tr.s1_commitments[id], old_comms[id]);
+            assert_eq!(tr.s1_commitments[id], commitment(&tr, rep));
+        }
+        // Shares from different epochs do not combine.
+        let lam = lagrange_coefficients(&[1, 2, 3]);
+        let mixed: [Poly; L] = core::array::from_fn(|j| {
+            old_shares[&1][j]
+                .scale(lam[&1])
+                .add(&reps[&2].s1_share[j].scale(lam[&2]))
+                .add(&reps[&3].s1_share[j].scale(lam[&3]))
+        });
+        assert_ne!(mixed, secret);
+    }
+
+    #[test]
+    fn disputed_slot_openings_equal_the_online_response_masks() {
+        let mut rng = ChaCha20Rng::seed_from_u64(5);
+        let (_, reps) = run_distributed_keygen("unit-open", 3, 5, &mut rng);
+        let set = [1u32, 2, 4];
+        let (mz, mb) = reps[&2].open_disputed_slot_masks(&set, 77, 3);
+        assert_eq!(mz, reps[&2].prf_book.zero_sum_mask_vec::<L>(2, &set, b"online-z-resp", 77, 3));
+        assert_eq!(mb, reps[&2].prf_book.zero_sum_mask_vec::<K>(2, &set, b"online-b-open", 77, 3));
+        let (sum_z, sum_b) = set.iter().fold(([Poly::ZERO; L], [Poly::ZERO; K]), |(az, ab), id| {
+            let (z, b) = reps[id].open_disputed_slot_masks(&set, 77, 3);
+            (core::array::from_fn(|j| az[j].add(&z[j])), core::array::from_fn(|k| ab[k].add(&b[k])))
+        });
+        assert_eq!((sum_z, sum_b), ([Poly::ZERO; L], [Poly::ZERO; K]));
+    }
+
+    #[test]
+    #[should_panic(expected = "threshold >= 2")]
+    fn keygen_rejects_a_threshold_below_two() {
+        let _ = run_distributed_keygen("bad", 1, 3, &mut ChaCha20Rng::seed_from_u64(0));
+    }
+}

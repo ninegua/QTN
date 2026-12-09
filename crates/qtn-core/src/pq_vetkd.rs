@@ -9,11 +9,15 @@
 //!
 //! v0.3.0 eliminates all three breaks via:
 //! 1. **Mandatory Replica-Side Fiat-Shamir Short-MLWE Proof (`CiphertextZkProof`)**: Every ciphertext
-//!    proves knowledge of short `(r, e_1)` satisfying `A^T r + e_1 = u (mod Q_C)` with challenge
+//!    proves knowledge of a short `(r, e_1)` satisfying `A^T r + e_1 = u (mod Q_C)` with challenge
 //!    `c` (`weight = 60`, `257-bit` entropy) strictly bound to `(rho_ibe, enforced_scope,
-//!    enforced_identity, u_vec, v_poly, encrypted_payload, t_zk)`. Every replica rejects crafted
-//!    `u` vectors, tampered payloads, or cross-contract/cross-identity replays **BEFORE** computing
-//!    any partial decryption share.
+//!    enforced_identity, u_vec, v_poly, encrypted_payload, t_zk)`. Every replica rejects tampered
+//!    payloads, cross-contract/cross-identity replays, transplanted proofs and grossly oversized
+//!    `u` vectors **BEFORE** computing any partial decryption share. The proof is *relaxed*: it
+//!    bounds the witness only loosely (a requester can prove e.g. `|e_1| = 2^18`, honest bound `3`;
+//!    pinned by `tests::relaxed_proof_admits_oversized_witnesses_so_smudging_must_dominate`), so
+//!    chosen-`u` key extraction is prevented by the `2^45` noise flooding (item 2) together with
+//!    the per-key derivation cap (`p2p_node::MAX_VETKD_DERIVATIONS_PER_KEY`), not by the proof alone.
 //! 2. **52-bit NTT Ring `Q_C = 2^52 - 4095`, `K_IBE = 10` (`N = 2,560`)**:
 //!    - Master secret `S^(0), S^(1), E^(0), E^(1) ~ U[-4, 4]` from `f + 1` dealers mod `9`
 //!      (**~146.6-bit classical / ~133.0-bit quantum** MLWE).
@@ -754,8 +758,10 @@ pub fn pq_vetkd_encrypt<R: Rng>(
 }
 
 /// Publicly verifies a ciphertext's Fiat-Shamir short-MLWE well-formedness proof against the
-/// **kernel-enforced** `(enforced_scope, enforced_identity)` — rejecting chosen-`u` queries,
-/// linear combinations of victim ciphertexts, tampered payloads, and cross-contract replays!
+/// **kernel-enforced** `(enforced_scope, enforced_identity)` — rejecting linear combinations of
+/// victim ciphertexts, tampered payloads, transplanted proofs and cross-contract replays. The proof
+/// is relaxed (see the module docs): a moderately oversized chosen `u` still verifies, so defence
+/// against chosen-`u` queries rests on noise flooding and the per-key derivation cap.
 pub fn verify_ciphertext_zk_proof(
     mpk: &PqVetKdMasterPublicKey,
     enforced_scope: &str,
@@ -827,7 +833,9 @@ pub fn replica_derive_encrypted_vetkd_share<R: Rng>(
         return Err(format!("replica {} not in signer_set", rep.node_id));
     }
 
-    // Mandatory pre-decryption ZK check (blocks chosen-u, 2-query linear combos, & cross-scope replay!)
+    // Mandatory pre-decryption ZK check: blocks cross-scope replay, tampering and linear combos of
+    // victim ciphertexts. A chosen `u` is only loosely bounded (relaxed proof); the smudging below
+    // is what keeps such queries from leaking the master key.
     let u_vec = verify_ciphertext_zk_proof(&rep.mpk, enforced_scope, enforced_identity, ct)?;
     let b_tpk = wire_vec_to_array(&tpk.b_tpk, "tpk.b_tpk")?;
 
@@ -893,6 +901,9 @@ pub fn aggregate_encrypted_vetkd_shares(
     shares: &[ReplicaEncryptedVetKdShare],
     expected_threshold: usize,
 ) -> Result<AggregatedEncryptedVetKdShare, String> {
+    if shares.is_empty() {
+        return Err("no vetKD shares to aggregate".into());
+    }
     if shares.len() != expected_threshold {
         return Err(format!(
             "expected {} vetKD shares, got {}",
@@ -1005,4 +1016,448 @@ pub fn client_decrypt_with_vetkd_share(
         .collect();
     k_stream.zeroize();
     Ok(plaintext)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shamir::setup_pairwise_prf_network;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    const SCOPE: &str = "sys:vetkd::unit";
+    const ID: &str = "acct:vault-1";
+
+    type Shares = BTreeMap<NodeId, ReplicaVetKdShare>;
+
+    /// `3-of-5` vetKD committee (production uses `9-of-13`; the algebra is identical).
+    fn setup(seed: u64) -> (PqVetKdMasterPublicKey, Shares, ChaCha20Rng) {
+        let mut rng = ChaCha20Rng::seed_from_u64(seed);
+        let prf = setup_pairwise_prf_network(5, &mut rng);
+        let (mpk, reps) = run_pq_vetkd_dkg(3, 5, &prf, &mut rng);
+        (mpk, reps, rng)
+    }
+
+    fn wire(polys: &[Poly64]) -> Vec<WirePoly64> {
+        polys.iter().map(WirePoly64::from).collect()
+    }
+
+    /// Reconstructs `s0` (or `s1` when `second`) from a quorum of replica shares.
+    fn reconstruct(reps: &Shares, set: &[NodeId], second: bool) -> [Poly64; K_IBE] {
+        let lam = lagrange_qc(set);
+        core::array::from_fn(|i| {
+            set.iter().fold(Poly64::zero(), |acc, id| {
+                let share = if second { &reps[id].s1_share[i] } else { &reps[id].s0_share[i] };
+                acc.add(&share.scale(lam[id]))
+            })
+        })
+    }
+
+    fn derive_shares(
+        reps: &Shares,
+        set: &[NodeId],
+        session: u64,
+        ct: &PqVetKdCiphertext,
+        tpk: &PqTransportPublicKey,
+        rng: &mut ChaCha20Rng,
+    ) -> Vec<ReplicaEncryptedVetKdShare> {
+        set.iter()
+            .map(|id| replica_derive_encrypted_vetkd_share(&reps[id], set, session, SCOPE, ID, ct, tpk, rng).unwrap())
+            .collect()
+    }
+
+    fn threshold_decrypt(
+        mpk: &PqVetKdMasterPublicKey,
+        reps: &Shares,
+        set: &[NodeId],
+        session: u64,
+        ct: &PqVetKdCiphertext,
+        rng: &mut ChaCha20Rng,
+    ) -> Result<Vec<u8>, String> {
+        let (tpk, tsk) = generate_transport_keypair(rng);
+        let agg = aggregate_encrypted_vetkd_shares(&derive_shares(reps, set, session, ct, &tpk, rng), set.len())?;
+        client_decrypt_with_vetkd_share(mpk, &tsk, ct, &agg)
+    }
+
+    #[test]
+    fn qc_ring_ntt_matches_schoolbook_product_and_transpose_identity() {
+        let mut rng = ChaCha20Rng::seed_from_u64(1);
+        let q = Q_C as i128;
+        for _ in 0..2 {
+            let a = Poly64((0..256).map(|_| rng.random_range(0..Q_C)).collect());
+            let b = Poly64((0..256).map(|_| rng.random_range(0..Q_C)).collect());
+            assert_eq!(a.ntt().inv_ntt(), a);
+            let mut acc = vec![0i128; 256];
+            for i in 0..256 {
+                for j in 0..256 {
+                    let prod = a.0[i] as i128 * b.0[j] as i128 % q;
+                    if i + j < 256 {
+                        acc[i + j] = (acc[i + j] + prod) % q;
+                    } else {
+                        acc[i + j - 256] = (acc[i + j - 256] - prod) % q;
+                    }
+                }
+            }
+            assert_eq!(a.mul_negacyclic(&b), Poly64(acc.into_iter().map(mod_qc).collect()));
+        }
+        // Decryption relies on <A s, r> = <s, A^T r>.
+        let a_hat = expand_matrix_ntt_qc::<K_IBE, K_IBE>(&[9u8; 32], b"unit/");
+        let s: [Poly64; K_IBE] = core::array::from_fn(|i| sample_uniform_short_det(&[1; 32], 1, i as u8));
+        let r: [Poly64; K_IBE] = core::array::from_fn(|i| sample_uniform_short_det(&[2; 32], 2, i as u8));
+        assert_eq!(
+            inner_prod_ntt(&mat_vec_ntt_qc(&a_hat, &s), &r),
+            inner_prod_ntt(&s, &mat_transpose_vec_ntt_qc(&a_hat, &r))
+        );
+    }
+
+    #[test]
+    fn seed_encoding_tolerates_any_noise_below_a_quarter_modulus() {
+        let sigma: [u8; 32] = core::array::from_fn(|i| (i as u8).wrapping_mul(37) ^ 0xA5);
+        let encoded = encode_seed_poly(&sigma);
+        assert_eq!(decode_seed_poly(&encoded), sigma);
+        let shifted = |noise: i64| encoded.add(&Poly64(vec![mod_qc(noise as i128); 256]));
+        for noise in [1, -1, 1 << 48, -(1 << 48), Q_C / 4 - 1, -(Q_C / 4 - 1)] {
+            assert_eq!(decode_seed_poly(&shifted(noise)), sigma, "noise {noise}");
+        }
+        assert_ne!(decode_seed_poly(&shifted(Q_C / 4 + 1)), sigma);
+    }
+
+    #[test]
+    fn short_sampler_is_deterministic_bounded_and_uniform() {
+        let p = sample_uniform_short_det(&[7; 32], 3, 1);
+        assert_eq!(p, sample_uniform_short_det(&[7; 32], 3, 1));
+        assert_ne!(p, sample_uniform_short_det(&[7; 32], 3, 2));
+        assert_ne!(p, sample_uniform_short_det(&[7; 32], 4, 1));
+        assert_ne!(p, sample_uniform_short_det(&[8; 32], 3, 1));
+        let mut hist = [0usize; 7];
+        for idx in 0..40u8 {
+            for &c in &sample_uniform_short_det(&[7; 32], 9, idx).0 {
+                let v = center_qc(c);
+                assert!((-ENC_ETA..=ENC_ETA).contains(&v));
+                hist[(v + ENC_ETA) as usize] += 1;
+            }
+        }
+        assert!(hist.iter().all(|&h| h > 1200), "{hist:?}");
+    }
+
+    #[test]
+    fn identity_tags_are_sparse_ternary_and_length_prefixed() {
+        let h = hash_identity_to_sparse_poly("scope", "id");
+        let nonzero: Vec<i64> = h.0.iter().copied().filter(|&c| c != 0).collect();
+        assert_eq!(nonzero.len(), ID_TAG_WEIGHT);
+        assert!(nonzero.iter().all(|&c| c == 1 || c == Q_C - 1));
+        assert_eq!(h, hash_identity_to_sparse_poly("scope", "id"));
+        assert_ne!(h, hash_identity_to_sparse_poly("scope", "id2"));
+        assert_ne!(h, hash_identity_to_sparse_poly("scope2", "id"));
+        assert_ne!(hash_identity_to_sparse_poly("ab", "c"), hash_identity_to_sparse_poly("a", "bc"));
+    }
+
+    #[test]
+    fn shamir_shares_and_pairwise_masks_over_q_c() {
+        let mut rng = ChaCha20Rng::seed_from_u64(5);
+        let secret: [Poly64; K_IBE] = core::array::from_fn(|i| sample_uniform_short_det(&[3; 32], 0, i as u8));
+        let shares = share_poly64_vec(&secret, 3, 5, &mut rng);
+        for set in [[1u32, 2, 3], [5, 3, 1], [2, 4, 5]] {
+            let lam = lagrange_qc(&set);
+            assert_eq!(lam.values().fold(0i64, |acc, &l| mod_qc(acc as i128 + l as i128)), 1);
+            let rec: [Poly64; K_IBE] = core::array::from_fn(|i| {
+                set.iter().fold(Poly64::zero(), |acc, id| acc.add(&shares[id][i].scale(lam[id])))
+            });
+            assert_eq!(rec, secret, "quorum {set:?}");
+        }
+        let books = setup_pairwise_prf_network(5, &mut rng);
+        let set = [2u32, 3, 5];
+        let total = set.iter().fold(Poly64::zero(), |acc, &id| acc.add(&prf_vetkd_mask_qc(&books[&id], id, &set, 77)));
+        assert_eq!(total, Poly64::zero());
+        let mine = prf_vetkd_mask_qc(&books[&2], 2, &set, 77);
+        assert!(mine.is_canonical() && mine != Poly64::zero());
+        assert_ne!(mine, prf_vetkd_mask_qc(&books[&2], 2, &set, 78));
+        assert_ne!(mine, prf_vetkd_mask_qc(&books[&2], 2, &[1, 2, 3], 77));
+    }
+
+    #[test]
+    fn master_and_identity_keys_are_short_mlwe_instances() {
+        let (mpk, reps, _) = setup(6);
+        assert_eq!((mpk.threshold, mpk.num_parties, mpk.dealer_count), (3, 5, 3));
+        let p0 = wire_vec_to_array(&mpk.p0_master, "p0").unwrap();
+        let p1 = wire_vec_to_array(&mpk.p1_master, "p1").unwrap();
+        let (s0, s1) = (reconstruct(&reps, &[1, 4, 5], false), reconstruct(&reps, &[1, 4, 5], true));
+        assert_eq!(s0, reconstruct(&reps, &[2, 3, 5], false));
+        assert_eq!(s1, reconstruct(&reps, &[3, 2, 1], true));
+        assert!(s0.iter().chain(s1.iter()).all(|p| p.inf_norm() <= MASTER_ETA));
+        let a_hat = expand_matrix_ntt_qc::<K_IBE, K_IBE>(&mpk.rho_ibe, b"QTN-IBE-MASTER-A-V3/");
+        let (as0, as1) = (mat_vec_ntt_qc(&a_hat, &s0), mat_vec_ntt_qc(&a_hat, &s1));
+        assert!((0..K_IBE).all(|i| p0[i].sub(&as0[i]).inf_norm() <= MASTER_ETA));
+        assert!((0..K_IBE).all(|i| p1[i].sub(&as1[i]).inf_norm() <= MASTER_ETA));
+        // P_id = P0 + h_id * P1 = A * S_id + E_id with S_id, E_id bounded by ETA * (1 + weight).
+        let h = hash_identity_to_sparse_poly(SCOPE, ID);
+        let s_id: [Poly64; K_IBE] = core::array::from_fn(|i| s0[i].add(&h.mul_negacyclic(&s1[i])));
+        let p_id = derive_scoped_pk(&mpk, SCOPE, ID).unwrap();
+        let a_sid = mat_vec_ntt_qc(&a_hat, &s_id);
+        let bound = MASTER_ETA * (1 + ID_TAG_WEIGHT as i64);
+        assert!((0..K_IBE).all(|i| s_id[i].inf_norm() <= bound && p_id[i].sub(&a_sid[i]).inf_norm() <= bound));
+    }
+
+    #[test]
+    fn transport_keys_are_well_formed_and_structurally_validated() {
+        let mut rng = ChaCha20Rng::seed_from_u64(7);
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        assert!(tpk.validate().is_ok());
+        assert!(tsk.s_tpk.iter().all(|p| p.inf_norm() <= ENC_ETA));
+        let a = expand_matrix_ntt_qc::<K_IBE, K_IBE>(&tpk.rho_tpk, b"QTN-TPK-A-V3/");
+        let b = wire_vec_to_array(&tpk.b_tpk, "b").unwrap();
+        let a_s = mat_vec_ntt_qc(&a, &tsk.s_tpk);
+        assert!((0..K_IBE).all(|i| b[i].sub(&a_s[i]).inf_norm() <= ENC_ETA));
+        let broken = |f: &dyn Fn(&mut PqTransportPublicKey)| {
+            let mut t = tpk.clone();
+            f(&mut t);
+            t.validate().is_err()
+        };
+        assert!(broken(&|t: &mut PqTransportPublicKey| {
+            t.b_tpk.pop();
+        }));
+        assert!(broken(&|t: &mut PqTransportPublicKey| t.b_tpk[3].0[7] = Q_C));
+        assert!(broken(&|t: &mut PqTransportPublicKey| t.b_tpk[0].0[0] = -1));
+        assert!(broken(&|t: &mut PqTransportPublicKey| t.b_tpk[0].0.push(0)));
+    }
+
+    #[test]
+    fn threshold_decryption_roundtrips_for_any_quorum_and_payload_size() {
+        let (mpk, reps, mut rng) = setup(8);
+        let quorums: [&[NodeId]; 2] = [&[1, 2, 3], &[5, 2, 4]];
+        for (i, len) in [0usize, 1, 32, 300].into_iter().enumerate() {
+            let msg: Vec<u8> = (0..len).map(|k| (k * 7 + i) as u8).collect();
+            let ct = pq_vetkd_encrypt(&mpk, SCOPE, ID, &msg, &mut rng);
+            assert_eq!(ct.encrypted_payload.len(), len);
+            let out = threshold_decrypt(&mpk, &reps, quorums[i % 2], 100 + i as u64, &ct, &mut rng);
+            assert_eq!(out.unwrap(), msg, "payload length {len}");
+        }
+        let a = pq_vetkd_encrypt(&mpk, SCOPE, ID, b"same", &mut rng);
+        let b = pq_vetkd_encrypt(&mpk, SCOPE, ID, b"same", &mut rng);
+        assert_ne!(a.u_vec, b.u_vec, "encryption must be randomized");
+        assert_ne!(a.encrypted_payload, b.encrypted_payload);
+    }
+
+    #[test]
+    fn ciphertext_proof_binds_context_and_every_component() {
+        let (mpk, _, mut rng) = setup(9);
+        let ct = pq_vetkd_encrypt(&mpk, SCOPE, ID, b"secret", &mut rng);
+        assert!(verify_ciphertext_zk_proof(&mpk, SCOPE, ID, &ct).is_ok());
+        let err = |c: &PqVetKdCiphertext, scope: &str, id: &str| verify_ciphertext_zk_proof(&mpk, scope, id, c).unwrap_err();
+        assert!(err(&ct, "sys:vetkd::other", ID).contains("binding mismatch"));
+        assert!(err(&ct, SCOPE, "acct:vault-2").contains("binding mismatch"));
+        let tampered = |f: &dyn Fn(&mut PqVetKdCiphertext)| {
+            let mut c = ct.clone();
+            f(&mut c);
+            err(&c, SCOPE, ID)
+        };
+        let bump = |x: &mut i64| *x = (*x + 1) % Q_C;
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| c.encrypted_payload[0] ^= 1).contains("binding mismatch"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| bump(&mut c.v_poly.0[5])).contains("binding mismatch"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| bump(&mut c.u_vec[2].0[9])).contains("binding mismatch"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| bump(&mut c.zk_proof.t_zk[0].0[0])).contains("binding mismatch"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| c.zk_proof.c_hash = ByteArray::new([0; 32])).contains("binding mismatch"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| bump(&mut c.zk_proof.z_r[1].0[1])).contains("algebraic proof"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| c.zk_proof.z_e[0].0[0] = ZK_VERIFY_BOUND).contains("norm bound"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| {
+            c.u_vec.pop();
+        })
+        .contains("vector length"));
+        assert!(tampered(&|c: &mut PqVetKdCiphertext| c.v_poly.0[0] = Q_C).contains("non-canonical"));
+        // The CCA tag is checked by the requester after decryption, not by the replica-side proof.
+        let mut tag = ct.clone();
+        tag.bchk_cca_tag = ByteArray::new([0; 32]);
+        assert!(verify_ciphertext_zk_proof(&mpk, SCOPE, ID, &tag).is_ok());
+    }
+
+    #[test]
+    fn replicas_refuse_requests_outside_their_mandate() {
+        let (mpk, reps, mut rng) = setup(10);
+        let ct = pq_vetkd_encrypt(&mpk, SCOPE, ID, b"x", &mut rng);
+        let (tpk, _) = generate_transport_keypair(&mut rng);
+        let mut bad_tpk = tpk.clone();
+        bad_tpk.b_tpk.truncate(3);
+        let mut call = |set: &[NodeId], scope: &str, tpk: &PqTransportPublicKey| {
+            replica_derive_encrypted_vetkd_share(&reps[&2], set, 1, scope, ID, &ct, tpk, &mut rng)
+        };
+        assert!(call(&[1, 2, 3], SCOPE, &tpk).is_ok());
+        assert!(call(&[1, 3, 4], SCOPE, &tpk).unwrap_err().contains("not in signer_set"));
+        assert!(call(&[1, 2], SCOPE, &tpk).unwrap_err().contains("length"));
+        assert!(call(&[2, 2, 3], SCOPE, &tpk).unwrap_err().contains("duplicate"));
+        assert!(call(&[1, 2, 3], "sys:vetkd::other", &tpk).unwrap_err().contains("VETKD_ZK_REJECTED"));
+        assert!(call(&[1, 2, 3], SCOPE, &bad_tpk).unwrap_err().contains("tpk.b_tpk"));
+    }
+
+    #[test]
+    fn aggregation_rejects_inconsistent_share_sets() {
+        let (mpk, reps, mut rng) = setup(11);
+        let ct = pq_vetkd_encrypt(&mpk, SCOPE, ID, b"x", &mut rng);
+        let (tpk, _) = generate_transport_keypair(&mut rng);
+        let shares = derive_shares(&reps, &[1, 2, 3], 7, &ct, &tpk, &mut rng);
+        assert!(aggregate_encrypted_vetkd_shares(&shares, 3).is_ok());
+        let err = |s: &[ReplicaEncryptedVetKdShare], t: usize| aggregate_encrypted_vetkd_shares(s, t).unwrap_err();
+        assert!(err(&[], 0).contains("no vetKD shares"));
+        assert!(err(&shares[..2], 3).contains("expected 3"));
+        let mut dup = shares.clone();
+        dup[2] = shares[0].clone();
+        assert!(err(&dup, 3).contains("duplicate"));
+        let mut session = shares.clone();
+        session[1].session_id = 8;
+        assert!(err(&session, 3).contains("session_id"));
+        let mut noncanonical = shares.clone();
+        noncanonical[0].c2.0[0] = Q_C;
+        assert!(err(&noncanonical, 3).contains("non-canonical"));
+        let mut short = shares.clone();
+        short[0].c1.pop();
+        assert!(err(&short, 3).contains("vector length"));
+    }
+
+    #[test]
+    fn client_rejects_wrong_keys_tampered_tags_and_foreign_shares() {
+        let (mpk, reps, mut rng) = setup(12);
+        let ct = pq_vetkd_encrypt(&mpk, SCOPE, ID, b"top secret", &mut rng);
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        let (_, other_tsk) = generate_transport_keypair(&mut rng);
+        let agg = aggregate_encrypted_vetkd_shares(&derive_shares(&reps, &[1, 3, 5], 11, &ct, &tpk, &mut rng), 3).unwrap();
+        assert_eq!(client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg).unwrap(), b"top secret");
+        assert!(client_decrypt_with_vetkd_share(&mpk, &other_tsk, &ct, &agg).unwrap_err().contains("FO re-encryption"));
+        let mut tag = ct.clone();
+        tag.bchk_cca_tag = ByteArray::new([0; 32]);
+        assert!(client_decrypt_with_vetkd_share(&mpk, &tsk, &tag, &agg).unwrap_err().contains("BCHK"));
+        let another = pq_vetkd_encrypt(&mpk, SCOPE, ID, b"top secret", &mut rng);
+        assert!(client_decrypt_with_vetkd_share(&mpk, &tsk, &another, &agg).unwrap_err().contains("FO re-encryption"));
+        let mut relabelled = ct.clone();
+        relabelled.identity = "acct:vault-2".into();
+        assert!(client_decrypt_with_vetkd_share(&mpk, &tsk, &relabelled, &agg).unwrap_err().contains("VETKD_ZK_REJECTED"));
+    }
+
+    #[test]
+    fn every_share_must_be_computed_for_the_same_quorum() {
+        let (mpk, reps, mut rng) = setup(13);
+        let ct = pq_vetkd_encrypt(&mpk, SCOPE, ID, b"quorum", &mut rng);
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        let mut shares = derive_shares(&reps, &[1, 2, 3], 21, &ct, &tpk, &mut rng);
+        // Replica #3 answers for another quorum: Lagrange weights and masks no longer cancel.
+        shares[2] = replica_derive_encrypted_vetkd_share(&reps[&3], &[1, 3, 4], 21, SCOPE, ID, &ct, &tpk, &mut rng).unwrap();
+        let agg = aggregate_encrypted_vetkd_shares(&shares, 3).unwrap();
+        assert!(client_decrypt_with_vetkd_share(&mpk, &tsk, &ct, &agg).is_err());
+    }
+
+    #[test]
+    fn share_authentication_bytes_cover_every_field_but_the_signature() {
+        let base = ReplicaEncryptedVetKdShare {
+            node_id: 1,
+            session_id: 2,
+            c1: vec![WirePoly64(vec![1; 256]); K_IBE],
+            c2: WirePoly64(vec![2; 256]),
+            replica_sig_hex: String::new(),
+        };
+        let digest = base.signing_bytes("s", "i");
+        assert_eq!(digest.len(), 32);
+        assert_ne!(digest, base.signing_bytes("s2", "i"));
+        assert_ne!(digest, base.signing_bytes("s", "i2"));
+        assert_ne!(base.signing_bytes("ab", "c"), base.signing_bytes("a", "bc"));
+        let changed = |f: &dyn Fn(&mut ReplicaEncryptedVetKdShare)| {
+            let mut s = base.clone();
+            f(&mut s);
+            s.signing_bytes("s", "i")
+        };
+        assert_ne!(digest, changed(&|s: &mut ReplicaEncryptedVetKdShare| s.node_id = 9));
+        assert_ne!(digest, changed(&|s: &mut ReplicaEncryptedVetKdShare| s.session_id = 9));
+        assert_ne!(digest, changed(&|s: &mut ReplicaEncryptedVetKdShare| s.c2.0[0] = 3));
+        assert_ne!(digest, changed(&|s: &mut ReplicaEncryptedVetKdShare| s.c1[4].0[100] = 7));
+        assert_eq!(digest, changed(&|s: &mut ReplicaEncryptedVetKdShare| s.replica_sig_hex = "ab".into()));
+    }
+
+    #[test]
+    fn wire_types_roundtrip_through_cbor() {
+        let (mpk, _, mut rng) = setup(15);
+        let ct = pq_vetkd_encrypt(&mpk, SCOPE, ID, b"cbor", &mut rng);
+        let (tpk, _) = generate_transport_keypair(&mut rng);
+        let ct_back: PqVetKdCiphertext = cbor2::from_slice(&cbor2::to_vec(&ct).unwrap()).unwrap();
+        let mpk_back: PqVetKdMasterPublicKey = cbor2::from_slice(&cbor2::to_vec(&mpk).unwrap()).unwrap();
+        let tpk_back: PqTransportPublicKey = cbor2::from_slice(&cbor2::to_vec(&tpk).unwrap()).unwrap();
+        assert_eq!((ct_back, mpk_back, tpk_back), (ct.clone(), mpk, tpk));
+        assert_eq!(ct.compact_wire_bytes(), (2 * K_IBE + 1) * 1664 + 2 * K_IBE * 672 + 4 + 64);
+    }
+
+    #[test]
+    fn noise_budget_keeps_threshold_decryption_deterministic() {
+        // Worst case per coefficient for a quorum of `t` replicas:
+        // t * (SMUDGE_BOUND + transport noise) + |<E_id, r> - <S_id, e1> + e2|.
+        let n = (K_IBE * 256) as i128;
+        let id_bound = (MASTER_ETA * (1 + ID_TAG_WEIGHT as i64)) as i128;
+        let ibe = 2 * n * id_bound * ENC_ETA as i128 + ENC_ETA as i128;
+        let transport = 2 * n * (ENC_ETA * ENC_ETA) as i128 + ENC_ETA as i128;
+        let worst = |t: i128| t * (SMUDGE_BOUND as i128 + transport) + ibe;
+        let quarter = (Q_C / 4) as i128;
+        assert!(worst(9) < quarter, "deployed 9-of-13 quorum");
+        assert!(worst(31) < quarter && worst(32) >= quarter, "smudging supports quorums up to 31");
+    }
+
+    /// Characterizes the limitation documented at `p2p_node::MAX_VETKD_DERIVATIONS_PER_KEY`: the
+    /// Fiat-Shamir proof is *relaxed* and accepts witnesses far above the honest `|e1| <= 3`. A
+    /// requester can prove `u = M * X^0` (`r = 0`, `e1 = M`) and replicas answer with
+    /// `M * S_id[0] + smudge`, so noise flooding — not the proof — hides the master key: the
+    /// per-query signal must stay far below the smudging noise.
+    #[test]
+    fn relaxed_proof_admits_oversized_witnesses_so_smudging_must_dominate() {
+        let (mpk, reps, mut rng) = setup(17);
+        let m: i64 = 1 << 16;
+        let mut u: [Poly64; K_IBE] = core::array::from_fn(|_| Poly64::zero());
+        u[0].0[0] = m;
+        let (v, payload) = (Poly64::zero(), Vec::<u8>::new());
+        let a_hat = expand_matrix_ntt_qc::<K_IBE, K_IBE>(&mpk.rho_ibe, b"QTN-IBE-MASTER-A-V3/");
+        let u_hat: Vec<NttPoly64> = u.iter().map(Poly64::ntt).collect();
+        let mask = |rng: &mut ChaCha20Rng| -> [Poly64; K_IBE] {
+            core::array::from_fn(|_| {
+                Poly64(
+                    (0..256)
+                        .map(|_| mod_qc(rng.random_range(-ZK_MASK_BOUND..=ZK_MASK_BOUND) as i128))
+                        .collect(),
+                )
+            })
+        };
+        let proof = loop {
+            let (y_r, y_e) = (mask(&mut rng), mask(&mut rng));
+            let at_yr = mat_transpose_vec_ntt_qc(&a_hat, &y_r);
+            let t_zk: [Poly64; K_IBE] = core::array::from_fn(|i| at_yr[i].add(&y_e[i]));
+            let c_hash = compute_zk_challenge_hash(&mpk.rho_ibe, SCOPE, ID, &u, &v, &payload, &t_zk);
+            let c_hat = sample_sparse_poly_qc(&c_hash, b"QTN-VETKD-ZK-POLY-V3/", ID_TAG_WEIGHT).ntt();
+            let z_e: [Poly64; K_IBE] =
+                core::array::from_fn(|i| y_e[i].add(&c_hat.pointwise_mul(&u_hat[i]).inv_ntt()));
+            if y_r.iter().chain(z_e.iter()).all(|p| p.inf_norm() < ZK_VERIFY_BOUND) {
+                break CiphertextZkProof {
+                    c_hash: ByteArray::new(c_hash),
+                    t_zk: wire(&t_zk),
+                    z_r: wire(&y_r),
+                    z_e: wire(&z_e),
+                };
+            }
+        };
+        let ct = PqVetKdCiphertext {
+            canister_scope: SCOPE.into(),
+            identity: ID.into(),
+            u_vec: wire(&u),
+            v_poly: WirePoly64::from(&v),
+            encrypted_payload: ByteBuf::from(payload),
+            bchk_cca_tag: ByteArray::new([0; 32]),
+            zk_proof: proof,
+        };
+        assert!(verify_ciphertext_zk_proof(&mpk, SCOPE, ID, &ct).is_ok(), "|e1| = 2^16 is accepted");
+
+        let set = [1u32, 2, 3];
+        let (tpk, tsk) = generate_transport_keypair(&mut rng);
+        let agg = aggregate_encrypted_vetkd_shares(&derive_shares(&reps, &set, 5, &ct, &tpk, &mut rng), 3).unwrap();
+        let c1 = wire_vec_to_array(&agg.c1_sum, "c1").unwrap();
+        let d = agg.c2_sum.try_to_poly_canonical().unwrap().sub(&inner_prod_ntt(&tsk.s_tpk, &c1));
+        let (s0, s1) = (reconstruct(&reps, &set, false), reconstruct(&reps, &set, true));
+        let signal = s0[0].add(&hash_identity_to_sparse_poly(SCOPE, ID).mul_negacyclic(&s1[0])).scale(m);
+        let noise = d.sub(&signal);
+        assert!(noise.inf_norm() <= 3 * SMUDGE_BOUND + (1 << 20));
+        let peak_signal = signal.inf_norm() as u128;
+        let noise_energy: u128 = noise.0.iter().map(|&c| (center_qc(c) as i128).pow(2) as u128).sum();
+        // RMS(noise) > 2^18 * max|signal|  <=>  energy / 256 > (max|signal| << 18)^2
+        assert!(noise_energy / 256 > (peak_signal << 18).pow(2), "energy {noise_energy}, peak {peak_signal}");
+    }
 }

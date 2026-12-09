@@ -276,3 +276,140 @@ impl PairwisePrfBook {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand::seq::SliceRandom;
+    use rand::SeedableRng;
+    use rand_chacha::ChaCha20Rng;
+
+    fn random_poly(rng: &mut ChaCha20Rng) -> Poly {
+        Poly(core::array::from_fn(|_| rng.random_range(0..Q)))
+    }
+
+    fn interpolate<const N: usize>(shares: &BTreeMap<NodeId, [Poly; N]>, subset: &[NodeId]) -> [Poly; N] {
+        let lam = lagrange_coefficients(subset);
+        core::array::from_fn(|j| {
+            subset
+                .iter()
+                .fold(Poly::ZERO, |acc, id| acc.add(&shares[id][j].scale(lam[id])))
+        })
+    }
+
+    #[test]
+    fn any_threshold_subset_reconstructs_and_smaller_subsets_do_not() {
+        let mut rng = ChaCha20Rng::seed_from_u64(11);
+        let secret: [Poly; 3] = core::array::from_fn(|_| random_poly(&mut rng));
+        for (t, n) in [(2usize, 3usize), (3, 5), (9, 13)] {
+            let shares = share_poly_vec(&secret, t, n, &mut rng);
+            assert_eq!(shares.len(), n);
+            assert!(shares.keys().copied().eq(1..=n as u32));
+            for trial in 0..4 {
+                let mut ids: Vec<NodeId> = (1..=n as u32).collect();
+                ids.shuffle(&mut rng);
+                assert_eq!(interpolate(&shares, &ids[..t]), secret, "{t}-of-{n} trial {trial}");
+                assert_ne!(interpolate(&shares, &ids[..t - 1]), secret, "{t}-of-{n} trial {trial}");
+            }
+        }
+    }
+
+    #[test]
+    fn threshold_one_degenerates_to_replication() {
+        let mut rng = ChaCha20Rng::seed_from_u64(12);
+        let secret = Poly(core::array::from_fn(|i| mod_q(i as i64 - 128)));
+        let shares = share_poly(&secret, 1, 4, &mut rng);
+        assert!(shares.values().all(|s| *s == secret));
+    }
+
+    #[test]
+    fn lagrange_coefficients_interpolate_constants_and_ignore_order() {
+        let sets: [&[NodeId]; 4] = [&[1, 2], &[3, 7, 11], &[1, 2, 3, 4, 5, 6, 7, 8, 9], &[13, 1, 5, 9, 2, 8, 4, 12, 6]];
+        for set in sets {
+            let lam = lagrange_coefficients(set);
+            assert_eq!(lam.len(), set.len());
+            let sum = lam.values().fold(0i64, |acc, &l| mod_q(acc + l as i64) as i64);
+            assert_eq!(sum, 1, "sum of lambda_i(0) must be 1 for {set:?}");
+            let reversed: Vec<NodeId> = set.iter().rev().copied().collect();
+            assert_eq!(lagrange_coefficients(&reversed), lam);
+        }
+    }
+
+    #[test]
+    fn modular_inverse_and_exponentiation() {
+        for a in [1i32, 2, 3, 1753, 4_190_208, Q - 1] {
+            assert_eq!(mod_q(a as i64 * inv_mod_q(a) as i64), 1, "a = {a}");
+        }
+        assert_eq!(inv_mod_q(-1), Q - 1);
+        assert_eq!(pow_mod_q(5, 0), 1);
+        // ZETA = 1753 is a primitive 512-th root of unity mod q (FIPS 204).
+        assert_eq!(pow_mod_q(1753, 256), Q - 1);
+        assert_eq!(pow_mod_q(1753, 512), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "cannot invert 0")]
+    fn inverting_zero_panics() {
+        let _ = inv_mod_q(Q);
+    }
+
+    #[test]
+    fn signer_set_validation_rejects_malformed_quorums() {
+        assert!(validate_signer_set(&[1, 2, 3], 3).is_ok());
+        assert!(validate_signer_set(&[1, 2], 3).unwrap_err().contains("length"));
+        assert!(validate_signer_set(&[1, 2, 2], 3).unwrap_err().contains("duplicate"));
+        assert!(validate_signer_set(&[0, 1, 2], 3).unwrap_err().contains("evaluation point"));
+        assert!(validate_signer_set(&[1, 2, Q as u32], 3).unwrap_err().contains("evaluation point"));
+    }
+
+    #[test]
+    fn signer_set_digest_is_order_independent_and_set_bound() {
+        assert_eq!(signer_set_digest(&[3, 1, 2]), signer_set_digest(&[1, 2, 3]));
+        assert_ne!(signer_set_digest(&[1, 2, 3]), signer_set_digest(&[1, 2, 4]));
+        assert_ne!(signer_set_digest(&[1, 2]), signer_set_digest(&[1, 2, 3]));
+    }
+
+    #[test]
+    fn pairwise_books_are_symmetric_and_zero_sum_masks_cancel() {
+        let mut rng = ChaCha20Rng::seed_from_u64(13);
+        let books = setup_pairwise_prf_network(7, &mut rng);
+        for i in 1..=7u32 {
+            assert_eq!(books[&i].peer_seeds.len(), 6);
+            assert!(!books[&i].peer_seeds.contains_key(&i));
+            for j in (1..=7u32).filter(|&j| j != i) {
+                assert_eq!(books[&i].peer_seeds[&j], books[&j].peer_seeds[&i]);
+            }
+        }
+        let set = [1u32, 3, 4, 6, 7];
+        let sum = set.iter().fold([Poly::ZERO; 2], |acc, &id| {
+            let m = books[&id].zero_sum_mask_vec::<2>(id, &set, b"dom", 9, 4);
+            [acc[0].add(&m[0]), acc[1].add(&m[1])]
+        });
+        assert_eq!(sum, [Poly::ZERO; 2]);
+
+        let base = books[&3].zero_sum_mask_vec::<1>(3, &set, b"dom", 9, 4);
+        assert_ne!(base[0], Poly::ZERO);
+        assert_ne!(base, books[&3].zero_sum_mask_vec::<1>(3, &set, b"other", 9, 4));
+        assert_ne!(base, books[&3].zero_sum_mask_vec::<1>(3, &set, b"dom", 10, 4));
+        assert_ne!(base, books[&3].zero_sum_mask_vec::<1>(3, &set, b"dom", 9, 5));
+        assert_ne!(base, books[&3].zero_sum_mask_vec::<1>(3, &[1, 3, 4, 6, 2], b"dom", 9, 4));
+    }
+
+    #[test]
+    fn single_pair_openings_add_up_to_the_full_mask() {
+        let mut rng = ChaCha20Rng::seed_from_u64(14);
+        let books = setup_pairwise_prf_network(5, &mut rng);
+        let set = [1u32, 2, 4, 5];
+        for &me in &set {
+            let full = books[&me].zero_sum_mask_vec::<2>(me, &set, b"online-z-resp", 3, 1);
+            let summed = set.iter().filter(|&&p| p != me).fold([Poly::ZERO; 2], |acc, &peer| {
+                let m = books[&me]
+                    .derive_single_pair_slot_mask::<2>(me, peer, &set, b"online-z-resp", 3, 1)
+                    .unwrap();
+                [acc[0].add(&m[0]), acc[1].add(&m[1])]
+            });
+            assert_eq!(summed, full, "node {me}");
+        }
+        assert!(books[&1].derive_single_pair_slot_mask::<1>(1, 99, &set, b"d", 0, 0).is_none());
+    }
+}

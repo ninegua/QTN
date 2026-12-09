@@ -2809,6 +2809,11 @@ impl QuantumTrustChain {
     /// Automatically replenishes the `9-of-13` threshold `ML-DSA-65` pre-signature bundle queue
     /// over authenticated CBOR / `COSE_Sign1` TCP RPC whenever available bundles drop below
     /// `min_available`. Guarantees continuous issuance without ever stalling after 15 certs!
+    ///
+    /// Trust boundary: this gateway process is the in-process nonce dealer. It samples every
+    /// bundle's `y` and briefly holds all replicas' nonce shares, which together with any
+    /// published signature reveal the ICA signing key (see
+    /// [`PqPreSignatureStash::generate_bundle_with_id`]).
     pub fn ensure_presig_bundles(
         &mut self,
         min_available: usize,
@@ -3275,7 +3280,10 @@ impl QuantumTrustChain {
     /// authenticated P2P replica cluster. Shared by block execution and the ACME gateway:
     /// - pre-signature bundles are replenished on demand (fresh OS-entropy nonces),
     /// - FIPS 204 rejection retries are bounded by [`MAX_P2P_SIGN_ATTEMPTS`],
-    /// - identifiable aborts (Byzantine shares) fail immediately with the culprit list.
+    /// - a failed share-commitment check aborts immediately, listing the replicas whose shares
+    ///   contradict their own commitments. Attribution is best effort (see
+    ///   [`ThresholdSignError::MaliciousShareDetected`]): a compensated tamper is not attributed
+    ///   and only surfaces as rejected bundles.
     pub fn p2p_threshold_sign(
         &mut self,
         signer_set: &[NodeId],

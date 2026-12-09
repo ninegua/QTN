@@ -502,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pq_vetkd_zk_blocks_chosen_u_and_cross_contract_linear_attacks() {
+    fn test_pq_vetkd_zk_rejects_cross_scope_replay_transplanted_proofs_and_tampering() {
         let mut rng = ChaCha20Rng::seed_from_u64(888_999_2026);
         let prf_books = setup_pairwise_prf_network(13, &mut rng);
         let (mpk, rep_shares) = run_pq_vetkd_dkg(9, 13, &prf_books, &mut rng);
@@ -534,7 +534,11 @@ mod tests {
         .unwrap_err();
         assert!(cross_err.contains("VETKD_ZK_REJECTED"));
 
-        // 2. Regression (v0.2.1 15-query chosen-u master key extraction attack `u = M * e_0`):
+        // 2. Regression (v0.2.1 15-query chosen-u master key extraction, `u = M * e_0`): a victim's
+        //    proof cannot be transplanted onto a chosen `u`. The proof is relaxed, though: a FRESH
+        //    proof for a moderately sized `u` (`|e_1|` up to ~2^18) does verify, and the `2^45`
+        //    smudging is what keeps that harmless (see `pq_vetkd::tests::
+        //    relaxed_proof_admits_oversized_witnesses_so_smudging_must_dominate`).
         let mut chosen_ct = ct.clone();
         chosen_ct.u_vec = (0..K_IBE)
             .map(|i| {
